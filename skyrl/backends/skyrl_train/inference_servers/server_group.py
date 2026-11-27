@@ -19,7 +19,10 @@ from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
 )
 from skyrl.backends.skyrl_train.inference_servers.protocols import ServerActorProtocol
 from skyrl.backends.skyrl_train.inference_servers.server_pool import ServerActorPool
-from skyrl.train.utils.utils import ResolvedPlacementGroup
+from skyrl.train.utils.utils import (
+    ResolvedPlacementGroup,
+    get_ray_pg_ready_with_timeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,21 @@ class ServerGroup:
             VLLMServerActor,
         )
 
+        # Kept so a failed group can be replaced by an identical one (see recreate()).
+        self._init_kwargs = dict(
+            cli_args=cli_args,
+            num_servers=num_servers,
+            start_port=start_port,
+            placement_group=placement_group,
+            placement_group_bundle_offset=placement_group_bundle_offset,
+            enable_dp=enable_dp,
+            enable_pd=enable_pd,
+            nixl_side_channel_base=nixl_side_channel_base,
+            mooncake_bootstrap_base_port=mooncake_bootstrap_base_port,
+            server_actor_cls=server_actor_cls,
+            use_expandable_segments=use_expandable_segments,
+            **server_actor_kwargs,
+        )
         self._server_actor_cls = server_actor_cls or VLLMServerActor
         self._cli_args = cli_args
         self._num_servers = num_servers
@@ -98,6 +116,8 @@ class ServerGroup:
         self._mooncake_bootstrap_base_port = mooncake_bootstrap_base_port
         self._pool: Optional[ServerActorPool] = None
         self._internal_pg: Optional[PlacementGroup] = None
+        # Set by recreate(); None waits for the placement group indefinitely.
+        self._placement_group_timeout_s: Optional[float] = None
         self._server_actor_kwargs = server_actor_kwargs
         self._use_expandable_segments = use_expandable_segments
         self._external_pg = placement_group
@@ -128,7 +148,10 @@ class ServerGroup:
         total_bundles = self._num_servers * self._num_gpus_per_server
         logger.info(f"Creating placement group with {total_bundles} bundles...")
         pg = placement_group([{"CPU": 1, "GPU": 1} for _ in range(total_bundles)])
-        ray.get(pg.ready())
+        if self._placement_group_timeout_s is None:
+            ray.get(pg.ready())
+        else:
+            get_ray_pg_ready_with_timeout(pg, timeout=self._placement_group_timeout_s)
         skyrl_pg = ResolvedPlacementGroup(pg)
         self._reordered_bundle_indices = skyrl_pg.reordered_bundle_indices
         self._bundle_gpu_ids = skyrl_pg.bundle_gpu_ids
@@ -262,12 +285,29 @@ class ServerGroup:
         """Get the list of actor handles."""
         return self._pool.get_actors() if self._pool else []
 
-    def shutdown(self) -> None:
-        """Shutdown all servers."""
-        if self._pool:
-            logger.info("Shutting down servers...")
-            self._pool.shutdown()
+    def recreate(self, placement_group_timeout_s: Optional[float] = None) -> "ServerGroup":
+        """Return an unstarted copy of this group for fault-tolerant replacement.
 
-        if self._internal_pg:
-            # created pg internally, teardown
-            ray.util.remove_placement_group(self._internal_pg)
+        Only groups with an internal placement group can be recreated: the copy
+        allocates a fresh placement group, so Ray can place it on healthy nodes.
+
+        Args:
+            placement_group_timeout_s: Fail the copy's start if its placement group
+                is not ready within this many seconds.
+        """
+        if self._external_pg is not None:
+            raise ValueError("Only server groups with an internal placement group can be recreated.")
+        replacement = ServerGroup(**self._init_kwargs)
+        replacement._placement_group_timeout_s = placement_group_timeout_s
+        return replacement
+
+    def shutdown(self, timeout_s: Optional[float] = None) -> None:
+        """Shutdown all servers; see :meth:`ServerActorPool.shutdown` for ``timeout_s``."""
+        try:
+            if self._pool:
+                logger.info("Shutting down servers...")
+                self._pool.shutdown(timeout_s)
+        finally:
+            if self._internal_pg:
+                # created pg internally, teardown
+                ray.util.remove_placement_group(self._internal_pg)
