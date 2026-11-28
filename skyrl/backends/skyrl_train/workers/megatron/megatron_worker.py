@@ -86,6 +86,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_hybrid_indexer import
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_index_share import (
     patch_dsa_index_share,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_mtp_roll_allgather import (
+    apply_mtp_roll_allgather_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_packed_per_expert_sharded_state_dict import (
     apply_packed_per_expert_sharded_state_dict_patch,
 )
@@ -506,6 +509,17 @@ class MegatronWorker:
         elif megatron_config.fp8_exclude_modules:
             provider.quant_recipe = RecipeConfig.from_config_dict(
                 fp8_exclude_recipe(list(megatron_config.fp8_exclude_modules))
+            )
+
+        # The provider is a dataclass, so setattr accepts any name: a key that is neither one of its fields
+        # nor an attribute its bridge set would be stored and never read.
+        provider_settings = {f.name for f in dataclasses.fields(provider)} | set(vars(provider))
+        unknown = sorted(set(transformer_config_kwargs) - provider_settings)
+        if unknown:
+            raise ValueError(
+                f"megatron_config.transformer_config_kwargs sets {unknown}, which {type(provider).__name__} "
+                "does not have, so Megatron would ignore them. Keys must be fields of Megatron's "
+                "TransformerConfig or of this model's provider."
             )
 
         # Apply any additional transformer config kwargs (can override the above).
@@ -1205,6 +1219,12 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             language_model_only=self.cfg.policy.language_model_only,
             bridge_weights_path=bridge_weights_path,
             enable_mtp=self.cfg.mtp.enabled,
+        )
+        # MTP with CP > 1: exchange the MTP roll's CP boundary tokens with one all-gather instead of megatron-core's
+        # P2P, whose lazy P2P connection setup can deadlock across nodes (SKYRL_MTP_ROLL_ALLGATHER=0/1 overrides).
+        apply_mtp_roll_allgather_patch(
+            mtp_enabled=self.cfg.mtp.enabled,
+            context_parallel_size=self.cfg.policy.megatron_config.context_parallel_size,
         )
 
         if self.enable_router_replay:
