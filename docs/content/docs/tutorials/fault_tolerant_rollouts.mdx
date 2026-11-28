@@ -8,7 +8,7 @@ Fault-tolerant rollouts need a vLLM build that serves `/health_generate` ([vllm#
 
 With fault-tolerant rollouts, a failed or hung inference server no longer stops training. SkyRL takes the failed server out of rotation, keeps generating on the remaining servers, starts a replacement, and only routes traffic to the replacement after it has received the current weights.
 
-Supported setups: SkyRL-managed vLLM servers behind the router, non-colocated (`trainer.placement.colocate_all=false`), without prefill/decode disaggregation. The synchronous and fully async trainers are supported.
+Supported setups: SkyRL-managed vLLM servers behind the router, non-colocated (`trainer.placement.colocate_all=false`), without prefill/decode disaggregation. The synchronous and fully async trainers are supported; partial rollout is not.
 
 ## Enabling it
 
@@ -60,7 +60,7 @@ Detecting a hang takes about `unhealthy_threshold * (server_poll_interval_s + he
 
 ## Limitations
 
-- **Failures during a weight sync are not handled.** The trainer is blocked in the sync; set `trainer.weight_sync_timeout_s` to bound it. A server that fails during generation is handled at the next sync.
+- **Failures during a weight sync are not handled.** The trainer is blocked in the sync until `trainer.weight_sync_timeout_s` (600 s by default with fault-tolerant rollouts), and then the run fails. A server that fails during generation is handled at the next sync.
 - **Requests waiting on something outside the engine** (for example a long structured-output grammar compile) for longer than `stall_timeout_s` count as a stall. Raise or disable `stall_timeout_s` for such workloads.
 - **Weight sync backends.** Backends that keep state across syncs need their own `update_servers`; the delta backend has one. The others are torn down and re-initialized for the new server set, which is safe for stateless transports such as NCCL.
 - **Recovery time** is dominated by model load: a few minutes per replacement. Throughput while degraded is proportional to the remaining servers.

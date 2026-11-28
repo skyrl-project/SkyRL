@@ -557,6 +557,23 @@ def _apply_kv_cache_qat_cfg(cfg: SkyRLTrainConfig) -> None:
         )
 
 
+# Default ``trainer.weight_sync_timeout_s`` with fault-tolerant rollouts: the health manager does not
+# replace servers during a weight sync, so without a budget a hung sync blocks training forever.
+FAULT_TOLERANT_WEIGHT_SYNC_TIMEOUT_S = 600.0
+
+
+def default_fault_tolerant_weight_sync_timeout(cfg: SkyRLTrainConfig) -> None:
+    """Set ``trainer.weight_sync_timeout_s`` when fault-tolerant rollouts are on and it is unset."""
+    ft_cfg = cfg.trainer.fault_tolerance
+    if not (ft_cfg.enabled and ft_cfg.enable_inference_ft) or cfg.trainer.weight_sync_timeout_s is not None:
+        return
+    timeout = FAULT_TOLERANT_WEIGHT_SYNC_TIMEOUT_S
+    if cfg.trainer.step_timeout_s is not None:
+        timeout = min(timeout, cfg.trainer.step_timeout_s)
+    cfg.trainer.weight_sync_timeout_s = timeout
+    logger.info(f"Fault-tolerant rollouts: trainer.weight_sync_timeout_s defaults to {timeout}s")
+
+
 def validate_step_timeouts(step_timeout_s: Optional[float], weight_sync_timeout_s: Optional[float]) -> None:
     for name, value in (("step_timeout_s", step_timeout_s), ("weight_sync_timeout_s", weight_sync_timeout_s)):
         if value is None:
@@ -604,6 +621,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
         if cfg.trainer.max_training_steps <= 0:
             raise ValueError(f"max_training_steps must be > 0, got {cfg.trainer.max_training_steps}")
 
+    default_fault_tolerant_weight_sync_timeout(cfg)
     validate_step_timeouts(cfg.trainer.step_timeout_s, cfg.trainer.weight_sync_timeout_s)
 
     if cfg.trainer.log_mfu and cfg.trainer.strategy == "megatron":

@@ -41,9 +41,9 @@ if TYPE_CHECKING:
 
 
 class ServerHealth(enum.Enum):
+    # Includes servers that are not ready on purpose (paused or asleep, or busy in a
+    # weight sync); ``HealthResult.reason`` says which.
     HEALTHY = "healthy"
-    # Not ready on purpose (paused or asleep, or busy in a weight sync): do not replace.
-    EXPECTED_NOT_READY = "expected_not_ready"
     UNHEALTHY = "unhealthy"
 
 
@@ -80,7 +80,7 @@ def classify_health_response(
     ``status`` is None when the server was unreachable. During a weight sync the
     EngineCore is busy in the weight update and cannot answer the probe, so
     ``probe_timeout`` is expected then. A sync that hangs is not replaced here: the
-    trainer is blocked in it, and ``trainer.weight_sync_timeout_s`` bounds it.
+    trainer is blocked in it until ``trainer.weight_sync_timeout_s``.
     """
     if status is None:
         return HealthResult(ServerHealth.UNHEALTHY, "unreachable", body)
@@ -88,7 +88,7 @@ def classify_health_response(
         return HealthResult(ServerHealth.HEALTHY, "ready")
     reason = body.get("reason", f"http_{status}")
     if reason == "sleeping" or (weight_sync_in_progress and reason == VLLM_PROBE_TIMEOUT_REASON):
-        return HealthResult(ServerHealth.EXPECTED_NOT_READY, reason, body)
+        return HealthResult(ServerHealth.HEALTHY, reason, body)
     return HealthResult(ServerHealth.UNHEALTHY, reason, body)
 
 
@@ -265,10 +265,7 @@ class ServerHealthManager:
                 group,
                 next(
                     (r for r in server_results if r.health == ServerHealth.UNHEALTHY),
-                    next(
-                        (r for r in server_results if r.health == ServerHealth.EXPECTED_NOT_READY),
-                        HealthResult(ServerHealth.HEALTHY, "ready"),
-                    ),
+                    next((r for r in server_results if r.reason != "ready"), server_results[0]),
                 ),
             )
         return results

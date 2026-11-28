@@ -34,10 +34,10 @@ HEALTHY = HealthResult(ServerHealth.HEALTHY, "ready")
         (503, {"reason": "stalled"}, False, ServerHealth.UNHEALTHY),
         (503, {"reason": "probe_failed"}, False, ServerHealth.UNHEALTHY),
         (503, {"reason": "engine_dead"}, False, ServerHealth.UNHEALTHY),
-        (503, {"reason": "sleeping"}, False, ServerHealth.EXPECTED_NOT_READY),
+        (503, {"reason": "sleeping"}, False, ServerHealth.HEALTHY),
         (503, {"reason": "probe_timeout"}, False, ServerHealth.UNHEALTHY),
         # The EngineCore is busy in the weight update and cannot answer the probe.
-        (503, {"reason": "probe_timeout"}, True, ServerHealth.EXPECTED_NOT_READY),
+        (503, {"reason": "probe_timeout"}, True, ServerHealth.HEALTHY),
         (503, {"reason": "stalled"}, True, ServerHealth.UNHEALTHY),
         (503, {}, False, ServerHealth.UNHEALTHY),
     ],
@@ -154,15 +154,6 @@ def test_only_probe_timeouts_are_debounced(reason):
     poll(manager)
     assert manager.group_states()[0] == "restoring"
     wait_restores(manager)
-
-
-def test_expected_not_ready_does_not_trigger_replacement():
-    sleeping = HealthResult(ServerHealth.EXPECTED_NOT_READY, "sleeping")
-    manager, _, _, _, router_calls = make_manager({"http://a:8000": sleeping})
-    for _ in range(3):
-        poll(manager)
-    assert manager.group_states() == ["active", "active"]
-    assert router_calls == []
 
 
 def test_failures_beyond_budget_are_fatal():
@@ -391,7 +382,7 @@ async def test_probe_timeout_is_expected_only_during_a_weight_sync():
     probe = lambda: ServerHealthManager._probe(manager, "http://a:8000").health  # noqa: E731
     assert probe() == ServerHealth.UNHEALTHY
     await manager.pre_weight_sync()
-    assert probe() == ServerHealth.EXPECTED_NOT_READY
+    assert probe() == ServerHealth.HEALTHY
     await manager.post_weight_sync()
     assert probe() == ServerHealth.UNHEALTHY
 
@@ -414,3 +405,47 @@ def test_only_a_refused_connection_is_conclusive(error, reason):
     manager._http = SimpleNamespace(get=get)
     result = ServerHealthManager._probe(manager, "http://a:8000")
     assert (result.health, result.reason) == (ServerHealth.UNHEALTHY, reason)
+
+
+@pytest.mark.parametrize(
+    "setup, error",
+    [
+        ("valid", None),
+        ("one_engine", "at least two inference engines"),
+        ("partial_rollout", "partial rollout"),
+        ("custom_train_loop", "overrides train"),
+    ],
+)
+def test_fault_tolerant_rollouts_reject_unsupported_setups(setup, error):
+    """The manager only works where the training loop starts it and brackets every weight sync."""
+    from skyrl.train.entrypoints.main_base import BasePPOExp
+    from skyrl.train.partial_rollout_trainer import PartialRolloutRayPPOTrainer
+    from skyrl.train.trainer import RayPPOTrainer
+    from tests.train.util import example_dummy_config
+
+    class CustomLoopTrainer(RayPPOTrainer):
+        def train(self):
+            pass
+
+    trainer_cls = {"partial_rollout": PartialRolloutRayPPOTrainer, "custom_train_loop": CustomLoopTrainer}.get(
+        setup, RayPPOTrainer
+    )
+    exp = object.__new__(BasePPOExp)
+    exp.cfg = example_dummy_config()
+    exp.cfg.trainer.placement.colocate_all = False
+    exp.cfg.trainer.fault_tolerance.enabled = True
+    exp.cfg.trainer.fault_tolerance.enable_inference_ft = True
+    exp._server_groups = [FakeGroup(["http://a:8000"])] + (
+        [] if setup == "one_engine" else [FakeGroup(["http://b:8000"])]
+    )
+    exp._inference_router = object()
+    trainer = object.__new__(trainer_cls)
+    trainer.dispatch = FakeDispatch()
+    client = SimpleNamespace(proxy_url="http://router:30000", server_urls=["http://a:8000", "http://b:8000"])
+
+    if error is None:
+        exp._maybe_attach_server_health_manager(trainer, client)
+        assert isinstance(trainer.server_health_manager, ServerHealthManager)
+    else:
+        with pytest.raises(ValueError, match=error):
+            exp._maybe_attach_server_health_manager(trainer, client)
