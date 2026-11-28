@@ -2014,8 +2014,7 @@ class TrainerConfig(BaseConfig):
     weight_sync_timeout_s: Optional[float] = None
     """If set, the driver raises ``WeightSyncTimeoutError`` when one weight sync (including the initial sync before
     training) takes longer than this many seconds. Must not exceed ``step_timeout_s``. Only the driver's wait is
-    interrupted; a hung worker keeps running until teardown. With fault-tolerant rollouts it defaults to 600 s (capped
-    at ``step_timeout_s``)."""
+    interrupted; a hung worker keeps running until teardown."""
     update_epochs_per_batch: int = 1
     """Number of gradient update passes over each training batch.
     Equivalent to the concept of "PPO epochs", where the same experience is iterated over multiple times."""

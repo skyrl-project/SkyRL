@@ -70,6 +70,9 @@ PROBE_ERROR_REASON = "probe_error"
 DEBOUNCED_REASONS = frozenset({PROBE_TIMEOUT_REASON, PROBE_ERROR_REASON, VLLM_PROBE_TIMEOUT_REASON})
 # Bounds the teardown of a failed group, whose actors may be dead or stuck.
 GROUP_SHUTDOWN_TIMEOUT_S = 60.0
+# Bounds a weight sync between the manager's hooks when ``trainer.weight_sync_timeout_s`` is unset: the
+# manager does not replace servers during a sync, so a hung sync would otherwise block training.
+WEIGHT_SYNC_TIMEOUT_S = 600.0
 
 
 def classify_health_response(
@@ -80,7 +83,7 @@ def classify_health_response(
     ``status`` is None when the server was unreachable. During a weight sync the
     EngineCore is busy in the weight update and cannot answer the probe, so
     ``probe_timeout`` is expected then. A sync that hangs is not replaced here: the
-    trainer is blocked in it until ``trainer.weight_sync_timeout_s``.
+    trainer is blocked in it until its weight-sync timeout.
     """
     if status is None:
         return HealthResult(ServerHealth.UNHEALTHY, "unreachable", body)
@@ -416,24 +419,29 @@ class ServerHealthManager:
         g.state = GroupState.ACTIVE
         logger.info(f"ServerHealthManager: group {server_group_id} re-registered with the router")
 
-    async def pre_weight_sync(self) -> None:
+    async def pre_weight_sync(self) -> bool:
         """Call before a weight sync.
 
         Health-checks every group that is up, so a group that failed since the last
         poll is dropped before the sync's fan-out reaches it, then sends the training
         workers the server set for this sync (``update_servers``). Raises if the
         failure budget is spent.
-        """
-        await asyncio.to_thread(self._pre_weight_sync)
 
-    def _pre_weight_sync(self) -> None:
+        Returns:
+            Whether a replacement group receives its first weights in this sync.
+        """
+        return await asyncio.to_thread(self._pre_weight_sync)
+
+    def _pre_weight_sync(self) -> bool:
         self.raise_if_fatal()
         self._check_and_handle(self._cfg.unhealthy_threshold)
         with self._lock:
             self.raise_if_fatal()
+            replacement_joins = False
             for i, g in enumerate(self._server_groups):
                 if g.state == GroupState.PENDING_WEIGHT_SYNC:
                     self._register_for_weight_sync(i)
+                    replacement_joins = True
             if self._workers_stale:
                 target = [
                     u
@@ -447,6 +455,7 @@ class ServerHealthManager:
                 self._worker_dispatch.update_servers(target)
                 self._workers_stale = False
             self._weight_sync_in_progress = True
+            return replacement_joins
 
     async def post_weight_sync(self) -> None:
         """Call after a weight sync: groups that received it start taking traffic."""

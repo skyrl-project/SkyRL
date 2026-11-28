@@ -412,14 +412,13 @@ def test_only_a_refused_connection_is_conclusive(error, reason):
     [
         ("valid", None),
         ("one_engine", "at least two inference engines"),
-        ("partial_rollout", "partial rollout"),
+        ("simulated_training", "training workers"),
         ("custom_train_loop", "overrides train"),
     ],
 )
 def test_fault_tolerant_rollouts_reject_unsupported_setups(setup, error):
     """The manager only works where the training loop starts it and brackets every weight sync."""
     from skyrl.train.entrypoints.main_base import BasePPOExp
-    from skyrl.train.partial_rollout_trainer import PartialRolloutRayPPOTrainer
     from skyrl.train.trainer import RayPPOTrainer
     from tests.train.util import example_dummy_config
 
@@ -427,9 +426,7 @@ def test_fault_tolerant_rollouts_reject_unsupported_setups(setup, error):
         def train(self):
             pass
 
-    trainer_cls = {"partial_rollout": PartialRolloutRayPPOTrainer, "custom_train_loop": CustomLoopTrainer}.get(
-        setup, RayPPOTrainer
-    )
+    trainer_cls = CustomLoopTrainer if setup == "custom_train_loop" else RayPPOTrainer
     exp = object.__new__(BasePPOExp)
     exp.cfg = example_dummy_config()
     exp.cfg.trainer.placement.colocate_all = False
@@ -440,7 +437,7 @@ def test_fault_tolerant_rollouts_reject_unsupported_setups(setup, error):
     )
     exp._inference_router = object()
     trainer = object.__new__(trainer_cls)
-    trainer.dispatch = FakeDispatch()
+    trainer.dispatch = object() if setup == "simulated_training" else FakeDispatch()
     client = SimpleNamespace(proxy_url="http://router:30000", server_urls=["http://a:8000", "http://b:8000"])
 
     if error is None:
@@ -449,3 +446,62 @@ def test_fault_tolerant_rollouts_reject_unsupported_setups(setup, error):
     else:
         with pytest.raises(ValueError, match=error):
             exp._maybe_attach_server_health_manager(trainer, client)
+
+
+def test_group_result_is_its_worst_server():
+    """A group with a sleeping server stays active; one unhealthy server fails the whole group."""
+    sleeping = HealthResult(ServerHealth.HEALTHY, "sleeping")
+    dead = HealthResult(ServerHealth.UNHEALTHY, "engine_dead")
+    manager, _, _, _, _ = make_manager({"http://a:8000": sleeping, "http://b:8001": dead})
+    results = manager._check_health()
+    assert results[0][1] == sleeping
+    assert results[1][1] == dead
+
+
+class _SyncManager:
+    def __init__(self, replacement_joins: bool):
+        self.replacement_joins = replacement_joins
+        self.calls = []
+
+    async def pre_weight_sync(self):
+        self.calls.append("pre")
+        return self.replacement_joins
+
+    async def post_weight_sync(self):
+        self.calls.append("post")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "weight_sync_timeout_s, replacement_joins, times_out",
+    [
+        pytest.param(None, False, True, id="default-budget"),
+        pytest.param(None, True, False, id="replacement-catching-up-is-not-bounded"),
+        pytest.param(3600.0, False, False, id="user-timeout-is-used-instead"),
+    ],
+)
+async def test_weight_sync_budget(monkeypatch, weight_sync_timeout_s, replacement_joins, times_out):
+    """Without trainer.weight_sync_timeout_s a hung sync fails the run instead of blocking it, except
+    for the sync in which a replacement joins, which may first replay many weight versions."""
+    from skyrl.backends.skyrl_train.inference_servers import health_manager
+    from skyrl.train.trainer import RayPPOTrainer
+    from skyrl.train.utils.deadline import WeightSyncTimeoutError
+
+    monkeypatch.setattr(health_manager, "WEIGHT_SYNC_TIMEOUT_S", 0.05)
+
+    async def slow_sync():
+        await asyncio.sleep(0.3)
+
+    trainer = object.__new__(RayPPOTrainer)
+    trainer.cfg = SimpleNamespace(trainer=SimpleNamespace(weight_sync_timeout_s=weight_sync_timeout_s))
+    trainer.global_step = 1
+    trainer.dispatch = SimpleNamespace(save_weights_for_sampler=slow_sync)
+    trainer.server_health_manager = _SyncManager(replacement_joins)
+
+    if times_out:
+        with pytest.raises(WeightSyncTimeoutError):
+            await trainer._sync_weights_with_fault_tolerance()
+        assert trainer.server_health_manager.calls == ["pre"]
+    else:
+        await trainer._sync_weights_with_fault_tolerance()
+        assert trainer.server_health_manager.calls == ["pre", "post"]

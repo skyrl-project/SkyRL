@@ -1900,28 +1900,6 @@ def test_validate_cfg_rejects_invalid_step_timeouts(step_timeout_s, weight_sync_
         validate_cfg(cfg)
 
 
-@pytest.mark.parametrize(
-    "ft_enabled,step_timeout_s,weight_sync_timeout_s,expected",
-    [
-        (False, None, None, None),
-        (True, None, None, 600.0),
-        (True, 300.0, None, 300.0),
-        (True, None, 1200.0, 1200.0),
-    ],
-)
-def test_fault_tolerant_rollouts_default_the_weight_sync_timeout(
-    ft_enabled, step_timeout_s, weight_sync_timeout_s, expected
-):
-    """With fault-tolerant rollouts a hung weight sync fails the run instead of blocking it."""
-    cfg = _make_validated_test_config()
-    cfg.trainer.fault_tolerance.enabled = ft_enabled
-    cfg.trainer.fault_tolerance.enable_inference_ft = ft_enabled
-    cfg.trainer.step_timeout_s = step_timeout_s
-    cfg.trainer.weight_sync_timeout_s = weight_sync_timeout_s
-    validate_cfg(cfg)
-    assert cfg.trainer.weight_sync_timeout_s == expected
-
-
 def test_validate_step_timeouts_warns_below_nccl_timeout():
     from loguru import logger
 

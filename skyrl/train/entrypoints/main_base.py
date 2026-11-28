@@ -406,7 +406,6 @@ class BasePPOExp:
             inference_ft_enabled,
         )
         from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
-        from skyrl.train.partial_rollout_trainer import PartialRolloutRayPPOTrainer
 
         if not inference_ft_enabled(self.cfg.trainer.fault_tolerance):
             return
@@ -417,16 +416,14 @@ class BasePPOExp:
         if len(self._server_groups) < 2:
             # A replacement only takes traffic after the next weight sync, which needs generation to finish.
             raise ValueError("Fault-tolerant rollouts need at least two inference engines.")
-        if isinstance(trainer, PartialRolloutRayPPOTrainer):
-            # Its inference engines sleep before each training step, outside the weight sync, where the
-            # manager would count a long sleep transition as a hang.
-            raise ValueError("Fault-tolerant rollouts do not support partial rollout.")
         if type(trainer).train not in (RayPPOTrainer.train, FullyAsyncRayPPOTrainer.train):
             # The manager is started, and weight syncs are bracketed, inside these training loops.
             raise ValueError(
                 "Fault-tolerant rollouts support the synchronous and fully async trainers only; "
                 f"{type(trainer).__name__} overrides train()."
             )
+        if not hasattr(trainer.dispatch, "update_servers"):
+            raise ValueError("Fault-tolerant rollouts need the trainer's training workers (no simulated training).")
         from skyrl.backends.skyrl_train.inference_servers.health_manager import (
             ServerHealthManager,
         )
