@@ -53,6 +53,7 @@ START_UPDATE_ENDPOINT = "/start_weight_update"
 START_DRAFT_UPDATE_ENDPOINT = "/start_draft_weight_update"
 UPDATE_WEIGHTS_ENDPOINT = "/update_weights"
 FINISH_UPDATE_ENDPOINT = "/finish_weight_update"
+WEIGHT_CHECKER_ENDPOINT = "/weight_checker"
 FETCH_WEIGHTS_ENDPOINT = "/fetch_weights"
 RESET_PREFIX_CACHE_ENDPOINT = "/reset_prefix_cache"
 PAUSE_ENDPOINT = "/pause"
@@ -75,6 +76,10 @@ class SkyrlWeightSyncClient:
             sends the same dict to every server.
     """
 
+    _pending_lora_adapter: Optional[Dict[str, Any]] = None
+    _pending_finish_weight_version: Optional[str] = None
+    _pending_finish_reset_prefix_cache: Optional[bool] = None
+
     def __init__(
         self,
         server_urls: Sequence[str],
@@ -88,6 +93,9 @@ class SkyrlWeightSyncClient:
         self._dp = max(1, int(data_parallel_size))
         self._init_payload_fn = init_payload_fn
         self._start_endpoint = START_UPDATE_ENDPOINT
+        self._pending_lora_adapter = None
+        self._pending_finish_weight_version = None
+        self._pending_finish_reset_prefix_cache = None
         if not self._urls:
             raise ValueError("SkyrlWeightSyncClient requires at least one server_url.")
 
@@ -111,16 +119,88 @@ class SkyrlWeightSyncClient:
             )
         self._fanout([(url, INIT_ENGINE_ENDPOINT, {"init_info": info}) for url, info in zip(self._urls, per_server)])
 
-    def start_weight_update(self) -> None:
-        self._fanout_uniform(self._start_endpoint, None)
+    def start_weight_update(self, lora_adapter: Optional[Dict[str, Any]] = None) -> None:
+        adapter = lora_adapter if lora_adapter is not None else self._pending_lora_adapter
+        body = {"lora_adapter": adapter} if adapter is not None else None
+        self._fanout_uniform(self._start_endpoint, body)
 
     def update_weights(self, update_info: Dict[str, Any]) -> None:
         self._fanout_uniform(UPDATE_WEIGHTS_ENDPOINT, {"update_info": _json_safe(update_info)})
 
-    def finish_weight_update(self, weight_version: Optional[str] = None) -> None:
-        # Omit the key entirely when unset so the route's default applies.
-        body = {"weight_version": weight_version} if weight_version is not None else None
-        self._fanout_uniform(FINISH_UPDATE_ENDPOINT, body)
+    def update_lora_weights_http(self, tensors: Dict[str, Any]) -> None:
+        """Send in-memory LoRA tensors over HTTP using safe safetensors_b64 encoding."""
+        from skyrl.backends.skyrl_train.weight_sync.http_lora_transfer import (
+            encode_lora_tensors_http_safetensors,
+        )
+
+        self.update_weights(encode_lora_tensors_http_safetensors(tensors))
+
+    def finish_weight_update(
+        self,
+        weight_version: Optional[str] = None,
+        *,
+        reset_prefix_cache: Optional[bool] = None,
+    ) -> None:
+        resolved_version = (
+            weight_version if weight_version is not None else self._pending_finish_weight_version
+        )
+        resolved_reset = (
+            reset_prefix_cache
+            if reset_prefix_cache is not None
+            else self._pending_finish_reset_prefix_cache
+        )
+        fields: Dict[str, Any] = {}
+        if resolved_version is not None:
+            fields["weight_version"] = resolved_version
+        if resolved_reset is not None:
+            fields["reset_prefix_cache"] = bool(resolved_reset)
+        self._fanout_uniform(FINISH_UPDATE_ENDPOINT, fields or None)
+
+    @contextmanager
+    def lora_session(
+        self,
+        lora_adapter: Dict[str, Any],
+        *,
+        weight_version: Optional[str] = None,
+        reset_prefix_cache: Optional[bool] = None,
+    ) -> Iterator[None]:
+        """Route the enclosed weight-transfer session into every worker's LoRAWeightSink."""
+        prev_adapter = self._pending_lora_adapter
+        prev_version = self._pending_finish_weight_version
+        prev_reset = self._pending_finish_reset_prefix_cache
+        self._pending_lora_adapter = dict(lora_adapter)
+        self._pending_finish_weight_version = weight_version
+        self._pending_finish_reset_prefix_cache = reset_prefix_cache
+        try:
+            yield
+        finally:
+            self._pending_lora_adapter = prev_adapter
+            self._pending_finish_weight_version = prev_version
+            self._pending_finish_reset_prefix_cache = prev_reset
+
+    def weight_checker(
+        self,
+        action: str = "checksum",
+        *,
+        lora_int_id: Optional[int] = None,
+        baseline: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Query ``/weight_checker`` across all inference servers concurrently."""
+        body: Dict[str, Any] = {"action": action}
+        if lora_int_id is not None:
+            body["lora_int_id"] = int(lora_int_id)
+        if baseline is not None:
+            body["baseline"] = dict(baseline)
+        responses = self._fanout_uniform(WEIGHT_CHECKER_ENDPOINT, body)
+        out: Dict[str, Dict[str, Any]] = {}
+        for url, resp in zip(self._urls, responses):
+            out[url] = resp.json()
+        return out
+
+    def compute_lora_checksums(self, lora_int_id: int) -> Dict[str, Dict[str, str]]:
+        """Return per-server ``compute_lora_checksums(lora_int_id)`` maps."""
+        raw = self.weight_checker(action="checksum", lora_int_id=int(lora_int_id))
+        return {url: dict(payload.get("checksums", {})) for url, payload in raw.items()}
 
     @contextmanager
     def draft_session(self) -> Iterator[None]:

@@ -410,6 +410,15 @@ class LoraAdapterWeightSource(WeightSource):
     def _drop_cached_metadata(self) -> None:
         self.__dict__.pop("metadata", None)
 
+    def reset_prepared(self) -> None:
+        """Drop prepared state on ranks that do not iterate ``iter_full()`` (e.g., rank>0 HTTP fallback)."""
+        self._prepared = None
+        self._drop_cached_metadata()
+
+    def __iter__(self) -> Iterator[Tuple[str, torch.Tensor]]:
+        """Compatibility shim for vLLM WeightSource ABCs that require ``__iter__``."""
+        return self.iter_full()
+
     def _prepared_state(self) -> Tuple[Dict[str, torch.Tensor], Dict[str, str], Dict[str, Any]]:
         """The current round's export. Raises rather than exporting implicitly.
 
@@ -507,15 +516,34 @@ class MegatronLoraAdapterSource(LoraAdapterWeightSource):
         actor_module: Any,
         lora_cls: Any,
         base_model_name_or_path: str,
+        preserve_shared_outer_3d: bool = False,
+        is_non_gated_moe: bool = False,
+        num_moe_experts: Optional[int] = None,
     ) -> None:
         super().__init__(dtype=dtype, experts_per_shared_adapter=experts_per_shared_adapter)
         self._bridge = bridge
         self._actor_module = actor_module
         self._lora_cls = lora_cls
         self._base_model_name_or_path = base_model_name_or_path
+        self._preserve_shared_outer_3d = bool(preserve_shared_outer_3d)
+        self._is_non_gated_moe = bool(is_non_gated_moe)
+        self._num_moe_experts = num_moe_experts
 
     def export_adapter_stream(self) -> Iterator[Tuple[str, torch.Tensor]]:
-        for name, tensor in self._bridge.export_adapter_weights(self._actor_module, cpu=False, show_progress=False):
+        import inspect
+
+        export_fn = self._bridge.export_adapter_weights
+        kwargs: Dict[str, Any] = {"cpu": False, "show_progress": False}
+        if self._preserve_shared_outer_3d:
+            try:
+                sig = inspect.signature(export_fn)
+                if "stack_3d_moe" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["stack_3d_moe"] = True
+            except (TypeError, ValueError):
+                kwargs["stack_3d_moe"] = True
+        for name, tensor in export_fn(self._actor_module, **kwargs):
             yield f"base_model.model.{name}", tensor
 
     def finalize_adapter(
@@ -551,8 +579,32 @@ class MegatronLoraAdapterSource(LoraAdapterWeightSource):
         # vLLM multiplies lora_B by lora_alpha / r in place on every load, and the
         # staged tensors are handed to it by reference and reused for LRU reloads.
         # Fold that scale here and publish lora_alpha == r so vLLM's scale is 1.
-        adapter_state = fold_lora_alpha_for_vllm(adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha)
-        adapter_state = _convert_moe_experts_lora_to_vllm(adapter_state)
+        if self._preserve_shared_outer_3d:
+            from skyrl.backends.skyrl_train.distributed.megatron.lora_export import (
+                pack_shared_outer_moe_lora_3d,
+                verify_shared_outer_3d_wire_shapes,
+            )
+
+            adapter_state = fold_lora_alpha_for_vllm(
+                adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha
+            )
+            adapter_state, _ = pack_shared_outer_moe_lora_3d(
+                adapter_state,
+                is_non_gated_moe=self._is_non_gated_moe,
+                num_moe_experts=self._num_moe_experts,
+            )
+            if self._num_moe_experts:
+                verify_shared_outer_3d_wire_shapes(
+                    adapter_state,
+                    num_experts=int(self._num_moe_experts),
+                    rank=int(config_rank),
+                    is_non_gated_moe=self._is_non_gated_moe,
+                )
+        else:
+            adapter_state = fold_lora_alpha_for_vllm(
+                adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha
+            )
+            adapter_state = _convert_moe_experts_lora_to_vllm(adapter_state)
         target_modules = adapter_target_modules(self._bridge, adapter_state.keys())
         adapter_config = mark_alpha_folded(
             build_adapter_config_dict(

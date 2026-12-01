@@ -79,6 +79,19 @@ from skyrl.train.utils import (
     get_ray_pg_ready_with_timeout,
     trainer_utils,
 )
+from skyrl.train.utils.health_monitor import (
+    MismatchHealthMonitorConfig,
+    OnlineMismatchHealthMonitor,
+)
+from skyrl.train.utils.memory_telemetry import (
+    MemoryTelemetryLogger,
+    check_dynamic_save_headroom,
+)
+from skyrl.train.utils.storage_mirror import (
+    ChunkedMirrorConfig,
+    StaggeredDirectoryMirror,
+    copy_file_chunked_safe,
+)
 from skyrl.train.utils.callbacks import (
     CallbackHandler,
     CallbackInput,
@@ -169,6 +182,47 @@ class RayPPOTrainer:
 
         self._callback_handler = CallbackHandler(callbacks)
         self._training_control = TrainingControl()
+        self._health_monitor = OnlineMismatchHealthMonitor(
+            MismatchHealthMonitorConfig(
+                enabled=bool(getattr(cfg.trainer, 'enable_online_health_monitor', False)),
+                target_logprob_mae=float(getattr(cfg.trainer, 'health_monitor_target_logprob_mae', 0.02)),
+                hard_stop_logprob_mae=float(getattr(cfg.trainer, 'health_monitor_hard_stop_logprob_mae', 0.04)),
+                clip_outlier_token_fraction_max=float(
+                    getattr(cfg.trainer, 'health_monitor_clip_outlier_fraction_max', 0.05)
+                ),
+                tail_kl_window_size=int(getattr(cfg.trainer, 'health_monitor_tail_kl_window_size', 10)),
+                tail_kl_relative_rise_limit=float(
+                    getattr(cfg.trainer, 'health_monitor_tail_kl_rise_limit', 0.30)
+                ),
+                tail_kl_consecutive_windows=int(
+                    getattr(cfg.trainer, 'health_monitor_tail_kl_consecutive_windows', 2)
+                ),
+                stop_file_path=getattr(cfg.trainer, 'stop_file_path', None),
+                diagnostic_dump_dir=getattr(cfg.trainer, 'health_monitor_diagnostic_dir', None),
+            )
+        )
+        self._halted_pre_optimizer_step = False
+        self._last_health_decision = None
+        mem_path = getattr(cfg.trainer, 'memory_telemetry_path', None)
+        self._memory_telemetry = (
+            MemoryTelemetryLogger(
+                mem_path,
+                nvme_path=getattr(cfg.trainer.policy.megatron_config, 'frozen_param_offload_dir', None),
+            )
+            if mem_path
+            else None
+        )
+        self._non_save_host_peak_bytes: int = 0
+        self._measured_save_delta_bytes: int = 0
+        mirror_dir = getattr(cfg.trainer, 'checkpoint_mirror_dir', None)
+        self._checkpoint_mirror_dir = mirror_dir
+        self._telemetry_mirror_dir = getattr(cfg.trainer, 'memory_telemetry_mirror_dir', None)
+        self._ckpt_mirror = (
+            StaggeredDirectoryMirror(config=ChunkedMirrorConfig())
+            if (mirror_dir or self._telemetry_mirror_dir)
+            else None
+        )
+        self._pending_mirror_ckpts: List[str] = []
         if cfg.trainer.policy.megatron_config.optimizer_offload_to_disk.dir is not None:
             self.add_callback(ReleaseOptimizerStateFilesCallback())
         self._current_epoch: int = 0
@@ -399,10 +453,18 @@ class RayPPOTrainer:
                         )
 
                         # 1.1. generation phase
+                        if self._memory_telemetry is not None:
+                            self._memory_telemetry.record(step=self.global_step, phase="rollout_start")
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.resume()
                         with Timer("generate", self.all_timings), deadline.operation("generate"):
                             generator_output: GeneratorOutput = await self.generate(generator_input)
+                        if self._memory_telemetry is not None:
+                            snap = self._memory_telemetry.record(step=self.global_step, phase="rollout_peak")
+                            if snap.cgroup_memory_current_bytes is not None:
+                                self._non_save_host_peak_bytes = max(
+                                    self._non_save_host_peak_bytes, snap.cgroup_memory_current_bytes
+                                )
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.pause()
 
@@ -421,7 +483,13 @@ class RayPPOTrainer:
 
                         if self.colocate_all:
                             # if we are not continuing sampling, we sleep the inference engine
-                            await self.inference_engine_client.sleep()
+                            if self._ckpt_mirror is not None:
+                                with self._ckpt_mirror.transition_guard("sleep_l1"):
+                                    await self.inference_engine_client.sleep()
+                            else:
+                                await self.inference_engine_client.sleep()
+                            if self._memory_telemetry is not None:
+                                self._memory_telemetry.record(step=self.global_step, phase="post_sleep_l1")
 
                         # The train rollout for this step is done generating; close
                         # its metrics window. ``vllm/eval/*`` is collected separately
@@ -490,11 +558,42 @@ class RayPPOTrainer:
 
                         # 7. train policy/critic model
                         # Policy model is backloaded to GPU during training
+                        if self._memory_telemetry is not None:
+                            self._memory_telemetry.record(step=self.global_step, phase="post_megatron_restore")
                         with Timer("train_critic_and_policy", self.all_timings):
                             status = self.train_critic_and_policy(training_input)
 
                             # One profiler step per RL global step.
                             self._profiler_step()
+                        if self._memory_telemetry is not None:
+                            snap = self._memory_telemetry.record(step=self.global_step, phase="train_fwd_bwd_peak")
+                            if snap.cgroup_memory_current_bytes is not None:
+                                self._non_save_host_peak_bytes = max(
+                                    self._non_save_host_peak_bytes, snap.cgroup_memory_current_bytes
+                                )
+
+                        # P0-7: Pre-optimizer-step health halt MUST save diagnostic artifacts and exit
+                        # IMMEDIATELY BEFORE save_checkpoints, save_weights_for_sampler, eval, or step++.
+                        if self._halted_pre_optimizer_step:
+                            if self._last_health_decision is not None:
+                                self._health_monitor.save_diagnostic_scene(
+                                    self._last_health_decision,
+                                    rollout_samples={
+                                        "prompts": generator_input.get("prompts"),
+                                        "response_ids": generator_output.get("response_ids"),
+                                        "rewards": generator_output.get("rewards"),
+                                    },
+                                    old_log_probs=training_input.get("action_log_probs"),
+                                    rollout_log_probs=training_input.get("rollout_logprobs"),
+                                    loss_mask=training_input.get("loss_mask"),
+                                    extra={"global_step": self.global_step, "status": status},
+                                )
+                            logger.error(
+                                f"Halted BEFORE optimizer.step() at step {self.global_step}; "
+                                "skipping checkpoint save, weight sync, eval, and step increment."
+                            )
+                            stop_training = True
+                            break
 
                         self._fire(
                             "on_step_end",
@@ -520,8 +619,36 @@ class RayPPOTrainer:
                         )
                         will_save_ckpts = force_save or ckpt_interval_save
                         if will_save_ckpts:
+                            pre_save_bytes = 0
+                            if self._memory_telemetry is not None:
+                                pre_snap = self._memory_telemetry.collect(
+                                    step=self.global_step, phase="pre_ckpt_save"
+                                )
+                                pre_save_bytes = pre_snap.cgroup_memory_current_bytes or 0
+                                host_limit = pre_snap.cgroup_memory_max_bytes or pre_snap.mem_total_bytes
+                                if host_limit and self._non_save_host_peak_bytes > 0:
+                                    hd = check_dynamic_save_headroom(
+                                        non_save_host_peak_bytes=self._non_save_host_peak_bytes,
+                                        measured_save_delta_bytes=self._measured_save_delta_bytes,
+                                        host_memory_limit_bytes=host_limit,
+                                    )
+                                    if not hd.safe_to_save:
+                                        logger.error(f"Dynamic save OOM guard triggered: {hd.reason}")
+                                        stop_training = True
+                                        break
                             with Timer("save_checkpoints", self.all_timings):
                                 ckpt_path = self.save_checkpoints()
+                            if self._memory_telemetry is not None:
+                                post_snap = self._memory_telemetry.record(
+                                    step=self.global_step, phase="ckpt_save_peak"
+                                )
+                                if post_snap.cgroup_memory_current_bytes is not None and pre_save_bytes > 0:
+                                    delta = max(0, post_snap.cgroup_memory_current_bytes - pre_save_bytes)
+                                    self._measured_save_delta_bytes = max(
+                                        self._measured_save_delta_bytes, delta
+                                    )
+                            if self._checkpoint_mirror_dir and ckpt_path:
+                                self._pending_mirror_ckpts.append(ckpt_path)
                             self._fire("on_save", ckpt_path=ckpt_path)
                         if hf_model_save:
                             with Timer("save_hf_model", self.all_timings):
@@ -539,7 +666,35 @@ class RayPPOTrainer:
 
                         # 10. Prepare weights for sampling
                         async with self._weight_sync_deadline(), Timer("sync_weights", self.all_timings):
-                            await self.dispatch.save_weights_for_sampler()
+                            if self._ckpt_mirror is not None:
+                                with self._ckpt_mirror.transition_guard("wake_and_sync"):
+                                    await self.dispatch.save_weights_for_sampler()
+                            else:
+                                await self.dispatch.save_weights_for_sampler()
+                        if self._memory_telemetry is not None:
+                            self._memory_telemetry.record(step=self.global_step, phase="post_wake_and_sync")
+                        # Run staggered <=1 MiB shared-FS mirroring strictly AFTER wake + sync completes.
+                        if self._ckpt_mirror is not None and self._checkpoint_mirror_dir:
+                            while self._pending_mirror_ckpts:
+                                src_ckpt = self._pending_mirror_ckpts.pop(0)
+                                dst_ckpt = os.path.join(
+                                    self._checkpoint_mirror_dir, os.path.basename(src_ckpt.rstrip(os.sep))
+                                )
+                                self._ckpt_mirror.mirror_directory(src_ckpt, dst_ckpt)
+                        if (
+                            self._ckpt_mirror is not None
+                            and self._telemetry_mirror_dir
+                            and self._memory_telemetry is not None
+                            and os.path.exists(self._memory_telemetry.jsonl_path)
+                        ):
+                            copy_file_chunked_safe(
+                                self._memory_telemetry.jsonl_path,
+                                os.path.join(
+                                    self._telemetry_mirror_dir,
+                                    os.path.basename(self._memory_telemetry.jsonl_path),
+                                ),
+                                config=self._ckpt_mirror.config,
+                            )
                         # `sync_weights` above is the full bracket: it also pauses and
                         # resumes generation, which under vLLM DP costs seconds of
                         # coordinator quiesce that is not weight-sync work. The
@@ -603,6 +758,39 @@ class RayPPOTrainer:
                     pbar.update(1)
 
                     self.global_step += 1
+
+                    stop_file_reason = self._health_monitor.check_atomic_stop_file(self.global_step - 1)
+                    if stop_file_reason is not None:
+                        # Drain any pending staggered checkpoint & telemetry mirror before clean exit.
+                        if self._ckpt_mirror is not None and self._checkpoint_mirror_dir:
+                            while self._pending_mirror_ckpts:
+                                src_ckpt = self._pending_mirror_ckpts.pop(0)
+                                dst_ckpt = os.path.join(
+                                    self._checkpoint_mirror_dir, os.path.basename(src_ckpt.rstrip(os.sep))
+                                )
+                                self._ckpt_mirror.mirror_directory(src_ckpt, dst_ckpt)
+                        if (
+                            self._ckpt_mirror is not None
+                            and self._telemetry_mirror_dir
+                            and self._memory_telemetry is not None
+                            and os.path.exists(self._memory_telemetry.jsonl_path)
+                        ):
+                            copy_file_chunked_safe(
+                                self._memory_telemetry.jsonl_path,
+                                os.path.join(
+                                    self._telemetry_mirror_dir,
+                                    os.path.basename(self._memory_telemetry.jsonl_path),
+                                ),
+                                config=self._ckpt_mirror.config,
+                            )
+                        logger.info(f"Clean exit via atomic STOP file: {stop_file_reason}")
+                        stop_training = True
+                        break
+
+                    if self._training_control.should_training_stop:
+                        logger.warning("Stopping training cleanly due to training control.")
+                        stop_training = True
+                        break
 
                     if (
                         self.cfg.trainer.max_training_steps is not None
@@ -1410,6 +1598,13 @@ class RayPPOTrainer:
             loss_without_old_logprobs = algorithm.cispo.cispo_anchor == "rollout"
         else:
             loss_without_old_logprobs = algorithm.policy_loss_type in LOSSES_WITHOUT_OLD_LOGPROBS
+        if (
+            getattr(algorithm, "old_logprobs_from_update_forward", False)
+            and self.cfg.trainer.update_epochs_per_batch == 1
+            and self.cfg.trainer.policy_mini_batch_size == self.cfg.trainer.train_batch_size
+            and not algorithm.use_kl_in_reward
+        ):
+            return True
         return (
             loss_without_old_logprobs
             and training_input.get("rollout_logprobs", None) is not None
@@ -1663,6 +1858,24 @@ class RayPPOTrainer:
                 status = self.dispatch.forward_backward_from_staged(model, chunk_refs, loss_normalization=normalization)
                 for k, v in status.metrics.items():
                     all_metrics[k].append(v)
+
+                # Evaluate pre-optimizer-step online mismatch/health monitor BEFORE optim_step.
+                if model == "policy" and self._health_monitor.config.enabled:
+                    decision = self._health_monitor.evaluate_pre_optimizer_step(
+                        self.global_step, status.metrics
+                    )
+                    for hk, hv in decision.metrics.items():
+                        all_metrics[hk].append(hv)
+                    if decision.should_halt:
+                        self._halted_pre_optimizer_step = True
+                        self._last_health_decision = decision
+                        self._training_control.should_training_stop = True
+                        logger.error(
+                            "Halting policy training BEFORE optimizer.step(): {}", decision.reason
+                        )
+                        reduced_metrics = reduce_metrics(all_metrics, sum_loss_metrics=False)
+                        finalize_minibatch_rollout_logprob_diff_std(reduced_metrics)
+                        return reduced_metrics
 
                 # Optimizer step after each mini batch
                 grad_norm = self.dispatch.optim_step(model)

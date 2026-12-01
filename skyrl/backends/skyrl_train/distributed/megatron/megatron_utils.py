@@ -413,6 +413,53 @@ def megatron_grad_buffers_resident(models) -> bool:
 # sleep/wake cycles reuse the live mapping via ``param._offload_cpu_data``.
 # Set SKYRL_FROZEN_OFFLOAD_DIR=0 (or empty) to restore pinned-RAM offload.
 _FROZEN_OFFLOAD_DIR = os.environ.get("SKYRL_FROZEN_OFFLOAD_DIR", "/data/skyrl/frozen-offload")
+_FROZEN_OFFLOAD_MODE = os.environ.get("SKYRL_FROZEN_OFFLOAD_MODE", "pinned_bounce")
+_FROZEN_OFFLOAD_BOUNCE_MB = int(os.environ.get("SKYRL_FROZEN_OFFLOAD_BOUNCE_MB", "64"))
+_FROZEN_NVME_OFFLOADER = None
+
+
+def configure_frozen_param_offload(
+    offload_dir: Optional[str],
+    *,
+    mode: str = "pinned_bounce",
+    bounce_buffer_mb: int = 64,
+) -> None:
+    """Configure runtime frozen-base NVMe offload directory and mode."""
+    global _FROZEN_OFFLOAD_DIR, _FROZEN_OFFLOAD_MODE, _FROZEN_OFFLOAD_BOUNCE_MB, _FROZEN_NVME_OFFLOADER
+    if offload_dir is not None:
+        _FROZEN_OFFLOAD_DIR = offload_dir
+    _FROZEN_OFFLOAD_MODE = mode
+    _FROZEN_OFFLOAD_BOUNCE_MB = max(1, int(bounce_buffer_mb))
+    if _FROZEN_NVME_OFFLOADER is not None:
+        _FROZEN_NVME_OFFLOADER.close()
+        _FROZEN_NVME_OFFLOADER = None
+
+
+def _get_frozen_nvme_offloader():
+    global _FROZEN_NVME_OFFLOADER, _frozen_offload_failed
+    if _frozen_offload_failed or _FROZEN_OFFLOAD_MODE != "pinned_bounce":
+        return None
+    if not _frozen_offload_enabled():
+        return None
+    if _FROZEN_NVME_OFFLOADER is None:
+        from skyrl.backends.skyrl_train.distributed.megatron.frozen_param_offload import (
+            FrozenParamNVMeOffloader,
+        )
+
+        try:
+            _FROZEN_NVME_OFFLOADER = FrozenParamNVMeOffloader(
+                _FROZEN_OFFLOAD_DIR,
+                bounce_buffer_bytes=_FROZEN_OFFLOAD_BOUNCE_MB * 1024 * 1024,
+            )
+        except (OSError, ValueError) as exc:
+            _frozen_offload_failed = True
+            logging.getLogger(__name__).warning(
+                "Pinned-bounce NVMe frozen offload unavailable at %s (%s); falling back to pinned RAM",
+                _FROZEN_OFFLOAD_DIR,
+                exc,
+            )
+            return None
+    return _FROZEN_NVME_OFFLOADER
 
 
 def _frozen_offload_enabled() -> bool:
@@ -509,29 +556,27 @@ def offload_megatron_model_to_cpu(models, is_lora: bool = False):
                     # https://github.com/NVIDIA/Megatron-LM/blob/core_v0.16.0/megatron/core/distributed/param_and_grad_buffer.py#L964
                     buffer.offload_to_cpu(move_params=True, move_grads=False)
 
-            # LoRA-aware offloading: offload non-lora base weights that live
-            # outside the fused Megatron buffers (e.g. HF/bridge "to_wrap" weights).
-            # Frozen weights are immutable, so prefer file-backed mmap copies
-            # (clean, evictable page cache) over pinned RAM; see
-            # _offload_frozen_param_to_file.
-            use_file_offload = _frozen_offload_enabled()
-            for name, param in model_chunk.named_parameters():
-                if (
-                    param.is_cuda
-                    and not param.requires_grad
-                    and "adapter" not in name
-                    and param.data.storage().size() > 0
-                ):
-                    if hasattr(param, "_offload_cpu_data") and param._offload_cpu_data is not None:
-                        # Frozen data never changes: the existing CPU copy
-                        # (file-backed or pinned) is still valid; just free
-                        # the GPU side again.
-                        pass
-                    elif not (use_file_offload and _offload_frozen_param_to_file(name, param)):
-                        cpu_tensor = param.data.detach().cpu().pin_memory()
-                        param._offload_cpu_data = cpu_tensor
-                    param._offload_cuda_numel = param.data.numel()
-                    param.data = torch.empty(0, dtype=param.data.dtype, device=param.data.device)
+            # LoRA-aware offloading: offload frozen non-adapter base weights
+            # outside fused Megatron buffers via single-FD pinned-bounce NVMe offload.
+            nvme_offloader = _get_frozen_nvme_offloader() if is_lora else None
+            if nvme_offloader is not None:
+                nvme_offloader.offload_models([model_chunk], cuda_only=True)
+            else:
+                use_file_offload = _frozen_offload_enabled()
+                for name, param in model_chunk.named_parameters():
+                    if (
+                        param.is_cuda
+                        and not param.requires_grad
+                        and "adapter" not in name
+                        and param.data.storage().size() > 0
+                    ):
+                        if hasattr(param, "_offload_cpu_data") and param._offload_cpu_data is not None:
+                            pass
+                        elif not (use_file_offload and _offload_frozen_param_to_file(name, param)):
+                            cpu_tensor = param.data.detach().cpu().pin_memory()
+                            param._offload_cpu_data = cpu_tensor
+                        param._offload_cuda_numel = param.data.numel()
+                        param.data = torch.empty(0, dtype=param.data.dtype, device=param.data.device)
         else:
             for _, param in model_chunk.named_parameters():
                 param.data = param.data.to("cpu", non_blocking=True)
@@ -548,6 +593,8 @@ def load_megatron_model_to_gpu(models, is_lora: bool = False):
 
             # Restore any LoRA-frozen base weights that were offloaded above.
             device_id = torch.cuda.current_device()
+            if _FROZEN_NVME_OFFLOADER is not None:
+                _FROZEN_NVME_OFFLOADER.reload_models([model_chunk], device=device_id)
             for name, param in model_chunk.named_parameters():
                 if hasattr(param, "_offload_cpu_data") and param.data.storage().size() == 0:
                     restored = param._offload_cpu_data.to(device_id, non_blocking=True)

@@ -28,6 +28,14 @@ from torch import distributed as dist
 from torch import optim
 from transformers import PreTrainedTokenizer
 
+from skyrl.backends.skyrl_train.distributed.megatron.adapter_checkpoint import (
+    collect_per_rank_rng_state,
+    filter_adapter_only_sharded_state_dict,
+    load_per_rank_rng_state,
+    restore_per_rank_rng_state,
+    save_per_rank_rng_state,
+    validate_adapter_checkpoint,
+)
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     load_megatron_grads_to_gpu,
     load_megatron_model_to_gpu,
@@ -449,7 +457,9 @@ class MegatronStrategy(DistributedStrategy):
         # Collect the sharded state dicts for model and optimizer, and full state dict for the scheduler.
         sharded_state_dict = {}
         model_sharded_state_dict = unwrapped_model.sharded_state_dict()
-        if not self.is_lora:
+        if self.is_lora:
+            model_sharded_state_dict = filter_adapter_only_sharded_state_dict(model_sharded_state_dict)
+        else:
             sharded_state_dict["model"] = model_sharded_state_dict
         if optimizer:
             self._ensure_optimizer_state_initialized(optimizer)
@@ -512,7 +522,26 @@ class MegatronStrategy(DistributedStrategy):
         if self.is_lora:
             self._save_lora_adapters(unwrapped_model, ckpt_dir)
 
+        # Persist distinct per-rank 4-stream RNG states (CPU, CUDA, Python, NumPy + Megatron tracker).
+        with io.local_work_dir(ckpt_dir) as work_dir:
+            save_per_rank_rng_state(work_dir, dist.get_rank(), collect_per_rank_rng_state())
+
         dist.barrier()
+        if self.is_lora and not async_save and not io.is_cloud_path(ckpt_dir) and node_local_rank == 0:
+            max_bytes = int(getattr(self.megatron_config, "adapter_ckpt_max_bytes_per_node", 2 * 1024**3))
+            local_gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
+            num_nodes = max(1, (dist.get_world_size() + local_gpus - 1) // local_gpus)
+            val = validate_adapter_checkpoint(
+                ckpt_dir,
+                expected_world_size=1,
+                num_nodes=num_nodes,
+                max_bytes_per_node=max_bytes,
+                require_dataloader_state=False,
+            )
+            if not val.ok:
+                raise RuntimeError(
+                    f"Adapter-only checkpoint validation failed for {ckpt_dir}: {val.errors}"
+                )
         if not async_save:
             # Async path keeps the pending request alive in the queue until its finalize;
             # tearing it down here would orphan that write.
@@ -599,7 +628,9 @@ class MegatronStrategy(DistributedStrategy):
         # Extract sharded state dicts.
         sharded_state_dict = {}
         model_sharded_state_dict = unwrapped_model.sharded_state_dict()
-        if not self.is_lora:
+        if self.is_lora:
+            model_sharded_state_dict = filter_adapter_only_sharded_state_dict(model_sharded_state_dict)
+        else:
             sharded_state_dict["model"] = model_sharded_state_dict
         if optimizer and load_optimizer_states:
             with _without_stub_optimizers(optimizer):
@@ -652,8 +683,16 @@ class MegatronStrategy(DistributedStrategy):
             scheduler.load_state_dict(state_dict["lr_scheduler"])
             self.print("Loaded LR scheduler state dict.")
 
-        # Load RNG state, if present.
-        if "rng" in state_dict:
+        # Restore distinct per-rank 4-stream RNG state when available, falling back to common RNG.
+        rng_loaded = False
+        try:
+            with io.local_read_dir(ckpt_dir) as read_dir:
+                per_rank_rng = load_per_rank_rng_state(read_dir, dist.get_rank())
+            restore_per_rank_rng_state(per_rank_rng)
+            rng_loaded = True
+        except FileNotFoundError:
+            pass
+        if not rng_loaded and "rng" in state_dict:
             self.load_rng_state(state_dict["rng"])
 
         return ckpt_dir, {}

@@ -72,7 +72,12 @@ def compute_minibatch_rollout_logprob_diff_metrics(
 
 def _is_summed_metric(key: str) -> bool:
     """Minibatch-normalized contributions that ``sum_loss_metrics`` sums instead of averaging."""
-    return key == "loss" or key.endswith("_loss") or key in MINIBATCH_SUM_METRICS
+    return (
+        key == "loss"
+        or key.endswith("_loss")
+        or key in MINIBATCH_SUM_METRICS
+        or (key.startswith("health/") and key.endswith("_sum"))
+    )
 
 
 def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = False) -> Dict[str, float]:

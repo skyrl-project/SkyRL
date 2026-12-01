@@ -936,20 +936,40 @@ def validate_inference_engine_cfg(cfg: SkyRLTrainConfig):
             )
 
     lora_cfg = cfg.trainer.policy.model.lora
-    if lora_cfg.sync_mode not in {"disk", "memory"}:
-        raise ValueError(f"trainer.policy.model.lora.sync_mode must be 'disk' or 'memory', got {lora_cfg.sync_mode!r}")
-    if lora_cfg.sync_mode == "memory":
-        # The adapter rides the base-model transport (NCCL broadcast / CUDA IPC)
-        # into the receive engine, which stages it for vLLM's LoRA manager. The
-        # other backends have no such stream to carry it: delta publishes
-        # checkpoint diffs and sharded_rdt bakes a pull plan into model params.
+    if lora_cfg.sync_mode not in {"disk", "memory", "http_weight_transfer"}:
+        raise ValueError(
+            "trainer.policy.model.lora.sync_mode must be 'disk', 'memory', or 'http_weight_transfer', "
+            f"got {lora_cfg.sync_mode!r}"
+        )
+    if lora_cfg.sync_mode in {"memory", "http_weight_transfer"}:
         if cfg.trainer.strategy != "megatron":
-            raise ValueError("lora.sync_mode='memory' is only implemented for trainer.strategy='megatron'")
+            raise ValueError(
+                f"lora.sync_mode={lora_cfg.sync_mode!r} is only implemented for trainer.strategy='megatron'"
+            )
         if lora_cfg.rank <= 0 or cfg.trainer.policy.megatron_config.lora_config.merge_lora:
             raise ValueError(
-                "lora.sync_mode='memory' requires lora.rank > 0 and megatron_config.lora_config.merge_lora=false"
+                f"lora.sync_mode={lora_cfg.sync_mode!r} requires lora.rank > 0 and "
+                "megatron_config.lora_config.merge_lora=false"
             )
-        if ie_cfg.weight_sync_backend != "nccl":
+        if lora_cfg.sync_mode == "http_weight_transfer":
+            if lora_cfg.http_lora_transport not in {"weight_transfer_engine", "http_safetensors"}:
+                raise ValueError(
+                    "trainer.policy.model.lora.http_lora_transport must be 'weight_transfer_engine' "
+                    f"or 'http_safetensors', got {lora_cfg.http_lora_transport!r}"
+                )
+            if ie_cfg.weight_sync_backend == "ipc":
+                raise ValueError(
+                    "Cross-container CUDA IPC ('ipc') is incompatible with "
+                    "lora.sync_mode='http_weight_transfer'; set "
+                    "generator.inference_engine.weight_sync_backend='nccl'."
+                )
+            if lora_cfg.http_lora_transport == "weight_transfer_engine" and ie_cfg.weight_sync_backend != "nccl":
+                raise ValueError(
+                    "lora.sync_mode='http_weight_transfer' with transport='weight_transfer_engine' "
+                    "requires generator.inference_engine.weight_sync_backend='nccl' "
+                    f"(NCCLWeightTransferEngine), got {ie_cfg.weight_sync_backend!r}"
+                )
+        elif ie_cfg.weight_sync_backend != "nccl":
             raise ValueError(
                 "lora.sync_mode='memory' requires generator.inference_engine.weight_sync_backend='nccl' "
                 f"(CUDA IPC when colocated), got {ie_cfg.weight_sync_backend!r}"

@@ -37,6 +37,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_strategy import (
 )
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     _clear_mtp_hybrid_pattern,
+    configure_frozen_param_offload,
     _convert_moe_experts_lora_to_vllm,
     freeze_dsa_indexer,
     freeze_moe_router,
@@ -1295,6 +1296,14 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             optim_config = init_megatron_optim_config(
                 self.cfg.policy.optimizer_config, self.cfg.policy.megatron_config.optimizer_config_kwargs
             )
+            if getattr(self.cfg.policy.megatron_config, 'frozen_param_offload_dir', None) is not None:
+                configure_frozen_param_offload(
+                    self.cfg.policy.megatron_config.frozen_param_offload_dir,
+                    mode='pinned_bounce',
+                    bounce_buffer_mb=int(
+                        getattr(self.cfg.policy.megatron_config, 'frozen_param_offload_bounce_mb', 64)
+                    ),
+                )
             offload_cfg = self.cfg.policy.megatron_config.optimizer_offload_to_disk
             offload_to_disk = None
             if offload_cfg.dir is not None:
@@ -1819,6 +1828,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             resolved_backend = get_transfer_strategy(
                 inference_engine_cfg.weight_sync_backend,
                 self.cfg.placement.colocate_all,
+                lora_sync_mode=getattr(self.cfg.policy.model.lora, "sync_mode", None),
             )
             if resolved_backend not in {"nccl", "ipc"}:
                 raise ValueError(
@@ -1971,12 +1981,20 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 )
         return cached
 
+    def _lora_sync_mode_is_http_weight_transfer(self) -> bool:
+        """Whether adapter sync uses vLLM's unified HTTP + WeightTransferEngine LoRAWeightSink."""
+        return (
+            self._is_lora
+            and not self.cfg.policy.megatron_config.lora_config.merge_lora
+            and self.cfg.policy.model.lora.sync_mode == "http_weight_transfer"
+        )
+
     def _lora_sync_mode_is_memory(self) -> bool:
         """Whether adapter sync ships tensors instead of writing PEFT files."""
         return (
             self._is_lora
             and not self.cfg.policy.megatron_config.lora_config.merge_lora
-            and self.cfg.policy.model.lora.sync_mode == "memory"
+            and self.cfg.policy.model.lora.sync_mode in ("memory", "http_weight_transfer")
         )
 
     def _build_lora_weight_source(self, dtype: "torch.dtype"):
@@ -1991,11 +2009,23 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         # owns, so that span is num_experts / ep_size; the source sends each span
         # once. Any other layout sends every key. The span is verified
         # tensor-by-tensor, so it is only a hint.
+        preserve_3d = bool(
+            lora_cfg.is_3d_lora_weight or megatron_lora_cfg.experts_shared_outer_loras
+        )
         experts_per_shared_adapter = 1
         num_moe_experts = getattr(self.provider, "num_moe_experts", None)
-        if lora_cfg.share_expert_adapters and megatron_lora_cfg.lora_type == "lora" and num_moe_experts:
+        # Never dedupe/alias per-expert keys when streaming 3D shared-outer tensors:
+        # outer tensors already carry dim0==1 with zero replication, and LoRAWeightSink
+        # consumes the 3D tensors directly without alias expansion.
+        if (
+            not preserve_3d
+            and lora_cfg.share_expert_adapters
+            and megatron_lora_cfg.lora_type == "lora"
+            and num_moe_experts
+        ):
             ep_size = max(1, int(self.cfg.policy.megatron_config.expert_model_parallel_size))
             experts_per_shared_adapter = max(1, num_moe_experts // ep_size)
+        is_non_gated = not bool(getattr(self.provider, "gated_linear_unit", True))
         return MegatronLoraAdapterSource(
             dtype=dtype,
             experts_per_shared_adapter=experts_per_shared_adapter,
@@ -2007,6 +2037,9 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 or getattr(self.bridge.hf_pretrained, "model_name_or_path", "")
                 or getattr(self.bridge.hf_pretrained, "name_or_path", "")
             ),
+            preserve_shared_outer_3d=preserve_3d,
+            is_non_gated_moe=is_non_gated,
+            num_moe_experts=num_moe_experts,
         )
 
     async def _publish_lora_adapter_in_memory(
@@ -2078,6 +2111,90 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 sent - exported,
                 time.perf_counter() - sent,
             )
+        torch.distributed.barrier()
+
+    def _get_or_create_http_lora_client(self, engine, sync_cfg):
+        """Return a persistent HttpLoRAWeightTransferClient so weight_version increments monotonically."""
+        from skyrl.backends.skyrl_train.weight_sync.http_lora_transfer import (
+            HttpLoRAWeightTransferClient,
+        )
+
+        existing = getattr(self, "_http_lora_client", None)
+        if existing is None or existing.client is not engine.client:
+            existing = HttpLoRAWeightTransferClient(engine.client, sync_cfg)
+            self._http_lora_client = existing
+        else:
+            existing.config = sync_cfg
+        return existing
+
+    async def _publish_lora_adapter_http_weight_transfer(
+        self,
+        lora_name: str,
+        inference_engine_client,
+    ) -> None:
+        """Push LoRA adapter via unified HTTP /start_weight_update + WeightTransferEngine LoRAWeightSink."""
+        from skyrl.backends.skyrl_train.weight_sync.http_lora_transfer import (
+            HttpLoRASyncConfig,
+            collect_adapter_tensors,
+        )
+
+        source = self._lora_weight_source
+        engine = getattr(self, "_weight_sync_engine", None)
+        if source is None or engine is None:
+            raise RuntimeError("init_weight_sync_state must run before publishing a LoRA adapter")
+
+        lora_cfg = self.cfg.policy.model.lora
+        resolved_name = lora_cfg.lora_name or lora_name
+        rank = torch.distributed.get_rank()
+        source.set_lora_name(resolved_name)
+        await self._weight_sync_thread(source.prepare)
+
+        sync_cfg = HttpLoRASyncConfig(
+            lora_name=resolved_name,
+            lora_int_id=int(lora_cfg.lora_int_id),
+            rank=int(lora_cfg.rank),
+            alpha=float(lora_cfg.alpha),
+            is_3d_lora_weight=bool(
+                lora_cfg.is_3d_lora_weight
+                or self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras
+            ),
+            enable_moe_shared_loras=bool(
+                self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras
+            ),
+            reset_prefix_cache=True,
+            verify_checksums=bool(lora_cfg.verify_lora_checksums),
+            transport=str(lora_cfg.http_lora_transport),
+        )
+        peft_config = dict(source.receive_target["adapter_config"]) if rank == 0 else {}
+        torch.distributed.barrier()
+
+        if sync_cfg.transport == "http_safetensors":
+            try:
+                if rank == 0:
+                    tensors = collect_adapter_tensors(source.iter_full())
+                    http_client = self._get_or_create_http_lora_client(engine, sync_cfg)
+                    result = await self._weight_sync_thread(
+                        lambda: http_client.sync_via_http_safetensors(tensors, peft_config=peft_config)
+                    )
+                    self._last_lora_sync_result = result
+            finally:
+                # Reset prepared state on ALL ranks so step N+1 runs collective prepare() in lockstep.
+                source.reset_prepared()
+        else:
+            with self._expandable_segments_disabled_for_sync(
+                force=engine.skyrl_force_disable_expandable_segments
+            ):
+                if rank == 0:
+                    http_client = self._get_or_create_http_lora_client(engine, sync_cfg)
+                    result = await self._weight_sync_thread(
+                        lambda: http_client.sync_via_weight_transfer_engine(
+                            engine, peft_config=peft_config
+                        )
+                    )
+                    self._last_lora_sync_result = result
+                else:
+                    await self._weight_sync_thread(engine.send_weights)
+
         torch.distributed.barrier()
 
     async def _save_lora_adapters_and_sync(
@@ -2215,10 +2332,18 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             # before we get here; sync that adapter to vLLM under its own name
             # so sample(model=<model_id>) routes correctly. Single-tenant
             # (model_id=None) keeps the legacy shared path + name.
-            cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            # Unified HTTP LoRA sync resets prefix cache atomically inside /finish_weight_update;
+            # avoid issuing a redundant second reset task.
+            cache_reset_task = (
+                None
+                if self._lora_sync_mode_is_http_weight_transfer()
+                else self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            )
             torch.cuda.empty_cache()
             lora_name, lora_sync_path = self._resolve_lora_sync_target(model_id)
-            if self._lora_sync_mode_is_memory():
+            if self._lora_sync_mode_is_http_weight_transfer():
+                await self._publish_lora_adapter_http_weight_transfer(lora_name, inference_engine_client)
+            elif self._lora_sync_mode_is_memory():
                 await self._publish_lora_adapter_in_memory(lora_name, inference_engine_client)
             else:
                 await self._save_lora_adapters_and_sync(lora_sync_path, inference_engine_client, lora_name=lora_name)

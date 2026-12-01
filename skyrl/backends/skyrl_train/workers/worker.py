@@ -597,6 +597,7 @@ class Worker(DistributedTorchRayActor):
             server_urls=list(inference_engine_client.server_urls),
             data_parallel_size=int(inference_engine_client.data_parallel_size),
             base_model_path=self.cfg.policy.model.path,
+            lora_sync_mode=getattr(self.cfg.policy.model.lora, "sync_mode", None),
         )
 
         # # Register signal handlers for termination only on rank 0
@@ -1624,7 +1625,11 @@ class PolicyWorkerBase(Worker):
         safe_model_id = os.path.basename(model_id) if model_id is not None else None
         if safe_model_id:
             return safe_model_id, os.path.join(base_sync_path, safe_model_id)
-        return SKYRL_LORA_ADAPTER_NAME, base_sync_path
+        configured_name = getattr(self.cfg.policy.model.lora, "lora_name", None)
+        return (
+            configured_name or os.environ.get("SKYRL_LORA_ADAPTER_NAME") or SKYRL_LORA_ADAPTER_NAME,
+            base_sync_path,
+        )
 
     def swap_to_adapter(self, model_id: str) -> None:
         """Make ``model_id`` the live LoRA adapter on this worker."""

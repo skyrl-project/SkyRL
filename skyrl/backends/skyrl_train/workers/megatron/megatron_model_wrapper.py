@@ -90,6 +90,7 @@ from skyrl.backends.skyrl_train.workers.worker_utils import (
     compute_minibatch_rollout_logprob_diff_metrics,
 )
 from skyrl.train.config import TrainerConfig
+from skyrl.train.utils.health_monitor import compute_online_mismatch_metrics
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
 
@@ -936,6 +937,10 @@ class MegatronModelWrapper:
                 )
 
             action_log_probs = token_logprobs[:, -num_actions:]
+            if old_action_log_probs is None and getattr(
+                self.cfg.algorithm, "old_logprobs_from_update_forward", False
+            ):
+                old_action_log_probs = action_log_probs.detach()
             if self._fused_lm_head_block_sparse and resolved_loss_name != PolicyLossType.CROSS_ENTROPY:
                 # Several RL objectives form ratios before applying loss_mask.
                 # Give inactive operands the same finite value so masked rows
@@ -1193,6 +1198,17 @@ class MegatronModelWrapper:
             metrics.update(
                 compute_minibatch_rollout_logprob_diff_metrics(action_log_probs, rollout_action_logprobs, loss_mask)
             )
+            if rollout_action_logprobs is not None:
+                ref_old_lp = (
+                    old_action_log_probs if old_action_log_probs is not None else action_log_probs.detach()
+                )
+                metrics.update(
+                    compute_online_mismatch_metrics(
+                        ref_old_lp,
+                        rollout_action_logprobs,
+                        loss_mask,
+                    )
+                )
             return loss_output(loss, metrics)
 
         def forward_step(batch_iter, model):

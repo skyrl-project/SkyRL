@@ -163,6 +163,16 @@ class SkyRLLoraConfig(BaseConfig):
     keys are folded into ``in_proj_qkv`` the same way. Megatron only."""
 
     max_lora_rank: Optional[int] = None
+    lora_int_id: int = 1
+    """Pinned LoRA adapter slot integer ID for unified HTTP weight transfer."""
+    lora_name: Optional[str] = None
+    """Explicit adapter name registered on inference servers (defaults to SkyRL default when None)."""
+    is_3d_lora_weight: bool = False
+    """Send MoE expert LoRA adapters in zero-replication 3D shared-outer format."""
+    verify_lora_checksums: bool = False
+    """Verify post-sync adapter buffer checksums via /weight_checker on every DP server."""
+    http_lora_transport: str = "weight_transfer_engine"
+    """Transport for sync_mode='http_weight_transfer': 'weight_transfer_engine' or 'http_safetensors'."""
     """vLLM ``max_lora_rank`` for adapter-only weight sync; defaults to ``rank``. Must be at least
     the largest per-module rank, which exceeds ``rank`` when ``init_adapter_path`` carries a
     ``rank_pattern`` or when Megatron (``merge_lora=false``) fuses several adapted projections into
@@ -633,6 +643,12 @@ class MegatronConfig(BaseConfig):
     optimizer_offload_to_disk: MegatronOptimizerOffloadToDiskConfig = field(
         default_factory=MegatronOptimizerOffloadToDiskConfig
     )
+    frozen_param_offload_dir: Optional[str] = None
+    """Node-local NVMe directory for pinned-bounce + POSIX_FADV_DONTNEED frozen-base offload."""
+    frozen_param_offload_bounce_mb: int = 64
+    """Reusable pinned-host bounce buffer size in MiB for frozen-base NVMe offload/reload."""
+    adapter_ckpt_max_bytes_per_node: int = 2 * 1024**3
+    """Maximum expected adapter-only checkpoint footprint per node in bytes (default 2 GiB)."""
     """Hold the optimizer state on node-local disk; off unless ``optimizer_offload_to_disk.dir`` is set."""
     fp8: Optional[str] = None
     """TransformerEngine FP8 compute format for linear-layer GEMMs, e.g. ``"e4m3"`` or
@@ -1194,6 +1210,17 @@ class OffPolicyCorrectionConfig(BaseConfig):
     """Set to mask per-token when IS ratio < `token_mask_is_threshold_low`. ``None`` to disable."""
     token_mask_is_threshold_high: Optional[float] = None
     """Set to mask per-token when IS ratio > `token_mask_is_threshold_high`. ``None`` to disable."""
+    tis_imp_ratio_cap: Optional[float] = None
+    """Convenience alias for token-level TIS cap (sets ``token_tis_ratio_clip_high`` and enables
+    ``tis_ratio_type='token'`` when unset)."""
+
+    def __post_init__(self) -> None:
+        if self.tis_imp_ratio_cap is not None:
+            if self.tis_imp_ratio_cap <= 0:
+                raise ValueError(f"tis_imp_ratio_cap must be > 0, got {self.tis_imp_ratio_cap}")
+            self.token_tis_ratio_clip_high = float(self.tis_imp_ratio_cap)
+            if self.tis_ratio_type is None:
+                self.tis_ratio_type = "token"
 
 
 @dataclass
@@ -1216,6 +1243,9 @@ class AlgorithmConfig(BaseConfig):
     use_entropy_loss: bool = False
     """Add an entropy bonus to the policy loss.
     This encourages exploration by penalizing low-entropy (overly confident) policies."""
+    old_logprobs_from_update_forward: bool = False
+    """Detach ``old_log_probs`` from the single update forward pass (before optimizer.step())
+    instead of running a redundant separate pre-update forward pass."""
     entropy_loss_coef: float = 0.01
     """Coefficient for the entropy loss term. Only used when ``use_entropy_loss=True``."""
     temperature: Optional[float] = None
@@ -1977,6 +2007,23 @@ class TrainerConfig(BaseConfig):
     """Logger to use: ``"wandb"``, ``"mlflow"``, ``"swanlab"``, ``"tensorboard"``, or ``"console"``.
     See https://docs.skyrl.ai/docs/checkpointing-logging/logging"""
     enable_ray_gpu_monitor: bool = True
+    stop_file_path: Optional[str] = None
+    """Optional atomic STOP sentinel file path for clean exit after checkpoint/eval/mirror completion."""
+    memory_telemetry_path: Optional[str] = None
+    """Optional persistent JSONL path for 7-phase host/cgroup/CUDA/NVMe memory telemetry."""
+    memory_telemetry_mirror_dir: Optional[str] = None
+    """Optional shared-FS directory to mirror telemetry JSONL in <=1 MiB chunks."""
+    checkpoint_mirror_dir: Optional[str] = None
+    """Optional shared-FS directory for staggered <=1 MiB checkpoint mirroring outside sleep/wake/sync."""
+    enable_online_health_monitor: bool = False
+    """Enable pre-optimizer-step logprob mismatch, clip-outlier, and tail-KL trend stop monitor."""
+    health_monitor_hard_stop_logprob_mae: float = 0.04
+    health_monitor_target_logprob_mae: float = 0.02
+    health_monitor_clip_outlier_fraction_max: float = 0.05
+    health_monitor_tail_kl_rise_limit: float = 0.30
+    health_monitor_tail_kl_window_size: int = 10
+    health_monitor_tail_kl_consecutive_windows: int = 2
+    health_monitor_diagnostic_dir: Optional[str] = None
     """Enable background Ray GPU/RAM metrics collection and logging to wandb."""
     log_mfu: bool = True
     """Log model FLOPs utilization (MFU) metrics for policy training each step.

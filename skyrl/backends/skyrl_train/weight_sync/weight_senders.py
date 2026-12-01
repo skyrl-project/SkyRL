@@ -189,6 +189,7 @@ def build_trainer_engine(
     server_urls: list,
     data_parallel_size: int,
     base_model_path: Optional[str] = None,
+    lora_sync_mode: Optional[str] = None,
 ) -> Any:
     """Resolve the backend, build this rank's source, rendezvous, and return the engine.
 
@@ -222,7 +223,9 @@ def build_trainer_engine(
     from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
     from skyrl.train.utils.utils import str_to_torch_dtype
 
-    backend = get_transfer_strategy(ie_cfg.weight_sync_backend, colocate_all)
+    backend = get_transfer_strategy(
+        ie_cfg.weight_sync_backend, colocate_all, lora_sync_mode=lora_sync_mode
+    )
     if getattr(ie_cfg, "fp8_weight_sync_mode", None) is not None and backend not in {"nccl", "ipc"}:
         raise ValueError("Serialized FP8 weight sync requires the NCCL or CUDA-IPC push backend, " f"got {backend!r}.")
     dtype = str_to_torch_dtype(ie_cfg.model_dtype)
