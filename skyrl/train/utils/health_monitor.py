@@ -35,7 +35,7 @@ class MismatchHealthMonitorConfig:
     enabled: bool = True
     target_logprob_mae: float = 0.02
     hard_stop_logprob_mae: float = 0.04
-    clip_window_low: float = math.log(0.80)   # -0.22314355
+    clip_window_low: float = math.log(0.80)  # -0.22314355
     clip_window_high: float = math.log(1.28)  # +0.24686008
     clip_outlier_token_fraction_max: float = 0.05
     tail_kl_delta_threshold: float = 1.0
@@ -55,9 +55,7 @@ class MismatchHealthMonitorConfig:
         if self.tail_kl_window_size < 1:
             raise ValueError(f"tail_kl_window_size must be >= 1, got {self.tail_kl_window_size}")
         if self.tail_kl_consecutive_windows < 1:
-            raise ValueError(
-                f"tail_kl_consecutive_windows must be >= 1, got {self.tail_kl_consecutive_windows}"
-            )
+            raise ValueError(f"tail_kl_consecutive_windows must be >= 1, got {self.tail_kl_consecutive_windows}")
 
 
 @dataclass
@@ -160,15 +158,11 @@ def reconstruct_token_weighted_health_metrics(metrics: Mapping[str, float]) -> D
         if "health/abs_diff_sum" in out:
             out["health/logprob_mae"] = float(out["health/abs_diff_sum"]) / float(valid_sum)
         if "health/clip_outlier_count_sum" in out:
-            out["health/clip_outlier_token_fraction"] = (
-                float(out["health/clip_outlier_count_sum"]) / float(valid_sum)
-            )
+            out["health/clip_outlier_token_fraction"] = float(out["health/clip_outlier_count_sum"]) / float(valid_sum)
         if "health/tail_kl_sum" in out:
             out["health/tail_kl_contribution"] = float(out["health/tail_kl_sum"]) / float(valid_sum)
         if "health/tail_token_count_sum" in out:
-            out["health/tail_token_fraction"] = (
-                float(out["health/tail_token_count_sum"]) / float(valid_sum)
-            )
+            out["health/tail_token_fraction"] = float(out["health/tail_token_count_sum"]) / float(valid_sum)
         out["health/num_valid_tokens"] = float(valid_sum)
     if "health/logprob_max_abs_max" in out:
         out["health/logprob_max_abs"] = float(out["health/logprob_max_abs_max"])
@@ -299,9 +293,7 @@ class OnlineMismatchHealthMonitor:
                         self._consecutive_tail_kl_breaches += 1
                     else:
                         self._consecutive_tail_kl_breaches = 0
-                    out_metrics["health/consecutive_tail_kl_breaches"] = float(
-                        self._consecutive_tail_kl_breaches
-                    )
+                    out_metrics["health/consecutive_tail_kl_breaches"] = float(self._consecutive_tail_kl_breaches)
                     if self._consecutive_tail_kl_breaches >= self.config.tail_kl_consecutive_windows:
                         reason = (
                             f"Tail-KL trend stop before optimizer.step() at step {step}: "
@@ -383,8 +375,7 @@ class OnlineMismatchHealthMonitor:
             bundle["loss_mask"] = loss_mask.detach().cpu()
         if adapter_state is not None:
             bundle["adapter_state"] = {
-                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
-                for k, v in adapter_state.items()
+                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v) for k, v in adapter_state.items()
             }
         if manifests is not None:
             bundle["manifests"] = dict(manifests)

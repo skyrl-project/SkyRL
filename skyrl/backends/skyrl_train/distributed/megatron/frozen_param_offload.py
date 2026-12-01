@@ -358,11 +358,7 @@ class FrozenParamNVMeOffloader:
                 if device is not None:
                     target_device = torch.device(device)
                 elif entry.device_type == "cuda":
-                    idx = (
-                        entry.device_index
-                        if entry.device_index is not None
-                        else torch.cuda.current_device()
-                    )
+                    idx = entry.device_index if entry.device_index is not None else torch.cuda.current_device()
                     target_device = torch.device("cuda", idx)
                 else:
                     target_device = torch.device(entry.device_type)
@@ -384,9 +380,7 @@ class FrozenParamNVMeOffloader:
                         _pread_all(fd, mv, entry.file_offset + rel_offset)
                         if hasher is not None:
                             hasher.update(mv)
-                        raw_dst[rel_offset : rel_offset + chunk_len].copy_(
-                            host_slice, non_blocking=is_cuda
-                        )
+                        raw_dst[rel_offset : rel_offset + chunk_len].copy_(host_slice, non_blocking=is_cuda)
                         if is_cuda:
                             torch.cuda.current_stream().synchronize()
                         rel_offset += chunk_len

@@ -29,12 +29,7 @@ ADAPTER_SHARD_PREFIX = "adapter_tp"
 def is_adapter_parameter_key(key: str) -> bool:
     """Return True if a state-dict key belongs to a LoRA adapter parameter."""
     lower = key.lower()
-    return (
-        ".adapter." in lower
-        or lower.startswith("adapter.")
-        or ".lora_a" in lower
-        or ".lora_b" in lower
-    )
+    return ".adapter." in lower or lower.startswith("adapter.") or ".lora_a" in lower or ".lora_b" in lower
 
 
 def filter_adapter_only_sharded_state_dict(
@@ -186,13 +181,9 @@ def validate_adapter_checkpoint(
     rng_shards = [e for e in entries if e.startswith(PER_RANK_RNG_PREFIX) and e.endswith(".pt")]
 
     if len(adapter_shards) < expected_world_size:
-        errors.append(
-            f"Expected at least {expected_world_size} adapter shards, found {len(adapter_shards)}"
-        )
+        errors.append(f"Expected at least {expected_world_size} adapter shards, found {len(adapter_shards)}")
     if len(rng_shards) < expected_world_size:
-        errors.append(
-            f"Expected at least {expected_world_size} per-rank RNG shards, found {len(rng_shards)}"
-        )
+        errors.append(f"Expected at least {expected_world_size} per-rank RNG shards, found {len(rng_shards)}")
 
     has_dataloader = os.path.exists(os.path.join(ckpt_dir, dataloader_filename)) or os.path.exists(
         os.path.join(os.path.dirname(ckpt_dir.rstrip(os.sep)), dataloader_filename)

@@ -26,12 +26,12 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional
+from typing import Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
-MAX_SAFE_WRITE_CHUNK_BYTES = 1024 * 1024      # 1 MiB hard ceiling
-MAX_SAFE_READ_CHUNK_BYTES = 4 * 1024 * 1024   # 4 MiB hard ceiling
+MAX_SAFE_WRITE_CHUNK_BYTES = 1024 * 1024  # 1 MiB hard ceiling
+MAX_SAFE_READ_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB hard ceiling
 
 
 @dataclass
@@ -48,13 +48,11 @@ class ChunkedMirrorConfig:
     def __post_init__(self) -> None:
         if not (4096 <= self.write_chunk_bytes <= MAX_SAFE_WRITE_CHUNK_BYTES):
             raise ValueError(
-                f"write_chunk_bytes must be in [4096, {MAX_SAFE_WRITE_CHUNK_BYTES}], "
-                f"got {self.write_chunk_bytes}"
+                f"write_chunk_bytes must be in [4096, {MAX_SAFE_WRITE_CHUNK_BYTES}], " f"got {self.write_chunk_bytes}"
             )
         if not (4096 <= self.read_chunk_bytes <= MAX_SAFE_READ_CHUNK_BYTES):
             raise ValueError(
-                f"read_chunk_bytes must be in [4096, {MAX_SAFE_READ_CHUNK_BYTES}], "
-                f"got {self.read_chunk_bytes}"
+                f"read_chunk_bytes must be in [4096, {MAX_SAFE_READ_CHUNK_BYTES}], " f"got {self.read_chunk_bytes}"
             )
         if self.max_efault_retries < 1:
             raise ValueError(f"max_efault_retries must be >= 1, got {self.max_efault_retries}")
@@ -129,9 +127,7 @@ def sha256_file_chunked(
 ) -> str:
     """Compute SHA256 of ``path`` using ``<= 4 MiB`` reads and ``POSIX_FADV_DONTNEED``."""
     if not (4096 <= read_chunk_bytes <= MAX_SAFE_READ_CHUNK_BYTES):
-        raise ValueError(
-            f"read_chunk_bytes must be in [4096, {MAX_SAFE_READ_CHUNK_BYTES}], got {read_chunk_bytes}"
-        )
+        raise ValueError(f"read_chunk_bytes must be in [4096, {MAX_SAFE_READ_CHUNK_BYTES}], got {read_chunk_bytes}")
     hasher = hashlib.sha256()
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -185,9 +181,7 @@ def copy_file_chunked_safe(
             pos = 0
             while pos < len(block_view):
                 sub = block_view[pos : pos + cfg.write_chunk_bytes]
-                total_efault_retries += _write_chunk_with_efault_retry(
-                    dst_fd, sub, max_retries=cfg.max_efault_retries
-                )
+                total_efault_retries += _write_chunk_with_efault_retry(dst_fd, sub, max_retries=cfg.max_efault_retries)
                 sub_len = len(sub)
                 pos += sub_len
                 total_bytes += sub_len
@@ -216,10 +210,7 @@ def copy_file_chunked_safe(
     if cfg.verify_sha256:
         dst_digest = sha256_file_chunked(dst_path, read_chunk_bytes=cfg.read_chunk_bytes)
         if dst_digest != src_digest:
-            raise IOError(
-                f"Mirrored file SHA256 mismatch for {dst_path}: "
-                f"src={src_digest}, dst={dst_digest}"
-            )
+            raise IOError(f"Mirrored file SHA256 mismatch for {dst_path}: " f"src={src_digest}, dst={dst_digest}")
 
     return MirrorFileResult(
         src_path=src_path,
@@ -292,9 +283,7 @@ class StaggeredDirectoryMirror:
     ) -> MirrorDirectoryResult:
         """Mirror ``src_dir`` into ``dst_dir`` one node at a time in safe chunks."""
         if self.in_transition and not allow_during_transition:
-            raise RuntimeError(
-                "Refusing to run shared-filesystem mirror during an active sleep/wake/sync transition"
-            )
+            raise RuntimeError("Refusing to run shared-filesystem mirror during an active sleep/wake/sync transition")
 
         started = time.perf_counter()
         os.makedirs(dst_dir, exist_ok=True)
@@ -319,9 +308,7 @@ class StaggeredDirectoryMirror:
         try:
             for rel in rel_files:
                 if self.in_transition and not allow_during_transition:
-                    raise RuntimeError(
-                        f"Mirror aborted before {rel!r}: sleep/wake/sync transition started"
-                    )
+                    raise RuntimeError(f"Mirror aborted before {rel!r}: sleep/wake/sync transition started")
                 src_file = os.path.join(src_dir, rel)
                 dst_file = os.path.join(dst_dir, rel)
                 res = copy_file_chunked_safe(src_file, dst_file, config=self.config)

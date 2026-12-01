@@ -79,6 +79,13 @@ from skyrl.train.utils import (
     get_ray_pg_ready_with_timeout,
     trainer_utils,
 )
+from skyrl.train.utils.callbacks import (
+    CallbackHandler,
+    CallbackInput,
+    ReleaseOptimizerStateFilesCallback,
+    TrainingCallback,
+    TrainingControl,
+)
 from skyrl.train.utils.health_monitor import (
     MismatchHealthMonitorConfig,
     OnlineMismatchHealthMonitor,
@@ -87,20 +94,13 @@ from skyrl.train.utils.memory_telemetry import (
     MemoryTelemetryLogger,
     check_dynamic_save_headroom,
 )
+from skyrl.train.utils.mfu import MFUTracker, mfu_support
+from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.storage_mirror import (
     ChunkedMirrorConfig,
     StaggeredDirectoryMirror,
     copy_file_chunked_safe,
 )
-from skyrl.train.utils.callbacks import (
-    CallbackHandler,
-    CallbackInput,
-    ReleaseOptimizerStateFilesCallback,
-    TrainingCallback,
-    TrainingControl,
-)
-from skyrl.train.utils.mfu import MFUTracker, mfu_support
-from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trainer_utils import (
     GLOBAL_STEP_PREFIX,
@@ -184,39 +184,35 @@ class RayPPOTrainer:
         self._training_control = TrainingControl()
         self._health_monitor = OnlineMismatchHealthMonitor(
             MismatchHealthMonitorConfig(
-                enabled=bool(getattr(cfg.trainer, 'enable_online_health_monitor', False)),
-                target_logprob_mae=float(getattr(cfg.trainer, 'health_monitor_target_logprob_mae', 0.02)),
-                hard_stop_logprob_mae=float(getattr(cfg.trainer, 'health_monitor_hard_stop_logprob_mae', 0.04)),
+                enabled=bool(getattr(cfg.trainer, "enable_online_health_monitor", False)),
+                target_logprob_mae=float(getattr(cfg.trainer, "health_monitor_target_logprob_mae", 0.02)),
+                hard_stop_logprob_mae=float(getattr(cfg.trainer, "health_monitor_hard_stop_logprob_mae", 0.04)),
                 clip_outlier_token_fraction_max=float(
-                    getattr(cfg.trainer, 'health_monitor_clip_outlier_fraction_max', 0.05)
+                    getattr(cfg.trainer, "health_monitor_clip_outlier_fraction_max", 0.05)
                 ),
-                tail_kl_window_size=int(getattr(cfg.trainer, 'health_monitor_tail_kl_window_size', 10)),
-                tail_kl_relative_rise_limit=float(
-                    getattr(cfg.trainer, 'health_monitor_tail_kl_rise_limit', 0.30)
-                ),
-                tail_kl_consecutive_windows=int(
-                    getattr(cfg.trainer, 'health_monitor_tail_kl_consecutive_windows', 2)
-                ),
-                stop_file_path=getattr(cfg.trainer, 'stop_file_path', None),
-                diagnostic_dump_dir=getattr(cfg.trainer, 'health_monitor_diagnostic_dir', None),
+                tail_kl_window_size=int(getattr(cfg.trainer, "health_monitor_tail_kl_window_size", 10)),
+                tail_kl_relative_rise_limit=float(getattr(cfg.trainer, "health_monitor_tail_kl_rise_limit", 0.30)),
+                tail_kl_consecutive_windows=int(getattr(cfg.trainer, "health_monitor_tail_kl_consecutive_windows", 2)),
+                stop_file_path=getattr(cfg.trainer, "stop_file_path", None),
+                diagnostic_dump_dir=getattr(cfg.trainer, "health_monitor_diagnostic_dir", None),
             )
         )
         self._halted_pre_optimizer_step = False
         self._last_health_decision = None
-        mem_path = getattr(cfg.trainer, 'memory_telemetry_path', None)
+        mem_path = getattr(cfg.trainer, "memory_telemetry_path", None)
         self._memory_telemetry = (
             MemoryTelemetryLogger(
                 mem_path,
-                nvme_path=getattr(cfg.trainer.policy.megatron_config, 'frozen_param_offload_dir', None),
+                nvme_path=getattr(cfg.trainer.policy.megatron_config, "frozen_param_offload_dir", None),
             )
             if mem_path
             else None
         )
         self._non_save_host_peak_bytes: int = 0
         self._measured_save_delta_bytes: int = 0
-        mirror_dir = getattr(cfg.trainer, 'checkpoint_mirror_dir', None)
+        mirror_dir = getattr(cfg.trainer, "checkpoint_mirror_dir", None)
         self._checkpoint_mirror_dir = mirror_dir
-        self._telemetry_mirror_dir = getattr(cfg.trainer, 'memory_telemetry_mirror_dir', None)
+        self._telemetry_mirror_dir = getattr(cfg.trainer, "memory_telemetry_mirror_dir", None)
         self._ckpt_mirror = (
             StaggeredDirectoryMirror(config=ChunkedMirrorConfig())
             if (mirror_dir or self._telemetry_mirror_dir)
@@ -621,9 +617,7 @@ class RayPPOTrainer:
                         if will_save_ckpts:
                             pre_save_bytes = 0
                             if self._memory_telemetry is not None:
-                                pre_snap = self._memory_telemetry.collect(
-                                    step=self.global_step, phase="pre_ckpt_save"
-                                )
+                                pre_snap = self._memory_telemetry.collect(step=self.global_step, phase="pre_ckpt_save")
                                 pre_save_bytes = pre_snap.cgroup_memory_current_bytes or 0
                                 host_limit = pre_snap.cgroup_memory_max_bytes or pre_snap.mem_total_bytes
                                 if host_limit and self._non_save_host_peak_bytes > 0:
@@ -639,14 +633,10 @@ class RayPPOTrainer:
                             with Timer("save_checkpoints", self.all_timings):
                                 ckpt_path = self.save_checkpoints()
                             if self._memory_telemetry is not None:
-                                post_snap = self._memory_telemetry.record(
-                                    step=self.global_step, phase="ckpt_save_peak"
-                                )
+                                post_snap = self._memory_telemetry.record(step=self.global_step, phase="ckpt_save_peak")
                                 if post_snap.cgroup_memory_current_bytes is not None and pre_save_bytes > 0:
                                     delta = max(0, post_snap.cgroup_memory_current_bytes - pre_save_bytes)
-                                    self._measured_save_delta_bytes = max(
-                                        self._measured_save_delta_bytes, delta
-                                    )
+                                    self._measured_save_delta_bytes = max(self._measured_save_delta_bytes, delta)
                             if self._checkpoint_mirror_dir and ckpt_path:
                                 self._pending_mirror_ckpts.append(ckpt_path)
                             self._fire("on_save", ckpt_path=ckpt_path)
@@ -1378,6 +1368,17 @@ class RayPPOTrainer:
         # these use the full generator output
         rewards: Union[List[float], List[List[float]]] = generator_output["rewards"]
         responses: List[List[int]] = generator_output["response_ids"]
+        if (
+            os.environ.get("SKYRL_SYNTHETIC_INTRA_GROUP_RANK_REWARD", "").strip().lower() in ("1", "true", "yes")
+            and rewards
+            and not isinstance(rewards[0], list)
+        ):
+            from skyrl.backends.skyrl_train.patches.megatron.ergo import (
+                apply_synthetic_intra_group_rank_rewards,
+            )
+
+            rewards, synth_metrics = apply_synthetic_intra_group_rank_rewards(rewards, uids, responses)
+            self.all_metrics.update(synth_metrics)
         per_token_rewards: List[List[float]] = []
 
         # Check if rewards are already token-level (List[List[float]]) or response-level (List[float])
@@ -1861,18 +1862,14 @@ class RayPPOTrainer:
 
                 # Evaluate pre-optimizer-step online mismatch/health monitor BEFORE optim_step.
                 if model == "policy" and self._health_monitor.config.enabled:
-                    decision = self._health_monitor.evaluate_pre_optimizer_step(
-                        self.global_step, status.metrics
-                    )
+                    decision = self._health_monitor.evaluate_pre_optimizer_step(self.global_step, status.metrics)
                     for hk, hv in decision.metrics.items():
                         all_metrics[hk].append(hv)
                     if decision.should_halt:
                         self._halted_pre_optimizer_step = True
                         self._last_health_decision = decision
                         self._training_control.should_training_stop = True
-                        logger.error(
-                            "Halting policy training BEFORE optimizer.step(): {}", decision.reason
-                        )
+                        logger.error("Halting policy training BEFORE optimizer.step(): {}", decision.reason)
                         reduced_metrics = reduce_metrics(all_metrics, sum_loss_metrics=False)
                         finalize_minibatch_rollout_logprob_diff_std(reduced_metrics)
                         return reduced_metrics

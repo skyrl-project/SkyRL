@@ -539,9 +539,7 @@ class MegatronStrategy(DistributedStrategy):
                 require_dataloader_state=False,
             )
             if not val.ok:
-                raise RuntimeError(
-                    f"Adapter-only checkpoint validation failed for {ckpt_dir}: {val.errors}"
-                )
+                raise RuntimeError(f"Adapter-only checkpoint validation failed for {ckpt_dir}: {val.errors}")
         if not async_save:
             # Async path keeps the pending request alive in the queue until its finalize;
             # tearing it down here would orphan that write.

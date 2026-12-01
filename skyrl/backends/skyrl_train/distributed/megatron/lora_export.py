@@ -193,27 +193,20 @@ def pack_shared_outer_moe_lora_3d(
             elif proj in ("w2", "down_proj", "linear_fc2"):
                 wire_proj = "w2"
             else:
-                raise ValueError(
-                    f"Unsupported non-gated MoE LoRA projection {proj!r} in key {key!r}"
-                )
+                raise ValueError(f"Unsupported non-gated MoE LoRA projection {proj!r} in key {key!r}")
             wire_key = f"{prefix}.{wire_proj}.{ab}.weight"
             if wire_proj == "w1" and ab == "lora_A" and tensor.shape[0] == 1:
                 stats["shared_outer_tensors"] += 1
                 if num_moe_experts and num_moe_experts > 1:
-                    stats["saved_replication_bytes"] += (
-                        (num_moe_experts - 1) * tensor.numel() * tensor.element_size()
-                    )
+                    stats["saved_replication_bytes"] += (num_moe_experts - 1) * tensor.numel() * tensor.element_size()
             elif wire_proj == "w2" and ab == "lora_B" and tensor.shape[0] == 1:
                 stats["shared_outer_tensors"] += 1
                 if num_moe_experts and num_moe_experts > 1:
-                    stats["saved_replication_bytes"] += (
-                        (num_moe_experts - 1) * tensor.numel() * tensor.element_size()
-                    )
+                    stats["saved_replication_bytes"] += (num_moe_experts - 1) * tensor.numel() * tensor.element_size()
             else:
                 if num_moe_experts is not None and tensor.shape[0] != num_moe_experts:
                     raise ValueError(
-                        f"3D expert tensor {key!r} has expert dim {tensor.shape[0]}, "
-                        f"expected {num_moe_experts}"
+                        f"3D expert tensor {key!r} has expert dim {tensor.shape[0]}, " f"expected {num_moe_experts}"
                     )
                 stats["per_expert_3d_tensors"] += 1
             packed[wire_key] = tensor.contiguous()
@@ -277,23 +270,15 @@ def verify_shared_outer_3d_wire_shapes(
             raise ValueError(f"Expected 3D MoE LoRA tensor for {key!r}, got shape {tuple(tensor.shape)}")
         if key.endswith(".w1.lora_A.weight") or key.endswith(".w3.lora_A.weight"):
             if tensor.shape[0] != 1 or tensor.shape[1] != rank:
-                raise ValueError(
-                    f"Expected [1, {rank}, K] for shared-outer {key!r}, got {tuple(tensor.shape)}"
-                )
+                raise ValueError(f"Expected [1, {rank}, K] for shared-outer {key!r}, got {tuple(tensor.shape)}")
         elif key.endswith(".w1.lora_B.weight") or key.endswith(".w3.lora_B.weight"):
             if tensor.shape[0] != num_experts or tensor.shape[2] != rank:
-                raise ValueError(
-                    f"Expected [{num_experts}, N, {rank}] for {key!r}, got {tuple(tensor.shape)}"
-                )
+                raise ValueError(f"Expected [{num_experts}, N, {rank}] for {key!r}, got {tuple(tensor.shape)}")
         elif key.endswith(".w2.lora_A.weight"):
             if tensor.shape[0] != num_experts or tensor.shape[1] != rank:
-                raise ValueError(
-                    f"Expected [{num_experts}, {rank}, N] for {key!r}, got {tuple(tensor.shape)}"
-                )
+                raise ValueError(f"Expected [{num_experts}, {rank}, N] for {key!r}, got {tuple(tensor.shape)}")
         elif key.endswith(".w2.lora_B.weight"):
             if tensor.shape[0] != 1 or tensor.shape[2] != rank:
-                raise ValueError(
-                    f"Expected [1, K, {rank}] for shared-outer {key!r}, got {tuple(tensor.shape)}"
-                )
+                raise ValueError(f"Expected [1, K, {rank}] for shared-outer {key!r}, got {tuple(tensor.shape)}")
         validated += 1
     return validated

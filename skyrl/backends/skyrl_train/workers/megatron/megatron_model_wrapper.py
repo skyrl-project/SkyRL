@@ -55,6 +55,18 @@ from skyrl.backends.skyrl_train.mtp.soft_ce import (
     shift_mask_for_mtp,
     unpadded_vocab_shard_width,
 )
+from skyrl.backends.skyrl_train.patches.megatron.ergo import is_ergo_model
+from skyrl.backends.skyrl_train.patches.megatron.ergo_fused_lm_head import (
+    fused_linear_logprob_triton,
+)
+from skyrl.backends.skyrl_train.patches.megatron.ergo_r3_replay import (
+    align_ergo_r3_for_megatron,
+    attach_ergo_r3_for_backward_recompute,
+    compute_packed_valid_r3_mask,
+    ergo_r3_replay_context,
+    ergo_r3_schedule_cleanup,
+    validate_ergo_routed_experts,
+)
 from skyrl.backends.skyrl_train.training_batch import (
     PACKED_BATCH_FIELD_TYPES,
     REAL_SAMPLE_MASK,
@@ -90,8 +102,8 @@ from skyrl.backends.skyrl_train.workers.worker_utils import (
     compute_minibatch_rollout_logprob_diff_metrics,
 )
 from skyrl.train.config import TrainerConfig
-from skyrl.train.utils.health_monitor import compute_online_mismatch_metrics
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
+from skyrl.train.utils.health_monitor import compute_online_mismatch_metrics
 
 
 def _pack_sequence_values(
@@ -480,6 +492,23 @@ class MegatronModelWrapper:
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
                 )
+            elif fused_lm_head and (
+                is_ergo_model(get_model_config(self.actor_module[0])) or data.get("lm_head_lora_a") is not None
+            ):
+                shifted_targets = sequences.roll(shifts=-1, dims=-1)
+                token_logprobs = fused_linear_logprob_triton(
+                    logits,
+                    lm_head_weight,
+                    shifted_targets,
+                    vocab_start_index=fused_vocab_start,
+                    vocab_end_index=fused_vocab_end,
+                    tp_group=tp_grp,
+                    temperature=temperature,
+                    lora_a=data.get("lm_head_lora_a"),
+                    lora_b=data.get("lm_head_lora_b"),
+                    lora_scaling=float(data.get("lm_head_lora_scaling", 1.0)),
+                    inference_only=True,
+                )[:, :-1]
             elif fused_lm_head:
                 token_logprobs = from_parallel_hidden_to_logprobs(
                     logits,  # decoder hidden states [B, S, H]
@@ -597,18 +626,71 @@ class MegatronModelWrapper:
             )
 
             model_replay_kwargs = {}
+            ergo_r3_local = None
             if rollout_expert_indices is not None:
-                model_replay_kwargs = setup_per_microbatch_replay_forward(
-                    rollout_expert_indices,
-                    router_padding_mask,
-                    attention_mask,
-                    model=model,
-                    model_config=model_config,
-                    metadata_layout=metadata_layout,
-                    remove_microbatch_padding=self.remove_microbatch_padding,
-                )
+                if is_ergo_model(model_config):
+                    from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
+                        align_packed_token_metadata,
+                        align_token_metadata,
+                    )
+                    from skyrl.backends.skyrl_train.utils.replay_utils import (
+                        replay_padding_row,
+                        scatter_router_padding_mask_for_model,
+                    )
 
-            with native_mtp_disabled(model):
+                    num_layers_cfg = int(getattr(model_config, "num_layers", rollout_expert_indices.row_shape[0]))
+                    topk_cfg = int(rollout_expert_indices.row_shape[1])
+                    valid_r3_mask = compute_packed_valid_r3_mask(
+                        router_padding_mask,
+                        attention_mask,
+                        int(rollout_expert_indices.values.shape[0]),
+                    )
+                    validate_ergo_routed_experts(
+                        rollout_expert_indices.values,
+                        num_hidden_layers=num_layers_cfg,
+                        num_experts=int(getattr(model_config, "num_moe_experts", 256) or 256),
+                        top_k=topk_cfg,
+                        num_dense_blocks=int(getattr(model_config, "ergo_num_dense_blocks", 1)),
+                        valid_token_mask=valid_r3_mask,
+                    )
+                    route_pad = replay_padding_row(
+                        topk_cfg,
+                        dtype=rollout_expert_indices.dtype,
+                        device=rollout_expert_indices.device,
+                    )
+                    aligned_bslk = align_packed_token_metadata(
+                        rollout_expert_indices,
+                        metadata_layout,
+                        route_pad,
+                    )
+                    ergo_r3_local = align_ergo_r3_for_megatron(
+                        aligned_bslk,
+                        tp_rank=mpu.get_tensor_model_parallel_rank(),
+                        tp_size=mpu.get_tensor_model_parallel_world_size(),
+                        sequence_parallel=bool(getattr(model_config, "sequence_parallel", False)),
+                    )
+                    if router_padding_mask is not None:
+                        aligned_router_padding_mask = align_token_metadata(
+                            router_padding_mask.to(torch.bool), metadata_layout, True
+                        )
+                        model_router_padding_mask = scatter_router_padding_mask_for_model(
+                            aligned_router_padding_mask,
+                            model,
+                            model_config,
+                        )
+                        model_replay_kwargs = {"padding_mask": model_router_padding_mask}
+                else:
+                    model_replay_kwargs = setup_per_microbatch_replay_forward(
+                        rollout_expert_indices,
+                        router_padding_mask,
+                        attention_mask,
+                        model=model,
+                        model_config=model_config,
+                        metadata_layout=metadata_layout,
+                        remove_microbatch_padding=self.remove_microbatch_padding,
+                    )
+
+            with native_mtp_disabled(model), ergo_r3_replay_context(ergo_r3_local):
                 if self._fused_lm_head:
                     # Fused LM-head inference: the output_processor returns decoder
                     # hidden states (not logits) and stashes the LM-head weight, so
@@ -629,6 +711,10 @@ class MegatronModelWrapper:
                         **vlm_inputs,
                     )
                     batch["lm_head_weight"] = _op_ctx.get("lm_head_weight")
+                    if "lm_head_lora_a" in _op_ctx:
+                        batch["lm_head_lora_a"] = _op_ctx["lm_head_lora_a"]
+                        batch["lm_head_lora_b"] = _op_ctx["lm_head_lora_b"]
+                        batch["lm_head_lora_scaling"] = _op_ctx["lm_head_lora_scaling"]
                 else:
                     outputs = model(
                         new_sequences,
@@ -653,7 +739,7 @@ class MegatronModelWrapper:
         batch_generator = make_batch_generator(micro_batches, vpp_size=len(self.actor_module))
 
         replay_enabled = any(batch["rollout_expert_indices"] is not None for batch in micro_batches)
-        with router_replay_schedule(replay_enabled):
+        with router_replay_schedule(replay_enabled), ergo_r3_schedule_cleanup():
             output = forward_backward_func(
                 forward_step_func=forward_step,
                 data_iterator=batch_generator,
@@ -887,6 +973,29 @@ class MegatronModelWrapper:
                     token_logprobs, fused_entropy_BS = fused_result
                 else:
                     token_logprobs = fused_result
+            elif fused_lm_head and (is_ergo_model(model_config) or data.get("lm_head_lora_a") is not None):
+                shifted_targets = sequences.roll(shifts=-1, dims=-1)
+                ergo_fused_out = fused_linear_logprob_triton(
+                    logits,
+                    lm_head_weight,
+                    shifted_targets,
+                    vocab_start_index=fused_vocab_start,
+                    vocab_end_index=fused_vocab_end,
+                    tp_group=tp_grp,
+                    temperature=temperature,
+                    lora_a=data.get("lm_head_lora_a"),
+                    lora_b=data.get("lm_head_lora_b"),
+                    lora_scaling=float(data.get("lm_head_lora_scaling", 1.0)),
+                    inference_only=False,
+                    return_entropy=compute_fused_entropy,
+                    entropy_requires_grad=compute_fused_entropy and loss_config.use_entropy_loss,
+                )
+                if compute_fused_entropy:
+                    lp_full, ent_full = ergo_fused_out
+                    token_logprobs = lp_full[:, :-1]
+                    fused_entropy_BS = ent_full[:, :-1]
+                else:
+                    token_logprobs = ergo_fused_out[:, :-1]
             elif fused_lm_head:
                 fused_result = from_parallel_hidden_to_logprobs(
                     logits,  # decoder hidden states [B, S, H]
@@ -937,9 +1046,7 @@ class MegatronModelWrapper:
                 )
 
             action_log_probs = token_logprobs[:, -num_actions:]
-            if old_action_log_probs is None and getattr(
-                self.cfg.algorithm, "old_logprobs_from_update_forward", False
-            ):
+            if old_action_log_probs is None and getattr(self.cfg.algorithm, "old_logprobs_from_update_forward", False):
                 old_action_log_probs = action_log_probs.detach()
             if self._fused_lm_head_block_sparse and resolved_loss_name != PolicyLossType.CROSS_ENTROPY:
                 # Several RL objectives form ratios before applying loss_mask.
@@ -1199,9 +1306,7 @@ class MegatronModelWrapper:
                 compute_minibatch_rollout_logprob_diff_metrics(action_log_probs, rollout_action_logprobs, loss_mask)
             )
             if rollout_action_logprobs is not None:
-                ref_old_lp = (
-                    old_action_log_probs if old_action_log_probs is not None else action_log_probs.detach()
-                )
+                ref_old_lp = old_action_log_probs if old_action_log_probs is not None else action_log_probs.detach()
                 metrics.update(
                     compute_online_mismatch_metrics(
                         ref_old_lp,
@@ -1310,16 +1415,69 @@ class MegatronModelWrapper:
             )
 
             model_replay_kwargs = {}
+            ergo_r3_local = None
             if rollout_expert_indices is not None:
-                model_replay_kwargs = setup_per_microbatch_replay_forward(
-                    rollout_expert_indices,
-                    router_padding_mask,
-                    attention_mask,
-                    model=model,
-                    model_config=model_config,
-                    metadata_layout=metadata_layout,
-                    remove_microbatch_padding=self.remove_microbatch_padding,
-                )
+                if is_ergo_model(model_config):
+                    from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
+                        align_packed_token_metadata,
+                        align_token_metadata,
+                    )
+                    from skyrl.backends.skyrl_train.utils.replay_utils import (
+                        replay_padding_row,
+                        scatter_router_padding_mask_for_model,
+                    )
+
+                    num_layers_cfg = int(getattr(model_config, "num_layers", rollout_expert_indices.row_shape[0]))
+                    topk_cfg = int(rollout_expert_indices.row_shape[1])
+                    valid_r3_mask = compute_packed_valid_r3_mask(
+                        router_padding_mask,
+                        attention_mask,
+                        int(rollout_expert_indices.values.shape[0]),
+                    )
+                    validate_ergo_routed_experts(
+                        rollout_expert_indices.values,
+                        num_hidden_layers=num_layers_cfg,
+                        num_experts=int(getattr(model_config, "num_moe_experts", 256) or 256),
+                        top_k=topk_cfg,
+                        num_dense_blocks=int(getattr(model_config, "ergo_num_dense_blocks", 1)),
+                        valid_token_mask=valid_r3_mask,
+                    )
+                    route_pad = replay_padding_row(
+                        topk_cfg,
+                        dtype=rollout_expert_indices.dtype,
+                        device=rollout_expert_indices.device,
+                    )
+                    aligned_bslk = align_packed_token_metadata(
+                        rollout_expert_indices,
+                        metadata_layout,
+                        route_pad,
+                    )
+                    ergo_r3_local = align_ergo_r3_for_megatron(
+                        aligned_bslk,
+                        tp_rank=mpu.get_tensor_model_parallel_rank(),
+                        tp_size=mpu.get_tensor_model_parallel_world_size(),
+                        sequence_parallel=bool(getattr(model_config, "sequence_parallel", False)),
+                    )
+                    if router_padding_mask is not None:
+                        aligned_router_padding_mask = align_token_metadata(
+                            router_padding_mask.to(torch.bool), metadata_layout, True
+                        )
+                        model_router_padding_mask = scatter_router_padding_mask_for_model(
+                            aligned_router_padding_mask,
+                            model,
+                            model_config,
+                        )
+                        model_replay_kwargs = {"padding_mask": model_router_padding_mask}
+                else:
+                    model_replay_kwargs = setup_per_microbatch_replay_forward(
+                        rollout_expert_indices,
+                        router_padding_mask,
+                        attention_mask,
+                        model=model,
+                        model_config=model_config,
+                        metadata_layout=metadata_layout,
+                        remove_microbatch_padding=self.remove_microbatch_padding,
+                    )
 
             # Recover [batch, seq_len, ...] from Megatron's internal (left-removed) layout. Only used
             # on the non-packed path: with sample packing (remove_microbatch_padding) the logits stay
@@ -1361,7 +1519,7 @@ class MegatronModelWrapper:
             # Run the policy forward; when MTP is active a pre-hook records the MTP block's arguments.
             student_hidden = None
             student_model = None
-            with maybe_capture_mtp_hidden(model, mtp_enabled) as capture:
+            with maybe_capture_mtp_hidden(model, mtp_enabled) as capture, ergo_r3_replay_context(ergo_r3_local):
                 if self._fused_lm_head:
                     # output_processor returns decoder hidden states (not logits) and
                     # stashes the LM-head weight; loss_func then fuses the projection.
@@ -1378,6 +1536,10 @@ class MegatronModelWrapper:
                         **vlm_inputs,
                     )
                     batch["lm_head_weight"] = _op_ctx.get("lm_head_weight")
+                    if "lm_head_lora_a" in _op_ctx:
+                        batch["lm_head_lora_a"] = _op_ctx["lm_head_lora_a"]
+                        batch["lm_head_lora_b"] = _op_ctx["lm_head_lora_b"]
+                        batch["lm_head_lora_scaling"] = _op_ctx["lm_head_lora_scaling"]
                 else:
                     outputs = model(
                         new_sequences,
@@ -1387,6 +1549,7 @@ class MegatronModelWrapper:
                         **model_replay_kwargs,
                         **vlm_inputs,
                     )
+                outputs = attach_ergo_r3_for_backward_recompute(outputs, ergo_r3_local)
                 # Replay the MTP block on *detached* trunk hidden states (decoupled draft forward)
                 # while still inside the capture context (so the MTP block stays in eval mode).
                 if mtp_enabled and capture is not None:
@@ -1431,7 +1594,7 @@ class MegatronModelWrapper:
             if per_token_loss and not forward_only
             else nullcontext()
         )
-        with router_replay_schedule(replay_enabled), grad_scaling:
+        with router_replay_schedule(replay_enabled), grad_scaling, ergo_r3_schedule_cleanup():
             metrics_list = forward_backward_func(
                 forward_step_func=forward_step,
                 data_iterator=batch_generator,

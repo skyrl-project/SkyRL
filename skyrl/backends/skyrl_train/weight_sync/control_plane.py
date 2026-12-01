@@ -141,13 +141,9 @@ class SkyrlWeightSyncClient:
         *,
         reset_prefix_cache: Optional[bool] = None,
     ) -> None:
-        resolved_version = (
-            weight_version if weight_version is not None else self._pending_finish_weight_version
-        )
+        resolved_version = weight_version if weight_version is not None else self._pending_finish_weight_version
         resolved_reset = (
-            reset_prefix_cache
-            if reset_prefix_cache is not None
-            else self._pending_finish_reset_prefix_cache
+            reset_prefix_cache if reset_prefix_cache is not None else self._pending_finish_reset_prefix_cache
         )
         fields: Dict[str, Any] = {}
         if resolved_version is not None:

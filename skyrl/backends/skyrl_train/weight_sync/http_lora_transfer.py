@@ -61,8 +61,7 @@ class HttpLoRASyncConfig:
             raise ValueError(f"rank must be >= 1, got {self.rank}")
         if self.transport not in ("weight_transfer_engine", "http_safetensors"):
             raise ValueError(
-                "transport must be 'weight_transfer_engine' or 'http_safetensors', "
-                f"got {self.transport!r}"
+                "transport must be 'weight_transfer_engine' or 'http_safetensors', " f"got {self.transport!r}"
             )
 
 
@@ -182,29 +181,21 @@ def verify_lora_checksum_responses(
     slot_marker = f"lora_id{int(lora_int_id)}:"
     for url, checksums in checksums_by_server.items():
         if not checksums:
-            raise LoRASyncIntegrityError(
-                f"Server {url} returned empty LoRA checksums for lora_int_id={lora_int_id}"
-            )
+            raise LoRASyncIntegrityError(f"Server {url} returned empty LoRA checksums for lora_int_id={lora_int_id}")
         enabled_keys = [k for k in checksums if k.endswith(".adapter_enabled")]
         for k in enabled_keys:
             if str(checksums[k]) != "1":
-                raise LoRASyncIntegrityError(
-                    f"Server {url} adapter slot disabled after sync: {k}={checksums[k]!r}"
-                )
+                raise LoRASyncIntegrityError(f"Server {url} adapter slot disabled after sync: {k}={checksums[k]!r}")
         matching_id_keys = [k for k in checksums if slot_marker in k]
         if enabled_keys and not matching_id_keys:
-            raise LoRASyncIntegrityError(
-                f"Server {url} checksums do not contain expected marker {slot_marker!r}"
-            )
+            raise LoRASyncIntegrityError(f"Server {url} checksums do not contain expected marker {slot_marker!r}")
 
         if baseline_by_server is not None and expect_equal_to_baseline:
             base = baseline_by_server.get(url)
             if base is None:
                 raise LoRASyncIntegrityError(f"Missing baseline checksums for server {url}")
             if dict(checksums) != dict(base):
-                diff_keys = sorted(
-                    k for k in set(checksums) | set(base) if checksums.get(k) != base.get(k)
-                )
+                diff_keys = sorted(k for k in set(checksums) | set(base) if checksums.get(k) != base.get(k))
                 raise LoRASyncIntegrityError(
                     f"Server {url} LoRA checksums diverged from baseline on {len(diff_keys)} keys "
                     f"(first 5: {diff_keys[:5]})"
@@ -271,9 +262,7 @@ class HttpLoRAWeightTransferClient:
             peft_config=resolved_peft,
             lora_int_id=self.config.lora_int_id if lora_int_id is None else lora_int_id,
             base_model_name=self.config.base_model_name,
-            is_3d_lora_weight=(
-                self.config.is_3d_lora_weight if is_3d_lora_weight is None else is_3d_lora_weight
-            ),
+            is_3d_lora_weight=(self.config.is_3d_lora_weight if is_3d_lora_weight is None else is_3d_lora_weight),
         )
 
     def verify_lora_checksums(
@@ -317,9 +306,7 @@ class HttpLoRAWeightTransferClient:
         resolved_name = lora_name or self.config.lora_name
         resolved_id = self.config.lora_int_id if lora_int_id is None else int(lora_int_id)
         resolved_version = self.next_weight_version(weight_version)
-        resolved_reset = (
-            self.config.reset_prefix_cache if reset_prefix_cache is None else reset_prefix_cache
-        )
+        resolved_reset = self.config.reset_prefix_cache if reset_prefix_cache is None else reset_prefix_cache
         adapter_spec = self.build_adapter_spec(
             peft_config,
             lora_name=resolved_name,
@@ -383,9 +370,7 @@ class HttpLoRAWeightTransferClient:
         resolved_name = lora_name or self.config.lora_name
         resolved_id = self.config.lora_int_id if lora_int_id is None else int(lora_int_id)
         resolved_version = self.next_weight_version(weight_version)
-        resolved_reset = (
-            self.config.reset_prefix_cache if reset_prefix_cache is None else reset_prefix_cache
-        )
+        resolved_reset = self.config.reset_prefix_cache if reset_prefix_cache is None else reset_prefix_cache
         adapter_spec = self.build_adapter_spec(
             peft_config,
             lora_name=resolved_name,

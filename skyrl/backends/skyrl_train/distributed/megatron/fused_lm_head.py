@@ -14,24 +14,34 @@ def fused_lm_head_output_processor(
     **_: Any,
 ) -> Tensor:
     """Return hidden states and retain the LM-head weight for fused log-probs."""
+    base_output_layer = getattr(output_layer, "to_wrap", output_layer)
     if context is not None:
-        context["lm_head_weight"] = output_weight if output_weight is not None else output_layer.weight
+        context["lm_head_weight"] = output_weight if output_weight is not None else base_output_layer.weight
+        from skyrl.backends.skyrl_train.patches.megatron.ergo_fused_lm_head import (
+            extract_output_layer_lora,
+        )
 
-    if output_layer.sequence_parallel:
+        lora_a, lora_b, lora_scaling = extract_output_layer_lora(output_layer)
+        if lora_a is not None and lora_b is not None:
+            context["lm_head_lora_a"] = lora_a
+            context["lm_head_lora_b"] = lora_b
+            context["lm_head_lora_scaling"] = lora_scaling
+
+    if base_output_layer.sequence_parallel:
         from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 
         hidden_states = gather_from_sequence_parallel_region(
             hidden_states,
             tensor_parallel_output_grad=True,
-            group=output_layer.tp_group,
+            group=base_output_layer.tp_group,
         )
 
     hidden_states = hidden_states.transpose(0, 1).contiguous()
 
-    if not output_layer.sequence_parallel and output_layer.allreduce_dgrad:
+    if not base_output_layer.sequence_parallel and base_output_layer.allreduce_dgrad:
         from megatron.core.tensor_parallel import copy_to_tensor_model_parallel_region
 
-        hidden_states = copy_to_tensor_model_parallel_region(hidden_states, group=output_layer.tp_group)
+        hidden_states = copy_to_tensor_model_parallel_region(hidden_states, group=base_output_layer.tp_group)
 
     return hidden_states
 

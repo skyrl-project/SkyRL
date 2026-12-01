@@ -20,13 +20,12 @@ from __future__ import annotations
 import errno
 import http.server
 import json
-import math
 import os
 import random
 import socketserver
 import threading
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, List
 
 import numpy as np
 import pytest
@@ -59,6 +58,7 @@ from skyrl.backends.skyrl_train.weight_sync.http_lora_transfer import (
     LoRASyncIntegrityError,
     build_default_peft_config,
 )
+from skyrl.backends.skyrl_train.workers.worker_utils import reduce_metrics
 from skyrl.train.config.config import OffPolicyCorrectionConfig
 from skyrl.train.utils.health_monitor import (
     MismatchHealthMonitorConfig,
@@ -67,7 +67,6 @@ from skyrl.train.utils.health_monitor import (
     reconstruct_token_weighted_health_metrics,
     write_atomic_stop_file,
 )
-from skyrl.backends.skyrl_train.workers.worker_utils import reduce_metrics
 from skyrl.train.utils.memory_telemetry import (
     MemoryTelemetryLogger,
     check_dynamic_save_headroom,
@@ -165,7 +164,9 @@ def test_http_lora_weight_transfer_engine_and_http_safetensors_fallback():
         class _FakeEngine:
             def send_weights(self) -> None:
                 client.start_weight_update()
-                client.update_weights({"names": ["m.w1.lora_A.weight"], "dtypes": ["bfloat16"], "shapes": [[1, 32, 64]]})
+                client.update_weights(
+                    {"names": ["m.w1.lora_A.weight"], "dtypes": ["bfloat16"], "shapes": [[1, 32, 64]]}
+                )
                 client.finish_weight_update()
 
         res1 = sync_client.sync_via_weight_transfer_engine(_FakeEngine(), peft_config=peft_cfg)
@@ -249,8 +250,12 @@ def test_frozen_param_nvme_offload_and_exact_reload(tmp_path: Path):
             super().__init__()
             self.base_w = nn.Parameter(torch.randn(512, 256, dtype=torch.bfloat16, device=device), requires_grad=False)
             self.base_fp32 = nn.Parameter(torch.randn(256, dtype=torch.float32, device=device), requires_grad=False)
-            self.adapter_lora_a = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16, device=device), requires_grad=True)
-            self.adapter_lora_b = nn.Parameter(torch.zeros(512, 16, dtype=torch.bfloat16, device=device), requires_grad=True)
+            self.adapter_lora_a = nn.Parameter(
+                torch.randn(16, 256, dtype=torch.bfloat16, device=device), requires_grad=True
+            )
+            self.adapter_lora_b = nn.Parameter(
+                torch.zeros(512, 16, dtype=torch.bfloat16, device=device), requires_grad=True
+            )
 
     model = _ToyLoRAModel()
     opt = torch.optim.Adam([model.adapter_lora_a, model.adapter_lora_b], lr=1e-3)
@@ -391,14 +396,20 @@ def test_tis_cap_and_online_pre_optimizer_health_monitor_and_stop_file(tmp_path:
             diagnostic_dump_dir=diag_dir,
         )
     )
-    d_bad_mae = mon.evaluate_pre_optimizer_step(1, {"health/logprob_mae": 0.045, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.001})
+    d_bad_mae = mon.evaluate_pre_optimizer_step(
+        1,
+        {"health/logprob_mae": 0.045, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.001},
+    )
     assert d_bad_mae.should_halt is True
     assert "logprob_mae" in (d_bad_mae.reason or "")
     scene_path = mon.save_diagnostic_scene(d_bad_mae)
     assert scene_path is not None and os.path.exists(scene_path)
 
     # Single-step clip-outlier > 0.05 hard stop.
-    d_bad_clip = mon.evaluate_pre_optimizer_step(1, {"health/logprob_mae": 0.015, "health/clip_outlier_token_fraction": 0.06, "health/tail_kl_contribution": 0.001})
+    d_bad_clip = mon.evaluate_pre_optimizer_step(
+        1,
+        {"health/logprob_mae": 0.015, "health/clip_outlier_token_fraction": 0.06, "health/tail_kl_contribution": 0.001},
+    )
     assert d_bad_clip.should_halt is True
     assert "clip_outlier_token_fraction" in (d_bad_clip.reason or "")
 
@@ -413,21 +424,45 @@ def test_tis_cap_and_online_pre_optimizer_health_monitor_and_stop_file(tmp_path:
     )
     # Baseline steps 1..10: tail_kl = 0.01
     for s in range(1, 11):
-        dec = mon2.evaluate_pre_optimizer_step(s, {"health/logprob_mae": 0.01, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.01})
+        dec = mon2.evaluate_pre_optimizer_step(
+            s,
+            {
+                "health/logprob_mae": 0.01,
+                "health/clip_outlier_token_fraction": 0.01,
+                "health/tail_kl_contribution": 0.01,
+            },
+        )
         assert not dec.should_halt
     assert pytest.approx(mon2.baseline_tail_kl_mean, rel=1e-6) == 0.01
 
     # Window 2 (steps 11..20): +40% rise -> 1st breach, should NOT halt yet.
     for s in range(11, 21):
-        dec = mon2.evaluate_pre_optimizer_step(s, {"health/logprob_mae": 0.015, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.014})
+        dec = mon2.evaluate_pre_optimizer_step(
+            s,
+            {
+                "health/logprob_mae": 0.015,
+                "health/clip_outlier_token_fraction": 0.01,
+                "health/tail_kl_contribution": 0.014,
+            },
+        )
         assert not dec.should_halt
     assert mon2.consecutive_tail_kl_breaches == 1
 
     # Window 3 (steps 21..30): +50% rise -> 2nd consecutive breach -> MUST halt at step 30!
     for s in range(21, 30):
-        dec = mon2.evaluate_pre_optimizer_step(s, {"health/logprob_mae": 0.015, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.015})
+        dec = mon2.evaluate_pre_optimizer_step(
+            s,
+            {
+                "health/logprob_mae": 0.015,
+                "health/clip_outlier_token_fraction": 0.01,
+                "health/tail_kl_contribution": 0.015,
+            },
+        )
         assert not dec.should_halt
-    dec30 = mon2.evaluate_pre_optimizer_step(30, {"health/logprob_mae": 0.015, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.015})
+    dec30 = mon2.evaluate_pre_optimizer_step(
+        30,
+        {"health/logprob_mae": 0.015, "health/clip_outlier_token_fraction": 0.01, "health/tail_kl_contribution": 0.015},
+    )
     assert dec30.should_halt is True
     assert "Tail-KL trend stop" in (dec30.reason or "")
 
@@ -534,7 +569,9 @@ def test_chunked_mirror_efault_retry_stagger_and_memory_telemetry(tmp_path: Path
 def test_validate_cfg_http_weight_transfer_and_lora_name_resolution():
     from types import SimpleNamespace
 
-    from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
+    from skyrl.backends.skyrl_train.inference_servers.utils import (
+        resolve_policy_model_name,
+    )
     from skyrl.train.config.config import SkyRLTrainConfig
     from skyrl.train.utils.utils import validate_cfg
 
@@ -555,7 +592,9 @@ def test_validate_cfg_http_weight_transfer_and_lora_name_resolution():
     assert resolve_policy_model_name(cfg) == "policy_custom_lora"
     cfg_no_lora = SimpleNamespace(
         trainer=SimpleNamespace(
-            policy=SimpleNamespace(model=SimpleNamespace(path="/fake/base", lora=SimpleNamespace(rank=0, lora_name="x")))
+            policy=SimpleNamespace(
+                model=SimpleNamespace(path="/fake/base", lora=SimpleNamespace(rank=0, lora_name="x"))
+            )
         ),
         generator=SimpleNamespace(inference_engine=SimpleNamespace(served_model_name=None)),
     )
@@ -636,10 +675,22 @@ def test_megatron_lora_adapter_source_3d_shared_outer_and_multi_round_reset(monk
     class _FakeBridge:
         def export_adapter_weights(self, model, **kwargs):
             seen_stack_flags.append(bool(kwargs.get("stack_3d_moe", False)))
-            yield ("model.layers.1.feed_forward.experts.up_proj.lora_A.weight", torch.randn(1, r, k, dtype=torch.bfloat16))
-            yield ("model.layers.1.feed_forward.experts.up_proj.lora_B.weight", torch.randn(e, n, r, dtype=torch.bfloat16))
-            yield ("model.layers.1.feed_forward.experts.down_proj.lora_A.weight", torch.randn(e, r, n, dtype=torch.bfloat16))
-            yield ("model.layers.1.feed_forward.experts.down_proj.lora_B.weight", torch.randn(1, k, r, dtype=torch.bfloat16))
+            yield (
+                "model.layers.1.feed_forward.experts.up_proj.lora_A.weight",
+                torch.randn(1, r, k, dtype=torch.bfloat16),
+            )
+            yield (
+                "model.layers.1.feed_forward.experts.up_proj.lora_B.weight",
+                torch.randn(e, n, r, dtype=torch.bfloat16),
+            )
+            yield (
+                "model.layers.1.feed_forward.experts.down_proj.lora_A.weight",
+                torch.randn(e, r, n, dtype=torch.bfloat16),
+            )
+            yield (
+                "model.layers.1.feed_forward.experts.down_proj.lora_B.weight",
+                torch.randn(1, k, r, dtype=torch.bfloat16),
+            )
 
     lora_cls = type("LC", (), {"dim": r, "alpha": 32, "target_modules": ["linear_fc1", "linear_fc2"]})()
     src = MegatronLoraAdapterSource(
@@ -718,9 +769,14 @@ def test_frozen_param_nvme_offload_single_fd_many_params_and_scalar(tmp_path: Pa
     class _ManyParamModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.scalar_frozen = nn.Parameter(torch.tensor(3.14159, dtype=torch.float32, device=device), requires_grad=False)
+            self.scalar_frozen = nn.Parameter(
+                torch.tensor(3.14159, dtype=torch.float32, device=device), requires_grad=False
+            )
             self.weights = nn.ParameterList(
-                [nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16, device=device), requires_grad=False) for _ in range(1500)]
+                [
+                    nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16, device=device), requires_grad=False)
+                    for _ in range(1500)
+                ]
             )
             self.lora_a = nn.Parameter(torch.randn(4, 16, dtype=torch.bfloat16, device=device), requires_grad=True)
 

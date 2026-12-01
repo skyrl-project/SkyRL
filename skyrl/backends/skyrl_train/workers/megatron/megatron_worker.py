@@ -37,8 +37,8 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_strategy import (
 )
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     _clear_mtp_hybrid_pattern,
-    configure_frozen_param_offload,
     _convert_moe_experts_lora_to_vllm,
+    configure_frozen_param_offload,
     freeze_dsa_indexer,
     freeze_moe_router,
     gdn_in_proj_lora_is_safe,
@@ -175,6 +175,12 @@ if TYPE_CHECKING:
 
 
 import skyrl.backends.skyrl_train.workers.megatron.model_bridges  # noqa: F401  # register extra bridges
+from skyrl.backends.skyrl_train.patches.megatron.ergo import (
+    configure_ergo_transformer_kwargs,
+    ensure_ergo_bridge_registered,
+    is_ergo_model,
+    resolve_ergo_lora_settings,
+)
 from skyrl.backends.skyrl_train.workers.megatron.model_bridges import (
     maybe_force_qwen35_text_bridge,
 )
@@ -376,6 +382,7 @@ class MegatronWorker:
         masters and fake-quantizes them in the forward pass. Tokenizer + HF config
         (the logical model identity) still come from ``model_path``.
         """
+        ensure_ergo_bridge_registered()
         tokenizer = get_tokenizer(model_path, trust_remote_code=True)
         hf_config_original = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
@@ -421,6 +428,8 @@ class MegatronWorker:
         # can see a GPU; a GPU-less driver ships "auto" through unresolved. The
         # worker always has the target device visible, so resolve here and
         # re-run the device/recipe validation the blind driver had to skip.
+        if is_ergo_model(hf_config_original):
+            transformer_config_kwargs = configure_ergo_transformer_kwargs(transformer_config_kwargs)
         resolve_auto_fp8_recipe(transformer_config_kwargs)
         validate_concrete_fp8_recipe(transformer_config_kwargs)
         # Megatron's own fp8 guard checks only the GLOBAL GDN in_proj dim; TE
@@ -704,6 +713,14 @@ class MegatronWorker:
             # module built below must match it exactly for the import to be lossless.
             self._lora_import_plan = self._plan_lora_import(lora_config, lora_type)
             target_modules = self._lora_import_plan.target_modules
+        elif is_ergo_model(self.provider) or is_ergo_model(self.strategy.hf_config):
+            ergo_lora = resolve_ergo_lora_settings(
+                target_modules=target_modules,
+                experts_shared_outer_loras=experts_shared_outer_loras,
+                is_3d_lora_weight=bool(lora_config.is_3d_lora_weight),
+            )
+            target_modules = ergo_lora["target_modules"]
+            experts_shared_outer_loras = ergo_lora["experts_shared_outer_loras"]
         elif isinstance(target_modules, str) and target_modules.lower() == "all-linear":
             target_modules = megatron_all_linear_target_modules(
                 lora_type,
@@ -1296,12 +1313,12 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             optim_config = init_megatron_optim_config(
                 self.cfg.policy.optimizer_config, self.cfg.policy.megatron_config.optimizer_config_kwargs
             )
-            if getattr(self.cfg.policy.megatron_config, 'frozen_param_offload_dir', None) is not None:
+            if getattr(self.cfg.policy.megatron_config, "frozen_param_offload_dir", None) is not None:
                 configure_frozen_param_offload(
                     self.cfg.policy.megatron_config.frozen_param_offload_dir,
-                    mode='pinned_bounce',
+                    mode="pinned_bounce",
                     bounce_buffer_mb=int(
-                        getattr(self.cfg.policy.megatron_config, 'frozen_param_offload_bounce_mb', 64)
+                        getattr(self.cfg.policy.megatron_config, "frozen_param_offload_bounce_mb", 64)
                     ),
                 )
             offload_cfg = self.cfg.policy.megatron_config.optimizer_offload_to_disk
@@ -2009,9 +2026,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         # owns, so that span is num_experts / ep_size; the source sends each span
         # once. Any other layout sends every key. The span is verified
         # tensor-by-tensor, so it is only a hint.
-        preserve_3d = bool(
-            lora_cfg.is_3d_lora_weight or megatron_lora_cfg.experts_shared_outer_loras
-        )
+        preserve_3d = bool(lora_cfg.is_3d_lora_weight or megatron_lora_cfg.experts_shared_outer_loras)
         experts_per_shared_adapter = 1
         num_moe_experts = getattr(self.provider, "num_moe_experts", None)
         # Never dedupe/alias per-expert keys when streaming 3D shared-outer tensors:
@@ -2155,12 +2170,9 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             rank=int(lora_cfg.rank),
             alpha=float(lora_cfg.alpha),
             is_3d_lora_weight=bool(
-                lora_cfg.is_3d_lora_weight
-                or self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras
+                lora_cfg.is_3d_lora_weight or self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras
             ),
-            enable_moe_shared_loras=bool(
-                self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras
-            ),
+            enable_moe_shared_loras=bool(self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras),
             reset_prefix_cache=True,
             verify_checksums=bool(lora_cfg.verify_lora_checksums),
             transport=str(lora_cfg.http_lora_transport),
@@ -2181,15 +2193,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 # Reset prepared state on ALL ranks so step N+1 runs collective prepare() in lockstep.
                 source.reset_prepared()
         else:
-            with self._expandable_segments_disabled_for_sync(
-                force=engine.skyrl_force_disable_expandable_segments
-            ):
+            with self._expandable_segments_disabled_for_sync(force=engine.skyrl_force_disable_expandable_segments):
                 if rank == 0:
                     http_client = self._get_or_create_http_lora_client(engine, sync_cfg)
                     result = await self._weight_sync_thread(
-                        lambda: http_client.sync_via_weight_transfer_engine(
-                            engine, peft_config=peft_config
-                        )
+                        lambda: http_client.sync_via_weight_transfer_engine(engine, peft_config=peft_config)
                     )
                     self._last_lora_sync_result = result
                 else:

@@ -585,9 +585,7 @@ class MegatronLoraAdapterSource(LoraAdapterWeightSource):
                 verify_shared_outer_3d_wire_shapes,
             )
 
-            adapter_state = fold_lora_alpha_for_vllm(
-                adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha
-            )
+            adapter_state = fold_lora_alpha_for_vllm(adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha)
             adapter_state, _ = pack_shared_outer_moe_lora_3d(
                 adapter_state,
                 is_non_gated_moe=self._is_non_gated_moe,
@@ -601,9 +599,7 @@ class MegatronLoraAdapterSource(LoraAdapterWeightSource):
                     is_non_gated_moe=self._is_non_gated_moe,
                 )
         else:
-            adapter_state = fold_lora_alpha_for_vllm(
-                adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha
-            )
+            adapter_state = fold_lora_alpha_for_vllm(adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha)
             adapter_state = _convert_moe_experts_lora_to_vllm(adapter_state)
         target_modules = adapter_target_modules(self._bridge, adapter_state.keys())
         adapter_config = mark_alpha_folded(
