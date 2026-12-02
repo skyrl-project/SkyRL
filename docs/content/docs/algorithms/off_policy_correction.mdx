@@ -133,7 +133,7 @@ is caused by the following factors:
 - **Async RL:** When doing [fully asynchronous RL](/docs/tutorials/fully_async), each training batch can consist of trajectories which were partially (or even fully) computed using stale 
 policies. To mitigate this, the max staleness of trajectories can be tuned to prevent trajectories that are too old from being used during training.
 - **Mini Batching:** Breaking down a training step into multiple mini batches for multiple gradient steps per training batch is common for increasing training efficiency for online RL. 
-Mini batching results in off-policy updates, which can be clamped within an acceptable range in the common dual clip formulation of the PPO loss. Tuning the number of mini batches per training batch
+Mini batching results in off-policy updates, which can be clamped within an acceptable range in the common [Dual-Clip PPO (Ye et al., AAAI 2020)](https://arxiv.org/abs/1912.09729) formulation of the PPO loss. Tuning the number of mini batches per training batch
 can impact convergence of RL runs, and impact whether corrections like routing replay and masking are needed.
 
 # Routing Replay

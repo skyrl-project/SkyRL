@@ -71,8 +71,9 @@ your own. [`ppo_policy_loss`](https://github.com/NovaSky-AI/SkyRL/blob/main/skyr
 1. Computes the importance ratio `exp(log_probs - old_log_probs)`.
 2. Clips it to `[1 - eps_clip_low, 1 + eps_clip_high]` and takes the pessimistic (minimum) of the
    clipped and unclipped surrogate objectives.
-3. For `dual_clip`, additionally caps the loss at `-advantages * clip_ratio_c` on the tokens where
-   the advantage is negative.
+3. For `dual_clip` ([Dual-Clip PPO (Ye et al., AAAI 2020)](https://arxiv.org/abs/1912.09729)),
+   additionally caps the loss at `-advantages * clip_ratio_c` on the tokens where the advantage
+   is negative.
 4. Applies `off_policy_correction`, which can both rescale the loss and mask out tokens or sequences.
 5. Sums the masked per-token loss via `reduce_loss`.
 
