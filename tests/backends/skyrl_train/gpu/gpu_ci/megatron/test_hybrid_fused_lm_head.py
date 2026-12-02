@@ -68,7 +68,7 @@ def _run(model, fused: bool) -> dict:
     wrapper = MegatronModelWrapper(cfg, model, policy_loss_fn=PolicyLossRegistry.get("regular"))
     micros = _micro_batches(_make_rl_batch(torch.device("cuda")), "one_microbatch")
     with torch.no_grad():  # as the policy worker runs it
-        log_probs = wrapper.forward([dict(m) for m in micros], seq_len=SEQ, micro_batch_size=4)
+        log_probs = wrapper.forward(micros, seq_len=SEQ, micro_batch_size=4)
     (metrics,) = wrapper.forward_backward_mini_batch(micros, seq_len=SEQ, micro_batch_size=4, loss_fn="cross_entropy")
     return dict(log_probs=log_probs.cpu(), loss=metrics["loss"], mtp_loss=metrics.get("mtp_loss"))
 
