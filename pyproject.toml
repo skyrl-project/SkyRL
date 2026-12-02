@@ -552,9 +552,12 @@ megatron-bridge = {git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge", rev =
 # own CI validates against. Bump the two together, reading the submodule rev with
 # `git ls-tree <bridge-rev> 3rdparty/Megatron-LM`.
 #
-# Upstream PRs not yet in these pins (GLM-5.3-Flash's KDA / mHC / k-pool DSA, and a few bug
-# fixes) are carried in skyrl/backends/skyrl_train/patches/megatron/. When bumping either pin,
-# follow skyrl/backends/skyrl_train/patches/megatron/README.md to retire whatever has landed.
+# Upstream PRs not yet in these pins, and code that still differs from upstream's version, are
+# carried in skyrl/backends/skyrl_train/patches/megatron/. When bumping either pin, follow
+# skyrl/backends/skyrl_train/patches/megatron/README.md to retire whatever has landed.
+#
+# 52eccef3 is the last megatron-bridge rev before NVIDIA-NeMo/Megatron-Bridge#6733, which removes
+# the Qwen3.5 provider path that SkyRL's Qwen3.5 bridges use. That README says what a later rev needs.
 megatron-core = {git = "https://github.com/NVIDIA/Megatron-LM", rev = "73c11cf61773a94581dfdf74d4a0f511c48e2b4b", marker = "sys_platform == 'linux'"}
 # NOTE (sumanthrh): This custom wheel of vllm-router includes a fix for /chat/completions endpoint: https://github.com/vllm-project/router/pull/162  on top of 0.1.14 as well as a new `sticky_least_loaded` policy: https://github.com/SumanthRH/router/tree/session-aware-lb
 vllm-router = [

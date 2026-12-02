@@ -224,8 +224,12 @@ class Glm5NextBridge(MegatronModelBridge):
         provider.enable_mhc_connections = bool(getattr(text_config, "mhc", True))
         provider.mhc_num_residual_streams = text_config.hc_mult
         provider.mhc_sinkhorn_iterations = text_config.hc_sinkhorn_iters
-        provider.mhc_norm_eps = text_config.rms_norm_eps
+        # megatron-core's mHC input norm uses ``layernorm_epsilon`` when the epsilon is inside the sqrt.
         provider.mhc_norm_eps_inside_sqrt = True
+        if provider.layernorm_epsilon != text_config.rms_norm_eps:
+            raise ValueError(
+                f"layernorm_epsilon={provider.layernorm_epsilon} differs from rms_norm_eps={text_config.rms_norm_eps}."
+            )
         if text_config.hc_eps != _MCORE_MHC_EPS:
             raise ValueError(f"hc_eps={text_config.hc_eps} differs from megatron-core's mHC epsilon {_MCORE_MHC_EPS}.")
         return provider

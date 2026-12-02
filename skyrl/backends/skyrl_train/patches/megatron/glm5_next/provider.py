@@ -21,9 +21,8 @@ class Glm5NextModelProvider(MLAModelProvider):
 
     The attention pattern uses the generic ``linear_attention_freq`` list (1 = KDA, 0 = DSA) and
     the KDA geometry the generic ``linear_*`` fields, so the model composes from the same
-    configuration surface as the other hybrid models. The mHC field names mirror the
-    ``TransformerConfig`` fields of Megatron-LM ``main`` so the backported
-    ``HyperConnectionModule`` reads them unchanged.
+    configuration surface as the other hybrid models. The mHC fields are megatron-core's
+    ``TransformerConfig`` fields; this provider only changes their defaults.
     """
 
     transformer_layer_spec: Union[ModuleSpec, Callable] = build_glm5_next_layer_spec
@@ -33,14 +32,11 @@ class Glm5NextModelProvider(MLAModelProvider):
     mhc_num_residual_streams: int = 4
     mhc_sinkhorn_iterations: int = 20
     mhc_init_gating_factor: float = 0.01
-    use_fused_mhc: bool = False
-    mhc_fused_backend: str = "auto"
     # GLM normalizes the flattened streams with a standard RMSNorm (``rsqrt(mean(x^2) + eps)``,
-    # eps = ``rms_norm_eps``) before the mHC mapping; megatron-core's ``HyperConnectionModule``
-    # uses ``1 / (rms(x) + 1e-6)``. The residual streams of this model are small enough that the
-    # placement of the epsilon changes the mixing weights, so both knobs are explicit here;
-    # ``mhc_norm_eps_inside_sqrt`` selects mcore_ext's RMSNorm-input subclass.
-    mhc_norm_eps: float = 1e-5
+    # eps = ``rms_norm_eps``) before the mHC mapping. megatron-core's ``HyperConnectionModule``
+    # does that with ``mhc_norm_eps_inside_sqrt`` (eps = ``layernorm_epsilon``); its default is
+    # ``1 / (rms(x) + 1e-6)``. The residual streams of this model are small enough that the
+    # placement of the epsilon changes the mixing weights.
     mhc_norm_eps_inside_sqrt: bool = True
 
     # KDA forget gate: ``lower_bound * sigmoid(exp(A_log) * (f + dt_bias))``; ``None`` selects
