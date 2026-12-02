@@ -28,6 +28,16 @@ from skyrl.backends.skyrl_train.patches.megatron.glm5_next.provider import (
 # Sinkhorn epsilon hard-coded in megatron-core's HyperConnectionModule (``_MHC_SINKHORN_EPS``).
 _MCORE_MHC_EPS = 1e-6
 
+# megatron-bridge registers its own ``GLM53FlashBridge`` (a VLM wrapper over ``HybridModel``,
+# NVIDIA-NeMo/Megatron-Bridge#6044) for this architecture under the transformers class, and
+# AutoBridge prefers a class entry to a class-name entry. Register under the same key, so that
+# this bridge replaces it (the registry keeps the last registration).
+# ``MegatronWorker.init_configs`` checks the result.
+try:
+    from transformers import Glm5NextForConditionalGeneration as _HF_SOURCE
+except ImportError:  # transformers without the glm5_next classes: remote-code checkpoints
+    _HF_SOURCE = "Glm5NextForConditionalGeneration"
+
 
 class HyperConnectionScaleMapping(MegatronParamMapping):
     """Map the HF ``hc_*_scale`` tensor ([3] = [alpha_pre, alpha_post, alpha_res]) to Megatron's
@@ -101,7 +111,7 @@ class HyperConnectionScaleSliceMapping(MegatronParamMapping):
 
 
 @MegatronModelBridge.register_bridge(
-    source="Glm5NextForConditionalGeneration",
+    source=_HF_SOURCE,
     target=GPTModel,
     provider=Glm5NextModelProvider,
     model_type="glm5_next",

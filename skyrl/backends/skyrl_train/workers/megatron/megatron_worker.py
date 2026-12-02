@@ -100,9 +100,6 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_packed_per_expert_sharded
 from skyrl.backends.skyrl_train.patches.megatron.patch_shared_expert_lora_tp import (
     apply_shared_expert_lora_tp_patch,
 )
-from skyrl.backends.skyrl_train.patches.megatron.patch_sparse_mla_nope import (
-    patch_sparse_mla_nope,
-)
 from skyrl.backends.skyrl_train.patches.megatron.patch_triton_kernels_int64_offsets import (
     apply_triton_kernels_int64_offsets_patch,
 )
@@ -466,6 +463,19 @@ class MegatronWorker:
                 "language_model_only=True: Kimi K2.5-family checkpoint -> text-only "
                 "DeepSeek-V3 bridge (vision tower + mm projector dropped)"
             )
+
+        if getattr(hf_config_original, "model_type", None) == "glm5_next":
+            # megatron-bridge registers its own GLM53FlashBridge (a VLM wrapper over HybridModel) for
+            # this architecture. patches/megatron/glm5_next registers Glm5NextBridge (-> GPTModel)
+            # under the same key and replaces it. The rest of this backend (LoRA targets, weight
+            # sync, router replay) assumes the Glm5NextBridge layout, so check the resolved bridge.
+            dispatched = type(getattr(bridge, "_model_bridge", None)).__name__
+            if dispatched != "Glm5NextBridge":
+                raise RuntimeError(
+                    f"GLM-5.3-Flash checkpoint dispatched to {dispatched}, not Glm5NextBridge; ensure "
+                    "skyrl.backends.skyrl_train.workers.megatron.model_bridges is imported "
+                    "before AutoBridge.from_hf_pretrained."
+                )
 
         if SKYRL_MEGATRON_RANDOM_INIT:
             logger.warning("SKYRL_MEGATRON_RANDOM_INIT=1: randomly initializing weights (checkpoint not loaded)")
@@ -850,12 +860,6 @@ class MegatronWorker:
         )
 
         patch_moe_release_dispatcher_probs()
-
-        # Let the TileLang SparseMLA kernel take NoPE MLA (q/k width 512) and top-k widths that
-        # are not a multiple of 64 (GLM-5.3-Flash k-pool: 2051); otherwise DSA falls back to a
-        # dense O(L^2) softmax. Delete along with the patch module once the megatron-core pin
-        # includes NVIDIA/Megatron-LM#7617.
-        patch_sparse_mla_nope()
 
         # Give the Qwen3-VL ViT the language model's attention backend; megatron-core
         # now asserts NVTE_* attention env vars agree across all models in a process.

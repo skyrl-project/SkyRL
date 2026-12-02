@@ -25,8 +25,8 @@ from megatron.bridge.models.conversion.utils import moe_experts_stored_packed
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.qwen.qwen35_bridge import (
     Qwen35MoEBridge,
-    _apply_qwen35_common_config,
-    _apply_qwen35_moe_config,
+    _qwen35_common_config_kwargs,
+    _qwen35_moe_config_kwargs,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 
@@ -84,8 +84,11 @@ class Qwen4ExpBridge(MegatronModelBridge):
         qwen35_text.layer_types = [
             "full_attention" if t == "qwen_sparse_attention" else t for t in (text.layer_types or [])
         ]
-        _apply_qwen35_common_config(provider, qwen35_text)
-        _apply_qwen35_moe_config(provider, qwen35_text)
+        for name, value in {
+            **_qwen35_common_config_kwargs(qwen35_text),
+            **_qwen35_moe_config_kwargs(qwen35_text),
+        }.items():
+            setattr(provider, name, value)
         provider.position_embedding_type = "rope"
         rope = getattr(text, "rope_parameters", None) or {}
         provider.rotary_base = rope.get("rope_theta", provider.rotary_base)
