@@ -51,10 +51,12 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
 
 try:
     from flash_attn.bert_padding import pad_input, unpad_input
-except ImportError:
+except ImportError as e:
     # flash-attn is CUDA/ROCm-only. On XPU, transformers loads FA2 from the kernels hub
     # (kernels-community/flash-attn2), whose builds for torch >= 2.13 no longer ship
-    # bert_padding, so use transformers' identical helpers.
+    # bert_padding, so use transformers' identical helpers. These are private transformers
+    # APIs that match bert_padding under the transformers<=5.16.1 pin; recheck on bumps.
+    logger.info(f"flash_attn.bert_padding unavailable ({e}); using transformers' padding helpers")
     from transformers.modeling_flash_attention_utils import (
         _pad_input as pad_input,
     )
