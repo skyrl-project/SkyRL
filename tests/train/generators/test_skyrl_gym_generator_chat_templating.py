@@ -423,3 +423,64 @@ async def test_append_eos_after_stop_multi_turn(model_name, tokenization_codepat
         last_token_id_false = out_false["response_ids"][0][-1]
         assert last_token_id_true == tokenizer.eos_token_id
         assert last_token_id_false == tokenizer.encode(mock_text, add_special_tokens=False)[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_name,end_of_turn_token",
+    [
+        # The token each model generates to end its turn (one of `generation_config.eos_token_id`).
+        ("Qwen/Qwen2.5-0.5B-Instruct", "<|im_end|>"),
+        ("unsloth/Llama-3.2-1B-Instruct", "<|eot_id|>"),
+        # `tokenizer.eos_token` is `<eos>`, which the template never renders.
+        ("google/gemma-4-E2B-it", "<turn|>"),
+        ("unsloth/gemma-3-1b-it", "<end_of_turn>"),
+        # `tokenizer.eos_token` is `<|endoftext|>`, which the template renders only after the last message.
+        ("microsoft/Phi-4-mini-instruct", "<|end|>"),
+        ("mistralai/Mistral-7B-Instruct-v0.3", "</s>"),
+    ],
+    ids=["qwen2_5", "llama3_2", "gemma4", "gemma3", "phi4_mini", "mistral_v0_3"],
+)
+async def test_tito_multi_turn_matches_chat_template(model_name, end_of_turn_token, monkeypatch):
+    """Token-in-token-out multi-turn ids must equal the chat template applied to the same conversation.
+
+    Observation ids are sliced from `[*base_conversation, *new_obs]`; the slice point must be the end of
+    the model's turn, whatever token the template uses to end it.
+    """
+    # Keep the template's clock (Llama's system date) the same for both renders.
+    template_datetime = MagicMock()
+    template_datetime.now.return_value = datetime(2024, 7, 26)
+    monkeypatch.setattr("transformers.utils.chat_template_utils.datetime", template_datetime)
+    _register_test_env_if_needed()
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    end_of_turn_id = tokenizer.convert_tokens_to_ids(end_of_turn_token)
+    turn_ids = tokenizer.encode("b", add_special_tokens=False) + [end_of_turn_id]
+
+    def mock_generate(input_batch, model=None):
+        num_prompts = len(input_batch["prompt_token_ids"])
+        return {
+            "responses": ["b"] * num_prompts,
+            "stop_reasons": ["stop"] * num_prompts,
+            "response_logprobs": None,
+            "response_ids": [list(turn_ids) for _ in range(num_prompts)],
+        }
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(side_effect=mock_generate)
+    mock_llm.finish_session = AsyncMock()
+    generator = _build_generator(tokenizer, model_name, ChatTemplateConfig(source="name", name_or_path=None))
+    generator.inference_engine_client = mock_llm
+
+    prompt, extras = _default_prompt_and_extras()
+    out: GeneratorOutput = await generator.generate(_make_input_batch(prompt, extras))
+
+    tito_ids = out["prompt_token_ids"][0] + out["response_ids"][0]
+    expected_ids = tokenizer.apply_chat_template(get_expected_chat_history("b"), tokenize=True, return_dict=False)
+    # The template may render tokens after the final end-of-turn (Qwen's `\n`); the model never generates them.
+    assert tokenizer.decode(tito_ids) == tokenizer.decode(expected_ids[: len(tito_ids)])
+    assert tito_ids == expected_ids[: len(tito_ids)]
+    assert tito_ids[-1] == end_of_turn_id
+    # Exactly the generated tokens of the 3 assistant turns are trained.
+    loss_mask = out["loss_masks"][0]
+    assert sum(loss_mask) == 3 * len(turn_ids)
+    assert [t for t, m in zip(out["response_ids"][0], loss_mask) if m] == turn_ids * 3
