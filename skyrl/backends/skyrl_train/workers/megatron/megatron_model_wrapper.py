@@ -229,13 +229,16 @@ class MegatronModelWrapper:
         uses for that division, so it covers the same buffers and needs no collective.
         """
         num_tokens_global = max(1, int(num_tokens_global))
+        # megatron-core's scale_gradients takes a tensor (it reads ``.is_cuda``), as finalize passes:
+        # https://github.com/NVIDIA/Megatron-LM/blob/73c11cf61773a94581dfdf74d4a0f511c48e2b4b/megatron/core/distributed/param_and_grad_buffer.py#L1630-L1639
+        scale = torch.tensor(float(num_tokens_global), device=torch.cuda.current_device())
         for chunk in self.actor_module:
-            chunk.scale_gradients(float(num_tokens_global))
+            chunk.scale_gradients(scale)
         try:
             yield
         finally:
             for chunk in self.actor_module:
-                chunk.scale_gradients(1.0 / num_tokens_global)
+                chunk.scale_gradients(1.0 / scale)
 
     def run_pending_grad_sync(self) -> None:
         """Reduce gradients across DP/TP/PP exactly once for the accumulated window.
