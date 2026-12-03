@@ -55,45 +55,55 @@ async def async_pipeline_dispatcher(
         async def initialize_one():
             while True:
                 instance_id, trajectory_id = await init_queue.get()
-                await getattr(trajectories[instance_id][trajectory_id], init_fn)()
-                await run_queue.put((instance_id, trajectory_id))
-                init_queue.task_done()
+                try:
+                    await getattr(trajectories[instance_id][trajectory_id], init_fn)()
+                    await run_queue.put((instance_id, trajectory_id))
+                finally:
+                    init_queue.task_done()
 
         async def run_one():
             while True:
                 instance_id, trajectory_id = await run_queue.get()
-                await getattr(trajectories[instance_id][trajectory_id], run_fn)()
-                await eval_queue.put((instance_id, trajectory_id))
-                run_queue.task_done()
+                try:
+                    await getattr(trajectories[instance_id][trajectory_id], run_fn)()
+                    await eval_queue.put((instance_id, trajectory_id))
+                finally:
+                    run_queue.task_done()
 
         async def eval_one():
             while True:
                 instance_id, trajectory_id = await eval_queue.get()
-                await getattr(trajectories[instance_id][trajectory_id], eval_fn)()
-                eval_queue.task_done()
+                try:
+                    await getattr(trajectories[instance_id][trajectory_id], eval_fn)()
+                finally:
+                    eval_queue.task_done()
 
         # Create tasks for initialization, running and evaluation
         init_tasks = [asyncio.create_task(initialize_one()) for _ in range(max_parallel_agents)]
         run_tasks = [asyncio.create_task(run_one()) for _ in range(max_parallel_agents)]
         eval_tasks = [asyncio.create_task(eval_one()) for _ in range(max_eval_parallel_agents)]
 
-        # Wait until all initialization tasks are done
-        print("Waiting for initialization tasks to complete...")
-        await init_queue.join()
-        for task in init_tasks:
-            task.cancel()
+        workers = init_tasks + run_tasks + eval_tasks
 
-        print("Initialization tasks completed. Waiting for run tasks to complete...")
-        # Wait until all running tasks are done
-        await run_queue.join()
-        for task in run_tasks:
-            task.cancel()
+        async def wait_for_queues():
+            print("Waiting for initialization tasks to complete...")
+            await init_queue.join()
+            print("Initialization tasks completed. Waiting for run tasks to complete...")
+            await run_queue.join()
+            print("Run tasks completed. Waiting for evaluation tasks to complete...")
+            await eval_queue.join()
 
-        print("Run tasks completed. Waiting for evaluation tasks to complete...")
-        # Wait until all evaluation tasks are done
-        await eval_queue.join()
-        for task in eval_tasks:
-            task.cancel()
+        completion = asyncio.create_task(wait_for_queues())
+        try:
+            done, _ = await asyncio.wait([completion, *workers], return_when=asyncio.FIRST_COMPLETED)
+            for task in workers:
+                if task in done:
+                    task.result()
+            completion.result()
+        finally:
+            for task in [completion, *workers]:
+                task.cancel()
+            await asyncio.gather(completion, *workers, return_exceptions=True)
 
     await pipeline()
 
