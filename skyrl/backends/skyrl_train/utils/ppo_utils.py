@@ -587,13 +587,18 @@ def ppo_policy_loss(
     surr2 = ratio.clamp(1 - config.eps_clip_low, 1 + config.eps_clip_high) * advantages
     loss = -torch.min(surr1, surr2)
     clip_ratio = masked_mean((-surr2 > -surr1).float(), loss_mask).mean().detach().item()
+    # Policy drift since rollout: k3 estimator of KL(old || new) and the mean absolute deviation of the ratio from 1.
+    with torch.no_grad():
+        log_ratio = (log_probs - old_log_probs).float().clamp(-20.0, 20.0)
+        approx_kl = masked_mean(log_ratio.exp() - 1 - log_ratio, loss_mask).mean().item()
+        ratio_abs_dev = masked_mean((ratio.float() - 1).abs(), loss_mask).mean().item()
     clip_pg_losses1 = loss
     if config.policy_loss_type == "dual_clip":
         pg_losses3 = -advantages * config.clip_ratio_c
         clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
         loss = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
 
-    loss_metrics = {"clip_ratio": clip_ratio}
+    loss_metrics = {"clip_ratio": clip_ratio, "approx_kl": approx_kl, "ratio_abs_dev": ratio_abs_dev}
 
     # apply off policy correction
     loss, loss_mask, off_policy_metrics = apply_off_policy_correction(
