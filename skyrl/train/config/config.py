@@ -654,7 +654,8 @@ class MegatronConfig(BaseConfig):
     ``distributed.megatron.optimizer_dtype``; see
     https://docs.skyrl.ai/docs/examples/megatron for the accepted names and per-field checks.
     ``use_precision_aware_optimizer=True`` can cause checkpointing to fail
-    (https://github.com/nvidia/megatron-lm/issues/1820); leaving it ``False`` is recommended."""
+    (https://github.com/nvidia/megatron-lm/issues/1820); leaving it ``False`` is recommended, except with
+    ``optimizer_cpu_offload=True``, which megatron-core accepts only together with it."""
     optimizer_offload_to_disk: MegatronOptimizerOffloadToDiskConfig = field(
         default_factory=MegatronOptimizerOffloadToDiskConfig
     )

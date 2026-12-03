@@ -136,6 +136,8 @@ Field-specific checks:
 <Callout type="warn">
 `optimizer_config_kwargs.use_precision_aware_optimizer=true` can cause checkpointing to fail. See:
 https://github.com/nvidia/megatron-lm/issues/1820. We recommend leaving this setting to `false`.
+The exception is `optimizer_cpu_offload=true`: megatron-core accepts it only together with
+`use_precision_aware_optimizer=true`.
 </Callout>
 
 ### Optimizer state on disk

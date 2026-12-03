@@ -109,6 +109,8 @@ def get_test_trainer_config(
             cfg.trainer.policy.megatron_config.optimizer_config_kwargs = {
                 **cfg.trainer.policy.megatron_config.optimizer_config_kwargs,
                 "optimizer_cpu_offload": True,
+                # megatron-core's OptimizerConfig.validate() rejects CPU offload without the precision-aware optimizer.
+                "use_precision_aware_optimizer": True,
                 "optimizer_offload_fraction": optimizer_offload_fraction,
                 "overlap_cpu_optimizer_d2h_h2d": False,
             }

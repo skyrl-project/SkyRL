@@ -115,6 +115,8 @@ def test_save_load_checkpoint(ray_init_fixture, strategy, lora, fully_reshardabl
         cfg.trainer.policy.megatron_config.dist_ckpt_optim_fully_reshardable = True
     if optimizer_cpu_offload:
         cfg.trainer.policy.megatron_config.optimizer_config_kwargs["optimizer_cpu_offload"] = True
+        # megatron-core's OptimizerConfig.validate() rejects CPU offload without the precision-aware optimizer.
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["use_precision_aware_optimizer"] = True
         cfg.trainer.policy.megatron_config.optimizer_config_kwargs["optimizer_offload_fraction"] = 1
     if async_save:
         cfg.trainer.policy.megatron_config.async_dist_ckpt_save = True
