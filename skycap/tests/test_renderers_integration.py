@@ -448,3 +448,31 @@ def test_a_probe_that_cannot_be_built_is_a_reason_not_a_crash(vl_renderer: Rende
 
     monkeypatch.setattr(renderer_module, "png_part", no_pillow)
     assert vl_renderer.validate_media_encoding() == "ImportError: No module named 'PIL'"
+
+
+@pytest.mark.parametrize("fixed, accepted", [("all", True), ("template", False)])
+def test_a_renderer_that_fixes_its_own_retention_is_accepted_only_if_it_keeps_what_was_asked(
+    monkeypatch, fixed: str, accepted: bool
+) -> None:
+    # Inkling 2's typed renderer keeps every reasoning block and refuses an explicit retention policy.
+    import renderers
+    import renderers.base
+
+    class Fixed:
+        effective_thinking_retention = fixed
+
+        def get_stop_token_ids(self) -> list[int]:
+            return [0]
+
+    def create_renderer(tokenizer, config, **kwargs):
+        if config.thinking_retention is not None:
+            raise ValueError("DefaultRenderer cannot implement explicit thinking_retention bridge policy")
+        return Fixed()
+
+    monkeypatch.setattr(renderers, "create_renderer", create_renderer)
+    monkeypatch.setattr(renderers.base, "load_tokenizer", lambda name: name)
+    if accepted:
+        assert RenderersRenderer("fixed", size=1, thinking_retention="all")
+    else:
+        with pytest.raises(ValueError, match="keeps thinking 'template', not 'all'"):
+            RenderersRenderer("fixed", size=1, thinking_retention="all")
