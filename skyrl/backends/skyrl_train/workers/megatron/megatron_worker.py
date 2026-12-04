@@ -56,6 +56,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.packing_utils import (
 )
 from skyrl.backends.skyrl_train.distributed.megatron.quantization_utils import (
     fp8_exclude_recipe,
+    is_blackwell_or_newer,
     is_fp8_enabled,
     reject_stage_local_layer_patterns,
     resolve_auto_fp8_recipe,
@@ -69,6 +70,10 @@ from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
 )
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     SKYRL_LORA_ADAPTER_NAME,
+)
+from skyrl.backends.skyrl_train.patches.cuda.toolkit import (
+    BLACKWELL_MIN_NVCC_RELEASE,
+    nvcc_release,
 )
 from skyrl.backends.skyrl_train.patches.megatron.patch_clip_grads_mixed_dtype import (
     apply_clip_grads_mixed_dtype_patch,
@@ -197,6 +202,26 @@ _UNSUPPORTED_RECOMPUTE_MODULES = {
     # megatron-core's DSv4HybridAttention (DeepSeek-V4 / V4.1) asserts checkpoint_core_attention is off.
     "dsv4_hybrid": {"core_attn"},
 }
+
+
+def warn_blackwell_tilelang_dsa_toolkit(provider) -> None:
+    """Warn when Blackwell would compile megatron-core's TileLang SparseMLA kernel with too old a CUDA toolkit."""
+    if getattr(provider, "dsa_kernel_backend", None) != "tilelang" or not is_blackwell_or_newer():
+        return
+    # The toolkit TileLang resolved, whether from CUDA_HOME or from its own fallbacks.
+    from tilelang import env as tilelang_env
+
+    release = nvcc_release(tilelang_env.CUDA_HOME)
+    if release is None or release >= BLACKWELL_MIN_NVCC_RELEASE:
+        return
+    minimum = ".".join(map(str, BLACKWELL_MIN_NVCC_RELEASE))
+    logger.warning(
+        f"dsa_kernel_backend='tilelang' on Blackwell compiles its kernels with {tilelang_env.CUDA_HOME!r} "
+        f"(nvcc {release[0]}.{release[1]}). Compiled by an nvcc older than CUDA {minimum}, megatron-core's TileLang "
+        f"SparseMLA kernel returns wrong values for some shapes on Blackwell. Install a CUDA {minimum} or newer "
+        f"toolkit under /usr/local/cuda-<major>.<minor> or point CUDA_HOME at one, then delete TileLang's kernel "
+        f"cache (~/.tilelang/cache, or TILELANG_CACHE_DIR), which would otherwise keep serving the old kernels."
+    )
 
 
 def drop_unsupported_recompute_modules(provider) -> None:
@@ -851,6 +876,8 @@ class MegatronWorker:
         # Delete along with the patch module once the megatron-core pin includes
         # NVIDIA/Megatron-LM#6793.
         patch_dsa_index_share()
+
+        warn_blackwell_tilelang_dsa_toolkit(self.provider)
 
         # Give the Qwen3-VL ViT the language model's attention backend; megatron-core
         # now asserts NVTE_* attention env vars agree across all models in a process.

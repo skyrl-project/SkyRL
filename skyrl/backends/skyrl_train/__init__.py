@@ -4,6 +4,11 @@ from skyrl.backends.skyrl_train.patches.te.pin_nvrtc import pin_te_nvrtc_to_pip_
 
 pin_te_nvrtc_to_pip_cuda()
 
+# Must precede the first import of TileLang, which reads CUDA_HOME once (see the module docstring).
+from skyrl.backends.skyrl_train.patches.cuda.toolkit import pin_cuda_home  # noqa: E402
+
+pin_cuda_home()
+
 # Must precede vLLM's bundled FlashMLA in Megatron processes (see the module docstring).
 from skyrl.backends.skyrl_train.patches.flash_mla.preload import (  # noqa: E402
     preload_flash_mla,

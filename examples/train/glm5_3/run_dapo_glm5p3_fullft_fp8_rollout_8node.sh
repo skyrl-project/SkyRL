@@ -95,7 +95,7 @@ DSA_INDEXER_LOSS_COEFF=0.0
 # ~10 GiB per 9k-token sequence, which OOMed the fourth mini-batch of the first step. On B200 the
 # TileLang top-k matches the naive one exactly and sparse attention is within bf16 rounding
 # (0.3% on out/dq/dk), at ~0.6-1 GiB instead of ~18-19 GiB and ~10x faster. The kernels JIT with
-# $CUDA_HOME (CUDA 13.0 here); the cudnn backend would additionally need flash_mla.
+# $CUDA_HOME (CUDA 13.3 or newer on Blackwell); the cudnn backend would additionally need flash_mla.
 #
 # DSA_KERNEL_BACKEND=hybrid (default) runs sparse attention on cuDNN/FlashMLA and the indexer top-k
 # on TileLang (patch_dsa_hybrid_indexer): -26% step time vs tilelang in the throughput sweep

@@ -26,6 +26,24 @@ Every CUDA extension wheel is built for one torch version, so these move togethe
 The new TE-torch build means a torch bump needs the full Transformer Engine test matrix below,
 including the B200 MXFP8 rows.
 
+**The CUDA compile toolkit.** TileLang, flashinfer's JIT and torch's extension builder compile CUDA code
+at run time with `nvcc`. SkyRL points all of them at one toolkit: on package import it sets `CUDA_HOME`
+to the newest `/usr/local/cuda-<major>.<minor>` with the CUDA major of the runtime wheels
+(`skyrl/backends/skyrl_train/patches/cuda/toolkit.py`). In the images that is the base image's
+`/usr/local/cuda-13.0`, the toolkit GPU CI already compiles with. A torch bump to another CUDA major needs
+a toolkit of that major in the images. On B200, CUDA 13.0's nvcc compiles megatron-core's TileLang
+SparseMLA kernel into one that returns wrong values for some shapes (measured in #2840); CUDA 13.3's does
+not, and the Megatron worker warns about that pairing. The images do not carry a 13.3 or newer toolkit yet.
+
+Without a toolkit under `/usr/local`, TileLang falls back to the `nvidia-cuda-nvcc` wheel. torch pins the
+CUDA runtime wheels through `cuda-toolkit` (13.0.3 for torch 2.14.0+cu130), but not the compiler wheels, so
+`constraint-dependencies` in `pyproject.toml` holds `nvidia-cuda-nvcc`, `nvidia-cuda-crt` and `nvidia-nvvm`
+at the same CUDA release. Move them to the versions the new `cuda-toolkit` release lists for its `nvcc`
+extra (`https://pypi.org/pypi/cuda-toolkit/<version>/json`). With a different major.minor, every kernel
+compiled with the wheels' nvcc fails with `CUDA compiler and CUDA toolkit headers are incompatible`. GPU CI
+does not exercise the wheels' nvcc, because its images have a system toolkit. The CPU megatron job does, in
+`tests/backends/skyrl_train/test_pip_cuda_toolkit.py`.
+
 torch also pins an exact `nvidia-cudnn-cu13`. When the image puts an older cuDNN on `LD_LIBRARY_PATH`,
 cuDNN's sublibraries resolve to it and the first cuDNN op fails with
 `CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`. TEMPORARY until the images are rebuilt without the system

@@ -125,11 +125,11 @@ ENGINE_INIT_KWARGS='{"max_model_len": '"$INFERENCE_ENGINE_MAX_MODEL_LEN"', "kv_c
 
 # fla's TileLang backend aborts on Blackwell; KDA runs fla kernels, so force Triton.
 export FLA_TILELANG=0
-# TileLang still JITs other kernels (vLLM's fused mHC path), and it takes its toolkit from
-# CUDA_HOME -- defaulting to the pip wheel tree, where nvidia-cuda-nvcc==13.3 sits next to
-# nvidia-cuda-runtime==13.0 and nvidia-cuda-cccl rejects the pair ("CUDA compiler and CUDA
-# toolkit headers are incompatible"). Point it at the self-consistent system toolkit; SkyRL
-# forwards CUDA_HOME into the Ray runtime env so the engine/trainer actors see it too.
+# TileLang still JITs other kernels (vLLM's fused mHC path) with the nvcc of the CUDA toolkit in
+# CUDA_HOME. Use a CUDA 13.3 or newer toolkit on Blackwell: with a CUDA 13.0 nvcc, megatron-core's
+# TileLang SparseMLA kernel returns wrong values for some shapes on B200 (16 heads with a top-k of
+# 65 or 127).
+# SkyRL forwards CUDA_HOME into the Ray runtime env so the engine/trainer actors see it too.
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.3}"
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 

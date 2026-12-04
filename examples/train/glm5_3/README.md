@@ -46,7 +46,8 @@ and does not fit a B200; FP8 is ~89 GiB/GPU. No `fp8_weight_sync_mode`.
   Same as the Flash bridge; the indexer stays at its pretrained weights.
 - `dsa_kernel_backend=tilelang`. The default naive path materializes 32 heads × s² fp32 index
   scores (~10 GiB at 9k tokens). TileLang top-k is identical and SparseMLA fwd+bwd is within 0.3%
-  on B200, ~10× less memory. Needs `CUDA_HOME` with nvcc (`/mnt/local_storage/cuda-13.0` here).
+  on B200, ~10× less memory. Needs a CUDA 13.3 or newer compile toolkit on B200: SkyRL uses the newest
+  `/usr/local/cuda-<major>.<minor>` or the `CUDA_HOME` you set, and warns about an older `nvcc`.
   (`cudnn` would need `flash_mla`, not installed.)
 - `use_precision_aware_optimizer=true`. With CPU offload the default optimizer still keeps fp32
   master copies on the GPU (~50 GiB/GPU for full FT, ~6–11 GiB for the LoRA runs) while the CPU
@@ -125,7 +126,7 @@ this cluster) and these env vars:
 ```bash
 export RAY_ADDRESS=10.180.0.9:6380
 export NCCL_NET=IB NCCL_NVLS_ENABLE=0       # /etc/profile.d sets gIB, which fails under torch's NCCL
-export CUDA_HOME=/mnt/local_storage/cuda-13.0
+export CUDA_HOME=/usr/local/cuda-13.3       # 13.3 or newer on B200 (see above)
 export MODEL_PATH=/mnt/local_storage/models/glm5p3-bf16 DATA_DIR=$HOME/data/dapo
 export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=1800
 ENABLE_ROUTING_REPLAY=true bash examples/train/glm5_3/run_dapo_glm5p3_fullft_fp8_rollout_8node.sh

@@ -20,7 +20,9 @@ SkyRL builds against CUDA 13 and torch 2.14. It takes these packages from outsid
 
 **flashinfer's per-arch packages.** `flashinfer-jit-cache` is a metadata-only package. It depends on one `flashinfer-jit-cache-sm*` package per GPU architecture, and those are published only on flashinfer's `cu130` index.
 
-`[tool.uv.index]`, `[tool.uv.sources]` and `override-dependencies` in SkyRL's
+**The CUDA compiler wheels.** torch pins the CUDA runtime wheels but not `nvidia-cuda-nvcc`, `nvidia-cuda-crt` and `nvidia-nvvm`, so uv picks their newest release. TileLang compiles kernels with that `nvcc` when no other CUDA toolkit is on `PATH` or in `CUDA_HOME`, and the compile fails unless `nvcc` and the runtime headers are the same CUDA release. SkyRL holds the three wheels with `constraint-dependencies`, which uv does not apply to projects that depend on SkyRL.
+
+`[tool.uv.index]`, `[tool.uv.sources]`, `override-dependencies` and `constraint-dependencies` in SkyRL's
 [`pyproject.toml`](https://github.com/NovaSky-AI/SkyRL/blob/main/pyproject.toml) have the exact indexes, versions and
 markers. When you upgrade SkyRL, take them from the `pyproject.toml` of the version you install.
 
@@ -56,6 +58,12 @@ override-dependencies = [
     "quack-kernels[cu13]==0.6.5",
     "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
     "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+]
+constraint-dependencies = [
+    # The CUDA compiler wheels at torch's CUDA release (13.0).
+    "nvidia-cuda-nvcc==13.0.88.*",
+    "nvidia-cuda-crt==13.0.88.*",
+    "nvidia-nvvm==13.0.88.*",
 ]
 
 [[tool.uv.index]]

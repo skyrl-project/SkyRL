@@ -87,6 +87,14 @@ inference engine are separate processes with separate allocators:
 
 See [`TrainerConfig.use_expandable_segments`](/docs/api-ref/skyrl/config) for details.
 
+## Errors from kernels compiled at run time (`nvcc`)
+
+Some kernels are compiled with `nvcc` at run time: fla's GatedDeltaNet backward for Qwen3.5 and Qwen3.6 on Hopper, megatron-core's `dsa_kernel_backend=tilelang` kernels, vLLM's mHC kernels for GLM-5.3-Flash, and flashinfer kernels that are not pre-built. SkyRL points all of them at one CUDA toolkit by setting `CUDA_HOME`: the newest `/usr/local/cuda-<major>.<minor>` that has an `nvcc` and the CUDA major torch runs on (in the SkyRL images, `/usr/local/cuda-13.0`), unless you set `CUDA_HOME` or `CUDA_PATH` yourself. Every SkyRL process makes that choice for itself; a `CUDA_HOME` or `CUDA_PATH` you set is forwarded to the trainer and inference engine actors. Without such a toolkit, TileLang falls back to the `nvidia-cuda-nvcc` wheel.
+
+- **`CUDA compiler and CUDA toolkit headers are incompatible`:** the `nvcc` in use and the CUDA headers next to it belong to different CUDA releases. With the wheels this means the environment was not installed from SkyRL's `uv.lock`, which holds the compiler wheels at the release of the runtime wheels; reinstall with `uv sync` or `uv run --isolated`. If you depend on SkyRL as a library, copy `constraint-dependencies` from SkyRL's `pyproject.toml` (see [Using SkyRL as a Library](../getting-started/library)).
+- **Warning `dsa_kernel_backend='tilelang' on Blackwell compiles its kernels with ...`:** compiled by an `nvcc` older than CUDA 13.3, megatron-core's TileLang SparseMLA kernel returns wrong values for some shapes on B200. The run continues. Install a CUDA 13.3 or newer toolkit under `/usr/local/cuda-<major>.<minor>` or point `CUDA_HOME` at one, then delete TileLang's kernel cache (`~/.tilelang/cache`, or `TILELANG_CACHE_DIR`): the cache does not record which `nvcc` built a kernel and would keep serving the old ones.
+- **`exception specification is incompatible with that of previous function "rsqrt"`:** CUDA 13.0's `nvcc` cannot compile against the C library of newer distributions such as Ubuntu 26.04. A CUDA 13.3 or newer toolkit can.
+
 ## Memory leaks during training with code that uses `multiprocessing`
 
 One of the most common issues during training is unexplained memory leaks that lead to CPU RAM OOMs. The root cause can be varied, but typically you can get to the problematic piece of code by just inspecting memory usage: 

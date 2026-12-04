@@ -343,6 +343,18 @@ conflicts = [
 no-build-isolation-package = [
     "nv-grouped-gemm",
 ]
+# The CUDA compiler wheels (nvcc with its crt and nvvm) follow the CUDA release torch pins
+# through `cuda-toolkit`. Nothing else gives them a version: humming-kernels[cu13] (via vLLM)
+# requests nvcc unpinned, and nvcc requests crt and nvvm unpinned, so uv would lock the newest
+# release of each. nvidia-cuda-cccl stops a compile whose nvcc and CUDA runtime headers differ
+# in major.minor ("CUDA compiler and CUDA toolkit headers are incompatible"), and TileLang
+# compiles its kernels with the wheels' nvcc whenever no other CUDA toolkit is on PATH or in
+# CUDA_HOME. The versions are the ones `cuda-toolkit[nvcc]` names for torch's release, 13.0.3.
+constraint-dependencies = [
+    "nvidia-cuda-nvcc==13.0.88.*; sys_platform == 'linux'",
+    "nvidia-cuda-crt==13.0.88.*; sys_platform == 'linux'",
+    "nvidia-nvvm==13.0.88.*; sys_platform == 'linux'",
+]
 # override unnecessary dependencies and pin versions to override Megatron-Bridge
 # unpinned dependencies.
 override-dependencies = [

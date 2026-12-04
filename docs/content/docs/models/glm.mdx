@@ -36,6 +36,7 @@ Notes:
 - Set `mlp_chunks_for_training=1`. The Flash scripts' 64 deadlocks `glm_moe_dsa` under EP.
 - MXFP8 training is ~1.6x slower than bf16 at TP8/EP64.
 - Trained text-only (`language_model_only=true`).
+- On Blackwell, the TileLang DSA kernels need a CUDA 13.3 or newer compile toolkit. SkyRL uses the newest `/usr/local/cuda-<major>.<minor>` of torch's CUDA major or the `CUDA_HOME` or `CUDA_PATH` you set; the SkyRL images only have CUDA 13.0, so install a newer toolkit there or point `CUDA_HOME` at one. The Megatron worker logs a warning when `dsa_kernel_backend=tilelang` would compile with an older `nvcc`. With CUDA 13.0's `nvcc`, megatron-core's TileLang SparseMLA kernel returns wrong values for some shapes on B200 (16 heads with a top-k of 65 or 127); with a 13.3 toolkit it does not.
 
 ## GLM-5.3-Flash
 
