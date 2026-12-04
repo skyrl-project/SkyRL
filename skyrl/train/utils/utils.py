@@ -1023,6 +1023,13 @@ def validate_inference_engine_cfg(cfg: SkyRLTrainConfig):
             ie_cfg.num_prefill < ie_cfg.num_engines
         ), "num_prefill must be < num_engines (need at least one decode worker)"
         assert ie_cfg.num_engines >= 2, "num_engines must be >= 2 for PD disaggregation"
+        fully_async_cfg = cfg.trainer.fully_async
+        if fully_async_cfg.enabled and fully_async_cfg.clear_kv_cache_on_weight_sync and ie_cfg.enable_prefix_caching:
+            raise ValueError(
+                "trainer.fully_async.clear_kv_cache_on_weight_sync=true is not supported with prefill-decode "
+                "disaggregation (generator.inference_engine.enable_pd=true): vLLM cannot reset the prefix cache "
+                "while a decode engine is loading KV cache from a prefill engine."
+            )
 
     # Role-specific engine kwargs for PD disaggregation.
     if ie_cfg.prefill_init_kwargs or ie_cfg.decode_init_kwargs:

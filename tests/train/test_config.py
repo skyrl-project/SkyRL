@@ -1069,6 +1069,29 @@ def test_valid_pd_role_init_kwargs_passes():
     validate_inference_engine_cfg(cfg)
 
 
+@pytest.mark.parametrize(
+    "enable_pd, fully_async, clear_kv_cache, prefix_caching, rejected",
+    [
+        (True, True, True, True, True),
+        (False, True, True, True, False),
+        (True, True, False, True, False),
+        (True, False, True, True, False),
+        (True, True, True, False, False),
+    ],
+)
+def test_pd_rejects_fully_async_prefix_cache_reset(enable_pd, fully_async, clear_kv_cache, prefix_caching, rejected):
+    cfg = _pd_cfg_with_role_kwargs() if enable_pd else SkyRLTrainConfig()
+    cfg.trainer.fully_async.enabled = fully_async
+    cfg.trainer.fully_async.clear_kv_cache_on_weight_sync = clear_kv_cache
+    cfg.generator.inference_engine.enable_prefix_caching = prefix_caching
+
+    if rejected:
+        with pytest.raises(ValueError, match="clear_kv_cache_on_weight_sync=true is not supported with prefill-decode"):
+            validate_inference_engine_cfg(cfg)
+    else:
+        validate_inference_engine_cfg(cfg)
+
+
 def test_speculative_config_none_passes():
     cfg = SkyRLTrainConfig()
     assert cfg.generator.inference_engine.speculative_config is None

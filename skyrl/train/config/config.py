@@ -1429,6 +1429,9 @@ class FullyAsyncConfig(BaseConfig):
     during training. With ``False``, it copies the KV cache to host memory for the training phase and
     restores it, so the host needs memory for the KV pools of all inference engines. With ``True``, it
     discards the KV cache, and the inference engines prefill the paused requests again.
+
+    ``True`` is not supported with prefill-decode disaggregation (``generator.inference_engine.enable_pd``)
+    while ``generator.inference_engine.enable_prefix_caching`` is on.
     """
 
     # --- Trainer simulation (no real trainer components) ---
