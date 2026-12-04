@@ -30,6 +30,7 @@ from skyrl.train.utils.utils import initialize_ray
 from ...harbor.entrypoints.main_harbor import (
     HARBOR_DEFAULT_CONFIG,
     HarborExp,
+    HarborGeneratorConfig,
     HarborSkyRLConfig,
     _deep_merge,
 )
@@ -126,7 +127,27 @@ class SkycapConfig:
 
 
 @dataclass
+class HarborSkycapGeneratorConfig(HarborGeneratorConfig):
+    """The Harbor generator config, plus how harbor_skycap scores a trial that hit a limit."""
+
+    train_timeouts: bool = False
+    """Train a trial that hit Harbor's agent or verifier timeout at reward 0 (``AgentTimeoutError``,
+    ``VerifierTimeoutError``), instead of masking it. Off (default): an agent timeout is masked, alone or with its
+    instance (``timeout_mask_instance_fraction``), and a verifier timeout masks its instance. On: neither masks
+    anything and ``timeout_mask_instance_fraction`` no longer applies, so the model learns that running out of time
+    is failing, as Tmax trains. An agent timeout skycap captured nothing usable from still counts as a 0 in its
+    instance and trains nothing."""
+    require_submission: bool = False
+    """Score 0 a trial whose agent reports it never submitted, whatever the verifier says (Harbor grades every
+    trial). The agent reports it as a bool under ``"submitted"`` in the ``metadata`` of the Harbor ``AgentContext``
+    its ``run`` gets, which starts as ``None``: ``context.metadata = {**(context.metadata or {}), "submitted": ...}``.
+    In a multi-step task the last step's report counts. An agent that failed and reported nothing didn't submit; a
+    trial whose agent ran cleanly and reported nothing stops the run. Harbor's own agents don't report it."""
+
+
+@dataclass
 class HarborSkycapConfig(HarborSkyRLConfig):
+    generator: HarborSkycapGeneratorConfig = field(default_factory=HarborSkycapGeneratorConfig)
     skycap: SkycapConfig = field(default_factory=SkycapConfig)
 
 
