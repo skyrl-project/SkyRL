@@ -14,11 +14,16 @@ def pytest_configure(config):
         "b200: opt-in tests that require B200 (SM100+) GPUs; auto-skipped unless `-m b200` is passed.",
     )
     config.addinivalue_line("markers", "megatron: tests that require the Megatron backend extra.")
+    config.addinivalue_line(
+        "markers",
+        "megatron_models_nightly: Megatron model-parity tests run nightly, not in push/label CI; auto-skipped unless "
+        "`-m megatron_models_nightly` is passed.",
+    )
 
 
 def pytest_collection_modifyitems(config, items):
     markexpr = config.getoption("markexpr", default="") or ""
-    for mark in ("h100", "b200"):
+    for mark in ("h100", "b200", "megatron_models_nightly"):
         if mark in markexpr:
             continue
         skip = pytest.mark.skip(reason=f"{mark.upper()} test — run explicitly with `-m {mark}`")

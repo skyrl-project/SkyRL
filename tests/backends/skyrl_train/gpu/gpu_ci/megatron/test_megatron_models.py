@@ -198,6 +198,9 @@ def get_test_actor_config(model_name) -> SkyRLTrainConfig:
         or ("kimi-k2.5" in model_name.lower())
         or ("qwen3.8-flash-next" in model_name.lower())
         or ("kimi-k3" in model_name.lower())
+        # Moonlight-16B's optimizer state does not fit next to vLLM on 4xH100; its nightly RoPE row only needs forward
+        # + weight sync.
+        or ("moonlight" in model_name.lower())
     )
     if is_large_moe:
         cfg.trainer.policy.inference_only_init = True
@@ -351,6 +354,10 @@ def _engine_overrides_for_model(model_name: str, fp8_mode: str | None = None) ->
         # to the colocated Megatron shard.
         overrides["engine_init_kwargs"]["max_model_len"] = 4096
         overrides["gpu_memory_utilization"] = 0.5
+    if "moonlight" in model_name.lower():
+        # At the default 0.9, vLLM's ~60 GiB KV pool per H100 cannot come back on wake-up once the colocated
+        # Megatron shard is resident (CUDA OOM in wake_up(kv_cache) on 4xH100).
+        overrides["gpu_memory_utilization"] = 0.5
     return overrides
 
 
@@ -437,9 +444,7 @@ async def construct_training_input_from_generator_output(generator_output, token
 @pytest.mark.parametrize(
     "tp,pp,cp,ep,etp,inference_tp,num_gpus,model_name,vllm_threshold,megatron_threshold,fp8_mode,max_generate_length",
     [
-        pytest.param(
-            2, 1, 1, 2, 1, 2, 4, "eatang/qwen3-moe-tiny-random", 1e-1, 2e-1, None, None, id="qwen3-moe_tp2_ep2"
-        ),
+        # The TP=2/EP=2 tiny Qwen3-MoE row runs with a RoPE override in test_logprobs_matching_roundtrip_with_rope_override.
         pytest.param(
             1,
             2,
@@ -973,9 +978,13 @@ async def test_logprobs_matching_roundtrip(
     fp8_mode,
     max_generate_length,
     tmp_path,
+    rope_parameters=None,
 ):
     """
     Check that logprob diff matches acrosss vllm and megatron.
+
+    ``rope_parameters`` (used by ``test_logprobs_matching_roundtrip_with_rope_override``) applies the same RoPE
+    override to vLLM (``hf_overrides``) and to the Megatron trainer (``transformer_config_kwargs``).
     """
     # See the comparison branch at the end of the test.
     compare_common_prefix = (
@@ -984,6 +993,7 @@ async def test_logprobs_matching_roundtrip(
         or "kimi-k3" in model_name.lower()
         or "qwen3.8-flash-next" in model_name.lower()
         or _is_beam(model_name)
+        or bool(rope_parameters)
     )
     if _is_beam(model_name):
         create_beam_tiny(model_name)
@@ -1004,6 +1014,12 @@ async def test_logprobs_matching_roundtrip(
         )
         cfg.generator.batched = False
         cfg.generator.max_turns = 1
+        if rope_parameters:
+            mcfg = cfg.trainer.policy.megatron_config
+            mcfg.transformer_config_kwargs = {
+                **(mcfg.transformer_config_kwargs or {}),
+                "rope_parameters": dict(rope_parameters),
+            }
 
         if fp8_mode:
             # Megatron: blockwise FP8 compute; the fp8_param variant keeps
@@ -1063,6 +1079,10 @@ async def test_logprobs_matching_roundtrip(
         tokenizer.pad_token = tokenizer.eos_token
 
         engine_overrides = _engine_overrides_for_model(model_name, fp8_mode)
+        if rope_parameters:
+            # YaRN multiplies the context vLLM would size its KV cache for.
+            engine_overrides["engine_init_kwargs"]["hf_overrides"] = {"rope_parameters": dict(rope_parameters)}
+            engine_overrides["engine_init_kwargs"].setdefault("max_model_len", 4096)
         async with InferenceEngineState.create(
             cfg=cfg,
             model=model_name,
@@ -1202,7 +1222,9 @@ async def test_logprobs_matching_roundtrip(
             # has a flat enough distribution that 53 of 80 sequences diverged
             # (~0.93 positional vs ~0.008 on prefixes). So does the 4-of-48-layer
             # Qwen3.8-Flash-Next slice, whose greedy output differs between two
-            # unsynced runs of the same engine. The Kimi K3 slice is the same story.
+            # unsynced runs of the same engine. The Kimi K3 slice is the same story, and so is
+            # the RoPE-override test: Qwen3-0.6B at rope_theta 1e4 instead of its trained 1e6
+            # (0.166 positional; per-token means -0.2550 vs -0.2579).
             if compare_common_prefix:
                 ids_1, lp_1 = gen_out_1["response_ids"], gen_out_1["rollout_logprobs"]
                 ids_2, lp_2 = gen_out_2["response_ids"], gen_out_2["rollout_logprobs"]
@@ -1254,3 +1276,54 @@ async def test_logprobs_matching_roundtrip(
             assert (
                 logprobs_diff.mean().item() < vllm_threshold
             ), f"Logprob diff should be less than {vllm_threshold}, but is {logprobs_diff.mean().item():.6f}"
+
+
+# Every override moves rope_theta to 1e4 (from Qwen's 1e6 and Moonlight's 5e4), so a trainer that ignores it misses
+# the bound by far; the YaRN overrides add a x4 context extension on top.
+_THETA_1E4 = {"rope_type": "default", "rope_theta": 10000.0}
+_YARN_X4_32K = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768, "rope_theta": 10000.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.megatron_models
+async def test_logprobs_matching_roundtrip_with_rope_override(tmp_path):
+    """The same RoPE override on vLLM and on the Megatron trainer gives matching logprobs (#2753).
+
+    The tiny Qwen3-MoE row of ``test_logprobs_matching_roundtrip`` (TP=2, EP=2) with a RoPE override on both sides:
+    rope_theta moved from 1e6 to 1e4 and YaRN x4, so a trainer that ignores it misses the bound by far. It backs the
+    Qwen3-MoE entry of ``model_bridges._VERIFIED_ROPE_OVERRIDES``; the other entries run nightly, below.
+    """
+    await test_logprobs_matching_roundtrip(
+        2, 1, 1, 2, 1, 2, 4, "eatang/qwen3-moe-tiny-random", 1e-1, 2e-1, None, None, tmp_path,
+        rope_parameters=_YARN_X4_32K,
+    )  # fmt: skip
+
+
+@pytest.mark.asyncio
+@pytest.mark.megatron_models_nightly
+@pytest.mark.parametrize(
+    "tp,ep,etp,num_gpus,model_name,megatron_threshold,rope_parameters",
+    [
+        pytest.param(2, 1, None, 2, "Qwen/Qwen3-0.6B", 5e-2, _THETA_1E4, id="qwen3-theta"),
+        pytest.param(2, 1, None, 2, "Qwen/Qwen3-0.6B", 5e-2, _YARN_X4_32K, id="qwen3-yarn"),
+        pytest.param(2, 1, None, 2, "Qwen/Qwen2.5-0.5B-Instruct", 5e-2, _THETA_1E4, id="qwen2-theta"),
+        pytest.param(2, 1, None, 2, "Qwen/Qwen2.5-0.5B-Instruct", 5e-2, _YARN_X4_32K, id="qwen2-yarn"),
+        pytest.param(
+            4, 4, 1, 4, "moonshotai/Moonlight-16B-A3B-Instruct", 5e-2,
+            {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 8192, "rope_theta": 10000.0},
+            id="moonlight-mla-yarn", marks=pytest.mark.h100,
+        ),
+    ],
+)  # fmt: skip
+async def test_logprobs_matching_roundtrip_with_rope_override_nightly(
+    tmp_path, tp, ep, etp, num_gpus, model_name, megatron_threshold, rope_parameters
+):
+    """Nightly: one row per remaining (Megatron-Bridge bridge, rope_type) pair in ``_VERIFIED_ROPE_OVERRIDES``.
+
+    Real weights are held to the real-weights bound (5e-2). Runs in ``gpu_skyrl_megatron_models_nightly.yaml``, not in
+    push/label CI.
+    """
+    await test_logprobs_matching_roundtrip(
+        tp, 1, 1, ep, etp, tp, num_gpus, model_name, 1e-1, megatron_threshold, None, None, tmp_path,
+        rope_parameters=rope_parameters,
+    )  # fmt: skip
