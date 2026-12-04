@@ -270,6 +270,10 @@ class RemoteGenerateClient:
     """Reusable HTTP client for one raw-token generation request."""
 
     proxy_url: str
+    server_error_retry_window_s: float = 0.0
+    """If > 0, retry 5xx responses and connection errors for up to this long after the first
+    such failure. Used with fault-tolerant rollouts: requests that hit a failed server are
+    re-routed by the router once that server is deregistered."""
     # aiohttp.ClientSession is bound to the event loop that created it, so one session is kept per loop.
     _sessions: Dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = field(
         default_factory=dict, init=False, repr=False
@@ -322,7 +326,12 @@ class RemoteGenerateClient:
         data = orjson.dumps(json, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
         headers = {"Content-Type": "application/json", **(headers or {})}
         last_exc: Optional[Exception] = None
-        for attempt in range(_DATA_PLANE_RETRIES):
+        # The failover window starts at the first server-side failure, not at the request: a long
+        # generation can run for minutes before its server dies.
+        deadline: Optional[float] = None
+        attempt = 0
+        while attempt < _DATA_PLANE_RETRIES or (deadline is not None and time.monotonic() < deadline):
+            attempt += 1
             try:
                 async with session.post(url, data=data, headers=headers) as resp:
                     try:
@@ -333,6 +342,8 @@ class RemoteGenerateClient:
                             text = await resp.text()
                             raise InferenceServerHTTPError.from_response(resp, text or resp.reason) from exc
                         last_exc = exc
+                        if deadline is None and resp.status >= 500 and self.server_error_retry_window_s > 0:
+                            deadline = time.monotonic() + self.server_error_retry_window_s
                         # The bare JSONDecodeError says only "line 1 column 1 (char 0)", which
                         # gives no hint whether the body was empty, an HTML error page, or a
                         # plain-text 5xx. Capture the status and a snippet so a failure here is
@@ -353,8 +364,23 @@ class RemoteGenerateClient:
                     return body
             except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
                 last_exc = exc
-                logger.debug(f"POST retry {attempt + 1}/{_DATA_PLANE_RETRIES} for {url=}: {exc}")
+                if self.server_error_retry_window_s > 0:
+                    if deadline is None:
+                        deadline = time.monotonic() + self.server_error_retry_window_s
+                    logger.warning(f"POST to {url=} lost its connection; retrying (server failover): {exc!r}")
+                else:
+                    logger.debug(f"POST retry {attempt}/{_DATA_PLANE_RETRIES} for {url=}: {exc}")
                 await asyncio.sleep(1)
+            except aiohttp.ClientResponseError as exc:
+                if exc.status < 500 or self.server_error_retry_window_s <= 0:
+                    raise
+                if deadline is None:
+                    deadline = time.monotonic() + self.server_error_retry_window_s
+                elif time.monotonic() >= deadline:
+                    raise
+                last_exc = exc
+                logger.warning(f"POST to {url=} got {exc.status}; retrying (server failover): {exc.message}")
+                await asyncio.sleep(2)
         if last_exc is None:
             raise RuntimeError(f"POST failed without an exception for {url=}")
         raise last_exc
@@ -542,6 +568,8 @@ class RemoteInferenceClient(InferenceEngineInterface):
     `sleep()` is forced to level=1: level=2 discards the base model from VRAM with no CPU backup,
     and LoRA-only broadcasts cannot repopulate it. Must be kept in sync with the same gate vLLM
     uses for `enable_lora` (see `_uses_lora_weight_sync` in inference_servers/utils.py)."""
+    server_error_retry_window_s: float = 0.0
+    """Data-plane retry window for 5xx responses (see ``RemoteGenerateClient``)."""
 
     tokenizer: Optional[Any] = None
     """Optional HF tokenizer for local tokenize/detokenize (avoids HTTP round-trips)."""
@@ -611,7 +639,10 @@ class RemoteInferenceClient(InferenceEngineInterface):
 
     def _get_generate_client(self) -> RemoteGenerateClient:
         if self._generate_client is None:
-            self._generate_client = RemoteGenerateClient(proxy_url=self.proxy_url)
+            self._generate_client = RemoteGenerateClient(
+                proxy_url=self.proxy_url,
+                server_error_retry_window_s=self.server_error_retry_window_s,
+            )
         return self._generate_client
 
     async def _get_session(self) -> aiohttp.ClientSession:

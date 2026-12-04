@@ -240,6 +240,10 @@ class VLLMServerActor(ServerActorProtocol):
         self._cli_args = vllm_cli_args
         self._ip = get_node_ip()
         self._port, self._port_reservation = find_and_reserve_port(start_port)
+        # DP master only: the port vLLM binds for the DP handshake. Reserved like the
+        # HTTP port, since vLLM binds it later with no fallback (EADDRINUSE otherwise).
+        self._dp_rpc_port: Optional[int] = None
+        self._dp_rpc_port_reservation = None
         self._server_idx = server_idx
         self._num_gpus_per_server = self.compute_num_gpus_per_server(vllm_cli_args)
         self._use_mp_backend = distributed_executor_backend == "mp"
@@ -311,6 +315,9 @@ class VLLMServerActor(ServerActorProtocol):
             # So if we are not DP0, we need to pass master_ip and port from
             # outside. otherwise, we can use the local ip and port.
             if server_idx == 0:
+                self._dp_rpc_port, self._dp_rpc_port_reservation = find_and_reserve_port(
+                    self._port + SKYRL_VLLM_DP_PORT_OFFSET
+                )
                 dp_master_address, dp_rpc_port = self.get_dp_info()
 
             if dp_master_address is None or dp_rpc_port is None:
@@ -414,8 +421,7 @@ class VLLMServerActor(ServerActorProtocol):
 
     def get_dp_info(self) -> Tuple[str, int]:
         """Get the DP master address and RPC port (for server 0 to share with others)."""
-        dp_rpc_port = self._port + SKYRL_VLLM_DP_PORT_OFFSET
-        return (self._ip, dp_rpc_port)
+        return (self._ip, self._dp_rpc_port)
 
     async def start(self) -> ServerInfo:
         """Start the vLLM server. Blocks until server is healthy."""
@@ -472,6 +478,10 @@ class VLLMServerActor(ServerActorProtocol):
         if self._mooncake_port_reservation is not None:
             self._mooncake_port_reservation.close()
             self._mooncake_port_reservation = None
+
+        if self._dp_rpc_port_reservation is not None:
+            self._dp_rpc_port_reservation.close()
+            self._dp_rpc_port_reservation = None
 
         await _build_and_serve_vllm_server(
             self._cli_args,

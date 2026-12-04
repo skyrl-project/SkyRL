@@ -177,6 +177,18 @@ class SkyrlWeightSyncClient:
     def resume_generation(self) -> None:
         self._fanout_uniform(RESUME_ENDPOINT, None)
 
+    def set_server_urls(self, server_urls: Sequence[str]) -> None:
+        """Fan out to ``server_urls`` from now on (fault-tolerant rollouts replace failed servers).
+
+        Sends nothing: the caller re-runs whatever init the new servers need.
+        """
+        if not server_urls:
+            raise ValueError("SkyrlWeightSyncClient requires at least one server_url.")
+        old_pool = self._pool
+        self._urls = list(server_urls)
+        self._pool = ThreadPoolExecutor(max_workers=len(self._urls), thread_name_prefix="weight-sync-ctrl")
+        old_pool.shutdown(wait=True)
+
     def close(self) -> None:
         """Release the HTTP session + fan-out pool. Idempotent."""
         self._pool.shutdown(wait=True)

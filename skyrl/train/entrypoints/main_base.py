@@ -350,7 +350,45 @@ class BasePPOExp:
             )
         else:
             trainer.build_models(PolicyWorker, CriticWorker, RefWorker)
+        self._maybe_attach_server_health_manager(trainer, inference_engine_client)
         return trainer
+
+    def _maybe_attach_server_health_manager(self, trainer, inference_engine_client) -> None:
+        """Enable fault-tolerant rollouts when ``trainer.fault_tolerance`` asks for it."""
+        from skyrl.backends.skyrl_train.inference_servers.setup import (
+            inference_ft_enabled,
+        )
+        from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+
+        if not inference_ft_enabled(self.cfg.trainer.fault_tolerance):
+            return
+        if self.cfg.trainer.placement.colocate_all or self.cfg.generator.inference_engine.enable_pd:
+            raise ValueError("Fault-tolerant rollouts support non-colocated, non-PD inference only.")
+        if not self._server_groups or self._inference_router is None:
+            raise ValueError("Fault-tolerant rollouts require SkyRL-managed inference servers and router.")
+        if len(self._server_groups) < 2:
+            # A replacement only takes traffic after the next weight sync, which needs generation to finish.
+            raise ValueError("Fault-tolerant rollouts need at least two inference engines.")
+        if type(trainer).train not in (RayPPOTrainer.train, FullyAsyncRayPPOTrainer.train):
+            # The manager is started, and weight syncs are bracketed, inside these training loops.
+            raise ValueError(
+                "Fault-tolerant rollouts support the synchronous and fully async trainers only; "
+                f"{type(trainer).__name__} overrides train()."
+            )
+        if not hasattr(trainer.dispatch, "update_servers"):
+            raise ValueError("Fault-tolerant rollouts need the trainer's training workers (no simulated training).")
+        from skyrl.backends.skyrl_train.inference_servers.health_manager import (
+            ServerHealthManager,
+        )
+
+        trainer.server_health_manager = ServerHealthManager(
+            server_groups=self._server_groups,
+            router_url=inference_engine_client.proxy_url,
+            worker_dispatch=trainer.dispatch,
+            inference_client=inference_engine_client,
+            ft_cfg=self.cfg.trainer.fault_tolerance,
+        )
+        logger.info("Fault-tolerant rollouts enabled: monitoring inference server groups")
 
     def run(self):
         self.trainer = None

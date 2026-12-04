@@ -127,6 +127,8 @@ class RayPPOTrainer:
         self.eval_dataset = eval_dataset
         self.inference_engine_client = inference_engine_client
         self.generator = generator
+        # Set by the entrypoint when fault-tolerant rollouts are enabled.
+        self.server_health_manager = None
         self.train_dataloader = None
         self.total_training_steps = None
         self._build_train_dataloader_and_compute_training_steps()
@@ -329,6 +331,9 @@ class RayPPOTrainer:
         # Prepare weights for sampling
         async with self._weight_sync_deadline(), Timer("sync_weights"):
             await self.dispatch.save_weights_for_sampler()
+
+        if self.server_health_manager is not None:
+            self.server_health_manager.start()
 
         # Compute start_epoch up-front so callback metadata is ready before
         # any event fires (including the baseline eval below).
@@ -538,7 +543,7 @@ class RayPPOTrainer:
 
                         # 10. Prepare weights for sampling
                         async with self._weight_sync_deadline(), Timer("sync_weights", self.all_timings):
-                            await self.dispatch.save_weights_for_sampler()
+                            await self._sync_weights_with_fault_tolerance()
                         # `sync_weights` above is the full bracket: it also pauses and
                         # resumes generation, which under vLLM DP costs seconds of
                         # coordinator quiesce that is not weight-sync work. The
@@ -633,6 +638,8 @@ class RayPPOTrainer:
                     break
         finally:
             self._profiler_stop()
+            if self.server_health_manager is not None:
+                self.server_health_manager.stop()
 
         pbar.close()
         if self.colocate_all:
@@ -1023,6 +1030,30 @@ class RayPPOTrainer:
         logger.info(f"Number of sequences after padding: {len(training_input['sequences'])}")
 
         return training_input
+
+    async def _sync_weights_with_fault_tolerance(self) -> None:
+        """Weight sync bracketed by the ``ServerHealthManager`` hooks.
+
+        Server group changes are applied on the workers before the sync, and
+        replacement groups only take traffic after it, so they never serve stale weights.
+        If ``trainer.weight_sync_timeout_s`` is unset, the sync is bounded by
+        ``WEIGHT_SYNC_TIMEOUT_S``, except when a replacement joins: it may first catch
+        up on many weight versions (delta backend).
+        """
+        manager = self.server_health_manager
+        if manager is None:
+            await self.dispatch.save_weights_for_sampler()
+            return
+        from skyrl.backends.skyrl_train.inference_servers.health_manager import (
+            WEIGHT_SYNC_TIMEOUT_S,
+        )
+
+        replacement_joins = await manager.pre_weight_sync()
+        use_default_budget = self.cfg.trainer.weight_sync_timeout_s is None and not replacement_joins
+        budget = WEIGHT_SYNC_TIMEOUT_S if use_default_budget else None
+        async with deadline.step_deadline(self.global_step, budget, deadline.WeightSyncTimeoutError):
+            await self.dispatch.save_weights_for_sampler()
+        await manager.post_weight_sync()
 
     async def generate_on_input_batch(self, input_batch: GeneratorInput) -> GeneratorOutput:
         """Run the generator on the input batch.

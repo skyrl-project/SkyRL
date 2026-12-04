@@ -609,6 +609,28 @@ class Worker(DistributedTorchRayActor):
 
         torch.distributed.barrier()
 
+    async def update_servers(self, server_urls: List[str], inference_engine_cfg: "InferenceEngineConfig"):
+        """Sync weights to exactly ``server_urls`` from now on (fault-tolerant rollouts).
+
+        Must be called on all ranks, like :meth:`init_weight_sync_state`. A weight
+        transfer engine may implement ``update_servers(server_urls)`` to update in
+        place; otherwise it is torn down and rebuilt for the new server set.
+        """
+        from skyrl.backends.skyrl_train.weight_sync.weight_senders import (
+            teardown_engine,
+        )
+
+        client = self._weight_sync_inference_client
+        client.server_urls = list(server_urls)
+        client._world_size = None
+        update = getattr(self._weight_sync_engine, "update_servers", None)
+        if update is not None:
+            await self._weight_sync_thread(update, list(server_urls))
+            return
+        teardown_engine(self._weight_sync_engine)
+        self._weight_sync_engine = None
+        await self.init_weight_sync_state(client, inference_engine_cfg)
+
     def _build_weight_source(self, dtype: "torch.dtype", backend: str) -> Any:
         """Build this worker's ``WeightSource`` over the live model.
 

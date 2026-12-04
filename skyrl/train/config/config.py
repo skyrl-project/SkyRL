@@ -1458,6 +1458,44 @@ class FullyAsyncConfig(BaseConfig):
 
 
 @dataclass
+class FaultToleranceConfig(BaseConfig):
+    """Fault tolerance for inference server failures (non-colocated only)."""
+
+    enabled: bool = False
+    """Enable fault tolerance features."""
+    enable_inference_ft: bool = False
+    """Monitor inference server groups, replace unhealthy ones and keep training going."""
+    timeout_to_restore_servers_in_s: float = 1800.0
+    """Timeout for one attempt at bringing a replacement server group up.
+
+    A timed-out attempt counts as a failure and is retried."""
+    max_failures_to_handle: int = 3
+    """Server group failures (including failed restore attempts) to handle before failing the run."""
+    server_poll_interval_s: float = 10.0
+    """Seconds between health polls of every inference server."""
+    health_generate_timeout_s: float = 20.0
+    """Seconds vLLM waits for each engine rank before answering ``probe_timeout``.
+
+    Sent as ``/health_generate``'s ``timeout_s``."""
+    stall_timeout_s: float = 60.0
+    """Seconds a busy engine rank may go without progress before vLLM answers ``stalled``; 0 disables the check.
+
+    Sent as ``/health_generate``'s ``stall_timeout_s``. vLLM versions without busy-stall detection ignore it."""
+    health_check_timeout_s: float = 45.0
+    """HTTP timeout for one ``/health_generate`` probe. Must exceed ``health_generate_timeout_s``."""
+    unhealthy_threshold: int = 2
+    """Consecutive probe timeouts before a server group is replaced.
+
+    Counts our own HTTP timeouts and vLLM's ``probe_timeout`` outside a weight sync. Conclusive failures (engine
+    dead, stalled, probe failed, connection refused) replace the group on the first poll."""
+    server_error_retry_window_s: float = 600.0
+    """Seconds a request keeps retrying 5xx responses and connection errors after its first failure.
+
+    Must cover detection and deregistration of a failed group, about
+    ``unhealthy_threshold * (server_poll_interval_s + health_generate_timeout_s)`` for a hang."""
+
+
+@dataclass
 class SamplingParams(BaseConfig):
     """Sampling parameters passed to the inference engine during generation."""
 
@@ -1910,6 +1948,7 @@ class TrainerConfig(BaseConfig):
     algorithm: AlgorithmConfig = field(default_factory=AlgorithmConfig)
     mtp: MTPConfig = field(default_factory=MTPConfig)
     fully_async: FullyAsyncConfig = field(default_factory=FullyAsyncConfig)
+    fault_tolerance: FaultToleranceConfig = field(default_factory=FaultToleranceConfig)
     gradient_checkpointing: bool = True
     """Use gradient checkpointing (activation recomputation) to trade compute for memory."""
     gradient_checkpointing_use_reentrant: bool = False
