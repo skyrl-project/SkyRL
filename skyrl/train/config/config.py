@@ -865,8 +865,9 @@ class MegatronConfig(BaseConfig):
     mtp_loss_type: str = MTPLossType.HARD_LABEL.value
     """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
     async_dist_ckpt_save: bool = False
-    """Write the torch_dist checkpoint from a background process so training resumes
-    immediately; the pending write is finalized at the next checkpoint and at shutdown.
+    """Write the torch_dist checkpoint from a background process.
+    The RL trainer overlaps this write with metadata serialization, then waits
+    for completion before publishing the checkpoint and returning to training.
     The on-disk format is identical to a synchronous save. Only the sharded
     model/optimizer state is async -- the rank-0 HF config/tokenizer write stays inline.
     Falls back to synchronous for cloud paths."""
