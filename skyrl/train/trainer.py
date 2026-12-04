@@ -96,6 +96,7 @@ from skyrl.train.utils.trainer_utils import (
     cleanup_old_checkpoints,
     extract_step_from_path,
     finalize_minibatch_rollout_logprob_diff_std,
+    restored_pass_batches,
     run_on_each_node,
     validate_consistency_for_latest_checkpoint,
     validate_generator_output,
@@ -148,6 +149,12 @@ class RayPPOTrainer:
 
         self._metrics_finalized = False
         self._resumed_from_checkpoint = False
+        self._train_dataloader_state_restored = False
+        # Epoch of the dataloader pass that `train_dataloader.state_dict()` is a position in. Saved
+        # with every checkpoint, because the step count does not give it when dynamic sampling uses
+        # several batches for one step.
+        self._train_dataloader_epoch: Optional[int] = None
+        self._restored_train_dataloader_epoch: Optional[int] = None
 
         self._ray_gpu_monitor = RayGpuMonitor() if cfg.trainer.enable_ray_gpu_monitor else None
 
@@ -333,6 +340,22 @@ class RayPPOTrainer:
         # Compute start_epoch up-front so callback metadata is ready before
         # any event fires (including the baseline eval below).
         start_epoch = self.global_step // len(self.train_dataloader)
+        # Batches left in the dataloader pass a checkpoint was saved in. The first epoch trains on them.
+        restored_batches = None
+        if self._train_dataloader_state_restored:
+            self._train_dataloader_state_restored = False
+            # Checkpoints without a saved epoch keep the epoch from the step count.
+            saved_epoch = self._restored_train_dataloader_epoch
+            if saved_epoch is not None:
+                start_epoch = saved_epoch
+            if start_epoch < self.cfg.trainer.epochs:
+                restored_batches = restored_pass_batches(self.train_dataloader)
+                # A checkpoint saved on the last batch of an epoch has no batches left, so the next
+                # step belongs to the following epoch. An epoch taken from the step count is
+                # already that one.
+                if restored_batches is None and saved_epoch is not None:
+                    start_epoch += 1
+        self._train_dataloader_epoch = start_epoch
         self._current_epoch = start_epoch
         self._training_control.reset()
 
@@ -365,12 +388,16 @@ class RayPPOTrainer:
         try:
             for epoch in range(start_epoch, self.cfg.trainer.epochs):
                 self._current_epoch = epoch
+                self._train_dataloader_epoch = epoch
                 self._fire("on_epoch_start")
                 # ``step_started`` tracks the on_step_start/on_step_end pairing taking
                 # dynamic-sampling into account (which span multiple inner iterations
                 # before completing a logical step).
                 step_started = False
-                for _, rand_prompts in enumerate(self.train_dataloader):
+                train_batches = self.train_dataloader
+                if restored_batches is not None:
+                    train_batches, restored_batches = restored_batches, None
+                for _, rand_prompts in enumerate(train_batches):
                     if not step_started:
                         self._fire("on_step_start")
                         step_started = True
@@ -631,6 +658,8 @@ class RayPPOTrainer:
 
                 if stop_training:
                     break
+                # The dataloader has finished this pass, so its state belongs to the next epoch.
+                self._train_dataloader_epoch = epoch + 1
         finally:
             self._profiler_stop()
 
@@ -1751,6 +1780,7 @@ class RayPPOTrainer:
         # Save additional trainer state
         trainer_state = {
             "global_step": self.global_step,
+            "train_dataloader_epoch": self._train_dataloader_epoch,
             "config": asdict(self.cfg),
         }
         trainer_state_path = os.path.join(global_step_folder, "trainer_state.pt")
@@ -1866,6 +1896,8 @@ class RayPPOTrainer:
                 with io.open_file(dataloader_state_path, "rb") as f:
                     dataloader_state = torch.load(f, map_location="cpu", weights_only=False)
                 self.train_dataloader.load_state_dict(dataloader_state)
+                self._train_dataloader_state_restored = True
+                self._restored_train_dataloader_epoch = trainer_state.get("train_dataloader_epoch")
                 logger.info("Successfully loaded dataloader state")
             except Exception as e:
                 logger.warning(f"Failed to load dataloader state: {e}. Dataloader will start from beginning.")

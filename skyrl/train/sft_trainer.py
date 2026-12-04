@@ -74,6 +74,7 @@ from skyrl.train.utils.trainer_utils import (
     GLOBAL_STEP_PREFIX,
     cleanup_old_checkpoints,
     extract_step_from_path,
+    restored_pass_batches,
     validate_consistency_for_latest_checkpoint,
 )
 from skyrl.train.utils.utils import ResolvedPlacementGroup, Timer
@@ -831,6 +832,7 @@ class SFTTrainer:
         # and namespace the eval metrics as ``eval/{name}/...``.
         self.eval_dataloaders: list[tuple[str, StatefulDataLoader]] | None = None
         self._checkpoint_dataloader_state: dict | None = None
+        self._train_dataloader_state_restored = False
         self.global_step = 0
         # running count of total non-padding tokens trained on
         self._total_tokens_processed = 0
@@ -1590,6 +1592,7 @@ class SFTTrainer:
                 with io.open_file(dataloader_state_path, "rb") as f:
                     dataloader_state = torch.load(f, map_location="cpu", weights_only=False)
                 self.train_dataloader.load_state_dict(dataloader_state)
+                self._train_dataloader_state_restored = True
                 logger.info("Restored train dataloader state")
             except Exception as e:
                 logger.warning(f"Failed to restore dataloader state: {e}")
@@ -2019,7 +2022,16 @@ class SFTTrainer:
         # epoch boundary (StopIteration). Custom samplers that span the whole
         # run in one pass therefore never re-create the iterator, preserving
         # their state across the (conceptual) epoch boundaries.
-        data_iter = iter(self.train_dataloader)
+        #
+        # A restored pass has no batches left when the checkpoint was saved on the last batch of
+        # an epoch. Training then starts on the next pass, without counting another epoch end.
+        data_iter = None
+        if self._train_dataloader_state_restored:
+            self._train_dataloader_state_restored = False
+            if self.global_step <= num_steps:
+                data_iter = restored_pass_batches(self.train_dataloader)
+        if data_iter is None:
+            data_iter = iter(self.train_dataloader)
 
         collate_ahead_enabled = self.sft_cfg.async_batch_collation
         async_collator: Optional[AsyncBatchCollator] = (

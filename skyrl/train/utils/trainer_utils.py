@@ -1,10 +1,21 @@
+import itertools
 import json
 import math
 import os
 from collections import defaultdict
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    TypedDict,
+    Union,
+)
 
 import numpy as np
 import ray
@@ -970,3 +981,28 @@ def build_dataloader(
         logger.info(f"Validation set size: {len(dataloader)}")
 
     return dataloader
+
+
+_NO_BATCH = object()
+
+
+def restored_pass_batches(dataloader: StatefulDataLoader) -> Optional[Iterator[Any]]:
+    """Open the pass of a dataloader whose state was just restored from a checkpoint.
+
+    Reads one batch ahead to find out whether the pass has any left, so call it only when the
+    batches will be trained on.
+
+    Args:
+        dataloader: A dataloader whose state was loaded with ``load_state_dict`` and that has not
+            been iterated since.
+
+    Returns:
+        An iterator over the batches that were left in the pass when the checkpoint was saved, or
+        ``None`` when none were left, as in a checkpoint saved on the last batch of an epoch. The
+        next iteration of the dataloader then starts a new pass.
+    """
+    batches = iter(dataloader)
+    first = next(batches, _NO_BATCH)
+    if first is _NO_BATCH:
+        return None
+    return itertools.chain([first], batches)
