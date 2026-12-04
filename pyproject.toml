@@ -257,6 +257,10 @@ miniswe = [
 ]
 harbor = [
     "harbor[daytona,modal]==0.14.0",
+    # LiteLLM 1.100.0 through 1.104.x: the hosted_vllm provider removes `reasoning_content` from a replayed
+    # assistant turn. A harness in SkyRL's process that replays a thinking model's parsed replies
+    # (skycap.use_raw_content=false) then forks skycap's graph at every turn. Fixed in LiteLLM 1.105.0.
+    "litellm>=1.105.0",
 ]
 # skycap, capturing each rollout's exact tokens in token mode (examples/train_integrations/harbor_skycap).
 skycap = [

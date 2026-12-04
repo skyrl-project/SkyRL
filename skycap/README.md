@@ -48,9 +48,10 @@ when the harness was written against a vLLM server with no reasoning or tool
 parser. Replies then match that server's: the completion's own text as
 `content`, with thinking inline and tool calls unparsed, and
 `reasoning_content: null`. A harness that replays `content` and drops
-`reasoning_content` (Terminus-2 through LiteLLM, for example) then sends each
+`reasoning_content` (Terminus-2 by default, for example) then sends each
 turn back unchanged, and a thinking model's history stays one path. With parsed
-replies, every replayed turn would lose its thinking and fork the graph.
+replies, every turn such a harness replays would lose its thinking and fork the
+graph.
 
 `--chat-template-kwargs` (a JSON object) passes options to the model's chat
 template on every render, the same ones `apply_chat_template` takes, e.g.
