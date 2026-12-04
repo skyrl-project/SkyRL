@@ -616,6 +616,23 @@ class TestRemoteInferenceClientInit:
         # No sessions should survive unpickling
         assert restored._generate_client is None
 
+    def test_serialization_omits_tokenizer(self, mock_servers):
+        """Pickling drops local tokenizer (e.g. trust_remote_code transformers_modules)
+        while preserving it on the original driver instance."""
+        sentinel_tokenizer = object()
+        client = RemoteInferenceClient(
+            proxy_url=mock_servers["proxy_url"],
+            server_urls=mock_servers["server_urls"],
+            model_name="test-model",
+            data_parallel_size=1,
+            tokenizer=sentinel_tokenizer,
+        )
+
+        restored = pickle.loads(pickle.dumps(client))
+
+        assert client.tokenizer is sentinel_tokenizer
+        assert restored.tokenizer is None
+
 
 class TestDataPlane:
     """Test data plane methods."""

@@ -435,6 +435,8 @@ class VLLMServerActor(ServerActorProtocol):
         """Poll the /health endpoint until it responds OK."""
         url = format_http_url(self._ip, self._port, "/health")
         start_time = time.time()
+        last_status: int | None = None
+        last_logged_status: int | None = None
 
         async with httpx.AsyncClient() as client:
             while True:
@@ -450,11 +452,19 @@ class VLLMServerActor(ServerActorProtocol):
                     if resp.status_code == 200:
                         logger.info(f"Server {self._ip}:{self._port} is healthy")
                         return
+                    last_status = resp.status_code
+                    if resp.status_code != last_logged_status:
+                        logger.warning(
+                            f"Health probe {url} returned HTTP {resp.status_code} "
+                            "(expected 200; check for port conflicts)"
+                        )
+                        last_logged_status = resp.status_code
                 except httpx.RequestError:
                     pass
 
                 if time.time() - start_time > timeout:
-                    raise TimeoutError(f"Server failed to become healthy within {timeout}s")
+                    suffix = f" (last HTTP status: {last_status})" if last_status is not None else ""
+                    raise TimeoutError(f"Server failed to become healthy within {timeout}s{suffix}")
 
                 await asyncio.sleep(1.0)
 

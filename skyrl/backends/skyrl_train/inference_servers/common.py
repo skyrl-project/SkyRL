@@ -4,6 +4,7 @@ Common utilities for inference servers.
 Uses Ray's public network utilities for consistency with Ray's cluster management.
 """
 
+import errno
 import ipaddress
 import logging
 import os
@@ -76,6 +77,44 @@ def get_node_ip() -> str:
     return ray.util.get_node_ip_address()
 
 
+def _has_active_listener(port: int) -> bool:
+    """Return True if another listener already owns ``port`` on loopback or the node IP.
+
+    Binding ``("", port)`` with ``SO_REUSEADDR`` succeeds on Linux/macOS even
+    when another service is listening on a specific interface (e.g.
+    ``127.0.0.1:port`` or ``<node_ip>:port``) or IPv6, which would silently
+    hijack ``http://<node_ip>:<port>/health`` and inference requests.
+    """
+    hosts = ["127.0.0.1", "::1"]
+    try:
+        node_ip = get_node_ip()
+        if node_ip and node_ip not in hosts:
+            hosts.append(node_ip)
+    except Exception:
+        pass
+    for host in hosts:
+        af = socket.AF_INET6 if is_ipv6_address(host) else socket.AF_INET
+        # Specific-interface bind catches local listeners on host:port (even with
+        # a full listen backlog) without sending a TCP SYN.
+        try:
+            with socket.socket(af, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((host, port))
+        except OSError as exc:
+            if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+                return True
+        # Active connect probe catches wildcard IPv6 / proxy / load-balancer
+        # listeners reachable at host:port.
+        try:
+            with socket.socket(af, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.05)
+                if probe.connect_ex((host, port)) == 0:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def get_open_port(start_port: int | None = None) -> int:
     """
     Get an available port.
@@ -91,6 +130,11 @@ def get_open_port(start_port: int | None = None) -> int:
         # Search for available port starting from start_port
         port = start_port
         while True:
+            if _has_active_listener(port):
+                port += 1
+                if port > 65535:
+                    raise RuntimeError(f"No available port found starting from {start_port}")
+                continue
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -129,6 +173,9 @@ def find_and_reserve_port(start_port: int) -> Tuple[int, socket.socket]:
     end_port = start_port + SERVER_PORT_STRIDE
     sock: socket.socket | None = None
     while port < end_port:
+        if _has_active_listener(port):
+            port += 1
+            continue
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

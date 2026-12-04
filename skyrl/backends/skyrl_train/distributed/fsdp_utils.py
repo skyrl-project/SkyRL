@@ -21,11 +21,13 @@ from typing import Union
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from omegaconf import DictConfig
 from packaging import version
 from peft.utils.save_and_load import get_peft_model_state_dict
 from torch.distributed import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from skyrl.train.config import FSDPConfig
 
@@ -239,7 +241,197 @@ def fsdp2_get_full_state_dict_in_dtype(model: torch.nn.Module, dtype: torch.dtyp
     return state_dict
 
 
-def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
+# Embedding tables at or above this size (4 GiB) cannot be safely all-gathered by FSDP2
+# on 80 GB GPUs because wait_for_unshard() temporarily holds ~2x the full parameter size
+# (e.g. Qwen4-35B-A3B PLE ngram_embedding is 38.15 GiB -> ~76.3 GiB transient spike).
+# Such tables are kept permanently row-sharded (Shard(0) DTensor) via ignored_params and
+# queried via all_to_all_single (O(tokens) comm instead of O(vocab * dim) all-gather).
+_ROW_SHARD_EMBEDDING_MIN_BYTES = 4 * 1024**3
+
+
+class _AllToAllSingle(torch.autograd.Function):
+    """Differentiable all_to_all_single for row-sharded embedding lookup across FSDP ranks."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, output_split_sizes: list[int], input_split_sizes: list[int], group, avg_grad: bool
+    ):
+        ctx.output_split_sizes = output_split_sizes
+        ctx.input_split_sizes = input_split_sizes
+        ctx.group = group
+        ctx.avg_grad = avg_grad
+        out = x.new_empty((sum(output_split_sizes), *x.shape[1:]))
+        dist.all_to_all_single(
+            out,
+            x.contiguous(),
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=group,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grad_in = grad_output.new_empty((sum(ctx.input_split_sizes), *grad_output.shape[1:]))
+        dist.all_to_all_single(
+            grad_in,
+            grad_output.contiguous(),
+            output_split_sizes=ctx.input_split_sizes,
+            input_split_sizes=ctx.output_split_sizes,
+            group=ctx.group,
+        )
+        if ctx.avg_grad:
+            grad_in.div_(dist.get_world_size(ctx.group))
+        return grad_in, None, None, None, None
+
+
+def _shard_large_embedding(
+    emb: nn.Embedding,
+    mesh: DeviceMesh,
+    param_dtype: torch.dtype | None = None,
+) -> nn.Parameter:
+    """Keep an oversized nn.Embedding permanently row-sharded across the FSDP mesh.
+
+    Replaces ``emb.weight`` with a ``Shard(0)`` DTensor (``[Replicate(), Shard(0)]`` for 2D HSDP
+    meshes) so ``set_model_state_dict``, ``get_model_state_dict``, and CPU offload/reload work
+    natively, and replaces ``emb.forward`` with an ``all_to_all_single`` distributed lookup.
+    """
+    w = emb.weight
+    is_2d = mesh.ndim == 2
+    fsdp_mesh = mesh["fsdp"] if is_2d else mesh
+    placements = [Replicate(), Shard(0)] if is_2d else [Shard(0)]
+
+    shard = Shard(0)
+    num_embeddings = emb.num_embeddings
+    world_size = fsdp_mesh.size()
+    rank = fsdp_mesh.get_local_rank()
+    pg = fsdp_mesh.get_group()
+
+    sizes: list[int] = []
+    offsets: list[int] = []
+    for r in range(world_size):
+        sz, off = shard._local_shard_size_and_offset(num_embeddings, world_size, r)
+        sizes.append(sz)
+        offsets.append(off)
+    my_size, my_offset = sizes[rank], offsets[rank]
+    boundaries_cpu = torch.tensor(offsets[1:], dtype=torch.long)
+
+    if w.is_meta:
+        local_tensor = torch.empty((my_size, w.shape[1]), dtype=w.dtype, device="meta")
+    else:
+        local_tensor = w.detach()[my_offset : my_offset + my_size].contiguous()
+
+    dt = DTensor.from_local(
+        local_tensor,
+        mesh,
+        placements,
+        run_check=False,
+        shape=w.shape,
+        stride=w.stride(),
+    )
+    sharded_param = nn.Parameter(dt, requires_grad=w.requires_grad)
+    emb.weight = sharded_param
+
+    if is_2d and sharded_param.requires_grad:
+        ddp_pg = mesh["ddp"].get_group()
+
+        def _avg_ddp_grad(param: nn.Parameter) -> None:
+            if param.grad is not None:
+                local_g = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+                dist.all_reduce(local_g, op=dist.ReduceOp.AVG, group=ddp_pg)
+
+        sharded_param.register_post_accumulate_grad_hook(_avg_ddp_grad)
+
+    local_padding_idx = (
+        emb.padding_idx - my_offset
+        if emb.padding_idx is not None and my_offset <= emb.padding_idx < my_offset + my_size
+        else None
+    )
+
+    def _sharded_forward(input_ids: torch.Tensor) -> torch.Tensor:
+        local_w = emb.weight.to_local() if isinstance(emb.weight, DTensor) else emb.weight
+        if param_dtype is not None and local_w.dtype != param_dtype:
+            local_w = local_w.to(param_dtype)
+        orig_shape = input_ids.shape
+        orig_device = input_ids.device
+        # Collectives must run on the FSDP mesh's backend device (e.g. CUDA for NCCL),
+        # even when cpu_offload=True keeps local_w (and/or input_ids) on CPU.
+        if fsdp_mesh.device_type == "cuda":
+            comm_device = (
+                orig_device if orig_device.type == "cuda" else torch.device("cuda", torch.cuda.current_device())
+            )
+        else:
+            comm_device = torch.device(fsdp_mesh.device_type)
+        flat_ids = input_ids.reshape(-1).to(device=comm_device, dtype=torch.long)
+
+        bounds = boundaries_cpu.to(device=comm_device)
+        owners = torch.bucketize(flat_ids, bounds, right=True)
+        order = torch.argsort(owners, stable=True)
+        sorted_ids = flat_ids[order]
+
+        send_counts_t = torch.bincount(owners, minlength=world_size).to(dtype=torch.long)
+        recv_counts_t = torch.empty_like(send_counts_t)
+        dist.all_to_all_single(recv_counts_t, send_counts_t, group=pg)
+
+        send_splits = send_counts_t.tolist()
+        recv_splits = recv_counts_t.tolist()
+        total_recv = sum(recv_splits)
+
+        recv_ids = torch.empty((total_recv,), dtype=torch.long, device=comm_device)
+        dist.all_to_all_single(
+            recv_ids,
+            sorted_ids,
+            output_split_sizes=recv_splits,
+            input_split_sizes=send_splits,
+            group=pg,
+        )
+
+        # Always invoke F.embedding (even when total_recv == 0) so the autograd graph stays
+        # connected to local_w on every rank and unused shards still participate in backward.
+        # Lookup runs on local_w.device (so cpu_offload=True keeps the shard on CPU and only
+        # transfers the looked-up token embeddings to comm_device).
+        lookup_ids = (recv_ids - my_offset).to(device=local_w.device)
+        local_out = F.embedding(
+            lookup_ids,
+            local_w,
+            padding_idx=local_padding_idx,
+            max_norm=emb.max_norm,
+            norm_type=emb.norm_type,
+            scale_grad_by_freq=emb.scale_grad_by_freq,
+            sparse=emb.sparse,
+        )
+        if local_out.device != comm_device:
+            local_out = local_out.to(device=comm_device)
+
+        if torch.is_grad_enabled() and local_w.requires_grad:
+            gathered_out = _AllToAllSingle.apply(local_out, send_splits, recv_splits, pg, True)
+        else:
+            gathered_out = local_out.new_empty((flat_ids.numel(), local_w.shape[1]))
+            dist.all_to_all_single(
+                gathered_out,
+                local_out.contiguous(),
+                output_split_sizes=send_splits,
+                input_split_sizes=recv_splits,
+                group=pg,
+            )
+
+        inv_order = torch.empty_like(order)
+        inv_order[order] = torch.arange(order.numel(), device=comm_device)
+        out = gathered_out[inv_order].view(*orig_shape, local_w.shape[1])
+        if out.device != orig_device:
+            out = out.to(device=orig_device)
+        return out
+
+    emb.forward = _sharded_forward
+    return sharded_param
+
+
+def apply_fsdp2(
+    model,
+    fsdp_kwargs,
+    config: Union[FSDPConfig, DictConfig],
+    row_shard_embedding_min_bytes: int = _ROW_SHARD_EMBEDDING_MIN_BYTES,
+):
     """model: AutoModelForCausalLM"""
     assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
     default_transformer_cls_names_to_wrap = getattr(model, "_no_split_modules", None)
@@ -256,16 +448,56 @@ def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
 
     assert len(fsdp_transformer_layer_cls_to_wrap) > 0 and fsdp_transformer_layer_cls_to_wrap[0] is not None
 
+    # Identify tied parameters (referenced by more than one module, e.g. embed_tokens & lm_head)
+    # so we never replace a tied weight with a row-sharded embedding lookup.
+    param_ref_counts: dict[int, int] = {}
+    for _, p in model.named_parameters(remove_duplicate=False):
+        param_ref_counts[id(p)] = param_ref_counts.get(id(p), 0) + 1
+    tied_param_ids = {pid for pid, cnt in param_ref_counts.items() if cnt > 1}
+
+    mesh = fsdp_kwargs.get("mesh")
+    fsdp_mesh = mesh["fsdp"] if (mesh is not None and mesh.ndim > 1) else mesh
+    mp_policy = fsdp_kwargs.get("mp_policy")
+    param_dtype = getattr(mp_policy, "param_dtype", None)
+
+    ignored_params: set[nn.Parameter] = set(fsdp_kwargs.get("ignored_params") or ())
+    row_sharded_embeddings: set[int] = set()
+    if fsdp_mesh is not None and fsdp_mesh.size() > 1:
+        for _, module in model.named_modules():
+            if isinstance(module, nn.Embedding):
+                w = module.weight
+                if id(w) not in tied_param_ids and w.numel() * w.element_size() >= row_shard_embedding_min_bytes:
+                    sharded_param = _shard_large_embedding(module, mesh, param_dtype=param_dtype)
+                    ignored_params.add(sharded_param)
+                    row_sharded_embeddings.add(id(module))
+
     modules = []
     for name, module in model.named_modules():
+        if id(module) in row_sharded_embeddings:
+            continue
         if module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
             isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
         ):
             modules.append(module)
 
-    for idx, module in enumerate(modules):
-        fully_shard(module, **fsdp_kwargs)
-    fully_shard(model, **fsdp_kwargs)  # fsdp2 will not reshard_after_forward for root module
+    def _call_fully_shard(target: nn.Module) -> None:
+        if ignored_params:
+            local_ignored = ignored_params & set(target.parameters())
+            kw = dict(fsdp_kwargs)
+            if local_ignored:
+                kw["ignored_params"] = local_ignored
+            else:
+                kw.pop("ignored_params", None)
+            fully_shard(target, **kw)
+            return
+        fully_shard(target, **fsdp_kwargs)
+
+    # Apply fully_shard bottom-up (children before parents) so nested matches such as
+    # an nn.Embedding inside a decoder layer (e.g. Qwen4 PLE ngram_embedding) are sharded
+    # before their parent module instead of double-sharded on the same FSDP mesh.
+    for module in reversed(modules):
+        _call_fully_shard(module)
+    _call_fully_shard(model)  # fsdp2 will not reshard_after_forward for root module
 
 
 def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, foreach=None):
