@@ -90,12 +90,15 @@ class Experience:
     # packed row); ``None`` when packing is off.
     sub_seq_lengths: Optional[TensorList] = None
     real_sample_mask: Optional[Bool[torch.Tensor, "batch"]] = None  # noqa: F821
+    loss_scale: Optional[Float[torch.Tensor, "batch response_len"]] = None  # factor `advantages` were scaled by
 
     @torch.no_grad()
     def to_device(self, device: torch.device) -> None:
         self.sequences = to(self.sequences, device)
         if self.real_sample_mask is not None:
             self.real_sample_mask = self.real_sample_mask.to(device)
+        if self.loss_scale is not None:
+            self.loss_scale = self.loss_scale.to(device)
         if self.action_log_probs is not None:
             self.action_log_probs = to(self.action_log_probs, device)
         if self.base_action_log_probs is not None:
@@ -131,6 +134,8 @@ class Experience:
         self.sequences = pin_memory(self.sequences)
         if self.real_sample_mask is not None:
             self.real_sample_mask = self.real_sample_mask.pin_memory()
+        if self.loss_scale is not None:
+            self.loss_scale = self.loss_scale.pin_memory()
         if self.action_log_probs is not None:
             self.action_log_probs = pin_memory(self.action_log_probs)
         if self.base_action_log_probs is not None:

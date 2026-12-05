@@ -1017,6 +1017,7 @@ class MegatronWorker:
                 old_action_log_probs=experience.action_log_probs,
                 base_action_log_probs=experience.base_action_log_probs,
                 advantages=experience.advantages,
+                loss_scale=experience.loss_scale,
                 loss_mask=experience.loss_mask,
                 rollout_action_logprobs=experience.rollout_logprobs,
                 response_mask=experience.response_mask,

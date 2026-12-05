@@ -486,6 +486,9 @@ LOSSES_WITH_OLD_LOGPROBS = frozenset(
     }
 )
 
+# Losses that do not scale with the advantage, so they also take the loss-reduction scale as ``loss_scale``.
+LOSSES_WITH_LOSS_SCALE = frozenset({PolicyLossType.CLIP_COV, PolicyLossType.KL_COV})
+
 
 class PolicyLossRegistry(BaseFunctionRegistry):
     """
@@ -1011,6 +1014,20 @@ def dppo_policy_loss(
     return loss, loss_metrics
 
 
+def loss_scale_kwargs(loss_name: str, loss_scale: Optional[torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The ``loss_scale`` keyword argument for a loss in `LOSSES_WITH_LOSS_SCALE`; other losses do not take it."""
+    if loss_scale is None or loss_name not in LOSSES_WITH_LOSS_SCALE:
+        return {}
+    return {"loss_scale": loss_scale}
+
+
+def _unscaled_advantages(advantages: torch.Tensor, loss_scale: Optional[torch.Tensor]) -> torch.Tensor:
+    """``advantages`` before the trainer's loss-reduction scaling, zero where no reduction counts the token."""
+    if loss_scale is None:
+        return advantages
+    return torch.where(loss_scale > 0, advantages / loss_scale, torch.zeros_like(advantages))
+
+
 @register_policy_loss(PolicyLossType.CLIP_COV)
 def compute_policy_loss_clip_cov(
     log_probs: torch.Tensor,
@@ -1019,6 +1036,7 @@ def compute_policy_loss_clip_cov(
     config: AlgorithmConfig,
     loss_mask: Optional[torch.Tensor] = None,
     rollout_logprobs: Optional[torch.Tensor] = None,
+    loss_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, dict[str, float]]:
     """Clip-Cov policy loss function implementation.
 
@@ -1026,6 +1044,8 @@ def compute_policy_loss_clip_cov(
 
     This method combines standard PPO clipping with covariance-based clipping
     to provide more stable training dynamics.
+
+    ``loss_scale`` is the factor ``advantages`` were scaled by; the covariance uses unscaled advantages.
     """
     # Extract config parameters with defaults
     clip_cov_ratio = config.clip_cov.clip_ratio
@@ -1041,7 +1061,8 @@ def compute_policy_loss_clip_cov(
     clip_by_origin = (pg_losses2 > pg_losses1) & (loss_mask > 0)
 
     # Compute covariance for clipping decision
-    cov_all = (advantages - masked_mean(advantages, loss_mask)) * (
+    unscaled_advantages = _unscaled_advantages(advantages, loss_scale)
+    cov_all = (unscaled_advantages - masked_mean(unscaled_advantages, loss_mask)) * (
         log_probs - masked_mean(log_probs.detach(), loss_mask)
     )
     cov_all[loss_mask == 0] = -torch.inf
@@ -1082,12 +1103,16 @@ def compute_policy_loss_kl_cov(
     config: AlgorithmConfig,
     loss_mask: Optional[torch.Tensor] = None,
     rollout_logprobs: Optional[torch.Tensor] = None,
+    loss_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, dict[str, float]]:
     """KL-Cov policy loss function implementation.
 
     Adapted from https://github.com/PRIME-RL/Entropy-Mechanism-of-RL/blob/main/verl/trainer/ppo/core_algos.py
 
     Uses covariance-based selection to apply KL regularization to a subset of tokens.
+
+    ``loss_scale`` is the factor ``advantages`` were scaled by; it also scales the KL term, and the
+    covariance uses unscaled advantages.
     """
     kl_cov_frac = config.kl_cov.kl_cov_frac  # This should be a percentage (e.g., 0.2 for 20%)
     ppo_kl_coef = config.kl_cov.ppo_kl_coef
@@ -1096,13 +1121,16 @@ def compute_policy_loss_kl_cov(
     abs_kl = negative_approx_kl.abs()
     ratio = torch.exp(negative_approx_kl)
 
+    kl_penalty = ppo_kl_coef * abs_kl
+    if loss_scale is not None:
+        kl_penalty = kl_penalty * loss_scale
     pg_losses1 = -advantages * ratio
-    pg_losses_kl = -advantages * ratio + ppo_kl_coef * abs_kl
+    pg_losses_kl = -advantages * ratio + kl_penalty
     pg_losses = pg_losses1.clone()
 
     all_valid = loss_mask > 0
     all_valid_idx = torch.nonzero(all_valid.reshape(-1), as_tuple=True)[0]
-    all_valid_adv = advantages[all_valid].detach().reshape(-1).cpu()
+    all_valid_adv = _unscaled_advantages(advantages, loss_scale)[all_valid].detach().reshape(-1).cpu()
     all_valid_logp = log_probs[all_valid].detach().reshape(-1).cpu()
 
     if len(all_valid_adv) > 0:
@@ -1304,6 +1332,26 @@ def apply_loss_reduction_to_advantages_minibatch(
         raise ValueError(f"Invalid loss reduction type: {loss_reduction}")
 
     return normalized_advantages
+
+
+def loss_reduction_scale_minibatch(
+    loss_mask: torch.Tensor,
+    loss_reduction: str,
+    micro_batch_size: int,
+    max_seq_len: int,
+    prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
+    normalization: Optional[MinibatchLossNormalization] = None,
+) -> torch.Tensor:
+    """The per-token factor `apply_loss_reduction_to_advantages_minibatch` multiplies advantages by."""
+    return apply_loss_reduction_to_advantages_minibatch(
+        torch.ones_like(loss_mask, dtype=torch.float32),
+        loss_mask,
+        loss_reduction,
+        micro_batch_size,
+        max_seq_len,
+        prompt_boundaries=prompt_boundaries,
+        normalization=normalization,
+    )
 
 
 # NOTE (erictang000): below ported from verl

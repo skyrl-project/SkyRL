@@ -50,6 +50,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     PolicyLossRegistry,
     PolicyLossType,
     compute_approx_kl,
+    loss_scale_kwargs,
     ppo_critic_loss,
     score_centering_weight,
 )
@@ -1249,6 +1250,7 @@ class PolicyWorkerBase(Worker):
                 loss_mask=loss_mask,
                 rollout_logprobs=loss_rollout_logprobs,
                 **score_centering_kwargs,
+                **loss_scale_kwargs(resolved_loss_name, experience.loss_scale),
             )
 
         # SFT objectives contain their complete loss and need no RL KL/entropy terms.
@@ -1533,6 +1535,7 @@ class PolicyWorkerBase(Worker):
                 config=loss_config,
                 loss_mask=loss_mask,
                 rollout_logprobs=rollout_action_logprobs,
+                **loss_scale_kwargs(loss_fn, experience.loss_scale),
             )
 
             # Only build per-token outputs for callers that consume them.

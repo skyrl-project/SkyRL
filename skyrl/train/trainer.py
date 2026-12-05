@@ -39,13 +39,14 @@ from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     off_policy_correction_enabled,
 )
 from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    LOSSES_WITH_LOSS_SCALE,
     LOSSES_WITHOUT_OLD_LOGPROBS,
     AdaptiveKLController,
     FixedKLController,
     PolicyLossType,
-    apply_loss_reduction_to_advantages_minibatch,
     compute_approx_kl,
     get_kl_controller,
+    loss_reduction_scale_minibatch,
 )
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
@@ -1539,7 +1540,7 @@ class RayPPOTrainer:
             data["advantages"] = (advantages - mean) * rstd
 
         # Step 2: Loss reduction normalization per mini-batch
-        normalized_advantages = torch.zeros_like(advantages)
+        loss_scale = torch.zeros_like(advantages)
         for (start_idx, end_idx), normalization in zip(mini_batch_boundaries, normalizations, strict=True):
             mini_batch = data[start_idx:end_idx]
             # For prompt_mean, select the prompt boundaries falling within this mini-batch
@@ -1551,8 +1552,7 @@ class RayPPOTrainer:
                     for p_start, p_end in prompt_boundaries
                     if start_idx <= p_start < end_idx
                 ]
-            normalized_advantages[start_idx:end_idx] = apply_loss_reduction_to_advantages_minibatch(
-                advantages=mini_batch["advantages"],
+            loss_scale[start_idx:end_idx] = loss_reduction_scale_minibatch(
                 loss_mask=mini_batch["loss_mask"],
                 loss_reduction=self.cfg.trainer.algorithm.loss_reduction,
                 micro_batch_size=self.cfg.trainer.micro_train_batch_size_per_gpu,
@@ -1561,7 +1561,10 @@ class RayPPOTrainer:
                 normalization=normalization,
             )
 
-        data["advantages"] = normalized_advantages
+        data["advantages"] = loss_scale * data["advantages"]
+        # Only the losses in `LOSSES_WITH_LOSS_SCALE` read the scale, so other runs do not carry it.
+        if self.cfg.trainer.algorithm.policy_loss_type in LOSSES_WITH_LOSS_SCALE:
+            data["loss_scale"] = loss_scale
         return data
 
     def _execute_training_step(self, model: str, data: TrainingInputBatch) -> Dict[str, float]:

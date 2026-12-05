@@ -560,6 +560,7 @@ class TrainingInput(TypedDict, total=False):
     values: Optional[Float[torch.Tensor, "batch_size response_len"]]  # critic estimates; None without a critic
     returns: Float[torch.Tensor, "batch_size response_len"]  # critic regression target
     advantages: Float[torch.Tensor, "batch_size response_len"]  # per-token advantage
+    loss_scale: Optional[Float[torch.Tensor, "batch_size response_len"]]  # factor `advantages` were scaled by
     kl: Float[torch.Tensor, "batch_size response_len"]  # per-token KL, current vs reference policy
     rewards: Optional[Float[torch.Tensor, "batch_size response_len"]]  # env reward, typically only on the last token
     rollout_logprobs: Optional[Float[torch.Tensor, "batch_size response_len"]]  # sampling policy; off-policy corr.
