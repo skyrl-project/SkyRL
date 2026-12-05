@@ -762,3 +762,34 @@ def test_batch_advantage_normalization_ignores_padding_rows():
     real = data["advantages"][data["response_mask"].bool()]
     expected = (real - real.mean()) / real.std(unbiased=False) / data["loss_mask"].sum()
     torch.testing.assert_close(normalize(data)[data["response_mask"].bool()], expected)
+
+
+@pytest.mark.parametrize("policy_loss_type, carries_scale", [("kl_cov", True), ("clip_cov", True), ("regular", False)])
+def test_normalize_advantages_passes_the_scale_only_to_losses_that_need_it(policy_loss_type, carries_scale):
+    """The trainer stores the factor it scaled the advantages by, only for `LOSSES_WITH_LOSS_SCALE`."""
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.algorithm.advantage_batch_normalize = False
+    cfg.trainer.algorithm.loss_reduction = "sequence_mean"
+    cfg.trainer.algorithm.policy_loss_type = policy_loss_type
+    trainer = SimpleNamespace(cfg=cfg)
+    advantages = torch.tensor([[1.0, 1.0], [-2.0, 0.0], [4.0, 4.0]])
+    loss_mask = torch.tensor([[1, 1], [1, 0], [1, 1]])
+    data = TrainingInputBatch(
+        {
+            "sequences": torch.zeros(3, 4, dtype=torch.long),
+            "attention_mask": torch.ones(3, 4, dtype=torch.long),
+            "advantages": advantages.clone(),
+            "response_mask": loss_mask.clone(),
+            "loss_mask": loss_mask,
+        }
+    )
+    normalization = MinibatchLossNormalization.from_batch(data)
+
+    out = RayPPOTrainer._normalize_advantages(trainer, data, [(0, 3)], [normalization])
+
+    # sequence_mean: 1 / (3 sequences * the row's loss tokens).
+    expected_scale = 1.0 / (3 * torch.tensor([[2.0], [1.0], [2.0]]))
+    torch.testing.assert_close(out["advantages"], advantages * expected_scale)
+    assert ("loss_scale" in out) == carries_scale
+    if carries_scale:
+        torch.testing.assert_close(out["loss_scale"], expected_scale.expand(3, 2))
