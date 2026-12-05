@@ -1229,6 +1229,12 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     if os.environ.get("CUDA_HOME"):
         env_vars["CUDA_HOME"] = os.environ["CUDA_HOME"]
 
+    # libfabric before 2.6.0amzn1.0 completes a same-host GPU read early, and a sharded_rdt engine then loads wrong
+    # weights (issue 2850). FI_EFA_ENABLE_SHM_TRANSFER=0 is the workaround. libfabric reads it in each process that
+    # creates a NIXL agent (the trainer ranks and the vLLM workers), so forward the driver's value to them.
+    if os.environ.get("FI_EFA_ENABLE_SHM_TRANSFER"):
+        env_vars["FI_EFA_ENABLE_SHM_TRANSFER"] = os.environ["FI_EFA_ENABLE_SHM_TRANSFER"]
+
     # NOTE (erictang000): This should no longer be required since this has been removed in vllm
     # and fixed in NCCL (https://github.com/vllm-project/vllm/pull/24141, https://github.com/NVIDIA/nccl/issues/1234), but empirically seeing OOMs for
     # that previously ran successfully, so keeping this to maintain backwards compatibility.
