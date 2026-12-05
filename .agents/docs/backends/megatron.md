@@ -22,6 +22,13 @@ SkyRL uses Megatron-Bridge for HF-to-Megatron model conversion. Installed from g
   FP8 spec (`weight_sync/fp8/models/beam.py`); see `patches/megatron/README.md`. Tiny-model GPU rows: `beam-tiny_*` in
   `gpu_ci/megatron/test_megatron_{,lora_}models.py` (`megatron_tiny_models/create_beam_tiny.py`).
 
+- Granite dense (`granite`, e.g. `ibm-granite/granite-4.2-3b`, `granite-4.1-3b-base`):
+  `skyrl/backends/skyrl_train/patches/megatron/granite/` (`GraniteBridge` on `LlamaBridge`'s parameter mapping,
+  `GraniteModelProvider`). The HF scale factors map to: `attention_multiplier` -> `TransformerConfig.softmax_scale`;
+  `residual_multiplier` -> the layer spec's bias-dropout-add; `embedding_multiplier` and `logits_scaling` -> forward
+  hooks on the embedding and the final layer norm. vLLM serves it with its own `GraniteForCausalLM`. Round-trip rows:
+  `granite-*` in `gpu_ci/megatron/test_megatron_models.py`. Recipes: `examples/train/granite/`.
+
 ## Optimizer state on disk
 
 `megatron_config.optimizer_offload_to_disk` (`skyrl/backends/skyrl_train/distributed/megatron/optimizer_offload_to_disk.py`):

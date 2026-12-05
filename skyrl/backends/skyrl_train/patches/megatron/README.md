@@ -37,6 +37,7 @@ Tests for this folder mirror its layout, so they are found and deleted together 
 | `patches/megatron/test_dist_ckpt_exchange_wait.py` (CPU) | `patch_dist_ckpt_exchange_wait.py` |
 | `patches/megatron/test_mtp_roll_allgather.py` (CPU) | `patch_mtp_roll_allgather.py` vs megatron-core's P2P exchange (gloo, CP=4), install gating |
 | `gpu_ci/patches/megatron/test_mtp_roll_allgather_nccl.py` | `patch_mtp_roll_allgather.py` vs megatron-core's P2P exchange on NCCL (CP=2/4/8, one node) |
+| `patches/megatron/granite/test_granite_provider.py` (CPU) | `granite/`: HF scale factors on the provider, the scaled bias-dropout-add, HF config export |
 
 The end-to-end GLM-5.3-Flash rows stay with the other models: `glm-5.3-flash-4layer_*` in
 `gpu_ci/megatron/test_megatron_models.py` and `test_megatron_lora_models.py`. When removing a patch,
@@ -310,6 +311,26 @@ needed. SkyRL still carries:
 - **Verify:** the `beam-tiny_*` rows of `gpu_ci/megatron/test_megatron_{,lora_}models.py`,
   `tests/backends/skyrl_train/patches/transformers/` and
   `tests/backends/skyrl_train/distributed/test_fused_lm_head_softcap.py` (CPU).
+
+## Granite (`granite`)
+
+No Megatron-Bridge release has a bridge for `GraniteForCausalLM` (Granite 3.x / 4.x dense models).
+
+- **Carried as:** `granite/`: `provider.py` (`GraniteModelProvider`, `granite_layer_spec`) and
+  `bridge.py` (`GraniteBridge`, a `LlamaBridge` subclass registered for `GraniteForCausalLM` on
+  import). megatron-core needs no change: `attention_multiplier` is `TransformerConfig.softmax_scale`,
+  `residual_multiplier` is applied in the layer spec's bias-dropout-add, and `embedding_multiplier` /
+  `logits_scaling` are forward hooks on the embedding and the final layer norm.
+- **Landed?** Megatron-Bridge registers a bridge for `GraniteForCausalLM` / `model_type="granite"`
+  (e.g. under `megatron/bridge/models/granite`).
+- **Remove:**
+  - `workers/megatron/model_bridges.py`: drop the `granite` import that registers the bridge.
+  - `.agents/docs/backends/megatron.md`: update the model entry.
+  - Before deleting the local bridge, check that upstream applies all four scale factors
+    (`granite-4.1-3b` sets every one of them and ties the LM head to the embeddings).
+  - Delete `granite/` and `tests/backends/skyrl_train/patches/megatron/granite/`.
+- **Verify:** the `granite-*` rows of `gpu_ci/megatron/test_megatron_models.py` (2 GPUs, full 3B
+  checkpoints) and `patches/megatron/granite/test_granite_provider.py` (CPU).
 
 ## Standalone patches
 

@@ -28,6 +28,10 @@ try:
     # registers the bridge for ``Glm5NextForConditionalGeneration`` -> GPTModel.
     import skyrl.backends.skyrl_train.patches.megatron.glm5_next.bridge  # noqa: F401
 
+    # Granite dense models (granite): Llama-shaped with attention/embedding/residual/logit scale factors.
+    # Importing registers ``GraniteForCausalLM`` -> GPTModel.
+    import skyrl.backends.skyrl_train.patches.megatron.granite.bridge  # noqa: F401
+
     # Qwen3.8-Flash-Next (qwen4_exp): GDN/gated-attention MoE with gated low-rank hyper-connections
     # and a PLE n-gram embedding. Importing registers ``Qwen4ExpForConditionalGeneration`` -> GPTModel.
     import skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.bridge  # noqa: F401
