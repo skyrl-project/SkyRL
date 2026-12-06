@@ -650,6 +650,59 @@ class TestGetResponseIdsAndLossMaskFromMessages:
                     assert all(m == 0 for m in msg_mask[last_eos + 1 :])
             cur += len(msg_ids)
 
+    @pytest.mark.parametrize(
+        "model_name",
+        ["Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-0.6B"],
+        ids=["qwen2_5", "qwen3"],
+    )
+    def test_parallel_tool_responses_share_one_turn(self, model_name):
+        """Responses to parallel tool calls are encoded together: Qwen chat templates
+        put consecutive tool messages in a single user turn."""
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the weather for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        messages = [
+            {"role": "user", "content": "What's the weather in Paris and Rome?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+                    {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}},
+                ],
+            },
+            {"role": "tool", "content": '{"temp_c": 21}'},
+            {"role": "tool", "content": '{"temp_c": 25}'},
+            {"role": "assistant", "content": "Paris is 21C and Rome is 25C."},
+        ]
+
+        tokenizer_kwargs = {"tools": tools}
+        response_ids, loss_mask, _ = get_response_ids_and_loss_mask_from_messages(
+            messages, tokenizer, tokenizer_kwargs=tokenizer_kwargs
+        )
+
+        units = [messages[:1], messages[1:2], messages[2:4], messages[4:]]
+        unit_ids = [encode_messages_subset(unit, tokenizer, tokenizer_kwargs=tokenizer_kwargs) for unit in units]
+        assert response_ids == [token_id for ids in unit_ids for token_id in ids]
+        # One user turn for the question and one for both tool responses.
+        assert tokenizer.decode(response_ids).count("<|im_start|>user") == 2
+
+        tool_start = len(unit_ids[0]) + len(unit_ids[1])
+        assert loss_mask[tool_start : tool_start + len(unit_ids[2])] == [0] * len(unit_ids[2])
+
     def test_missing_logprobs_raises(self, qwen_tokenizer):
         """Test that missing logprobs for assistant message raises ValueError."""
         messages = [
