@@ -2314,3 +2314,288 @@ async def test_llm_vs_env_time_split_metrics(mock_make, mock_tokenizer, mock_llm
         # The environment is ~3x slower than the engine here, so a swapped attribution would flip this.
         assert env_t > llm_t
         assert llm_t + env_t <= e2e_t + 1e-6
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_agent_loop_passes_per_episode_tools_and_raw_action(mock_make, mock_llm, mock_env_cfg):
+    tools_schema = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    seen_template_kwargs = []
+    seen_actions = []
+
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 4
+    tokenizer.eos_token = "<|end_of_turn|>"
+
+    def mock_apply_chat_template(messages, **kwargs):
+        seen_template_kwargs.append((len(messages), kwargs.get("tools"), kwargs.get("add_generation_prompt")))
+        prefix = [100, 101, 4] if kwargs.get("tools") else [1, 2, 4]
+        if len(messages) == 1:
+            return prefix + [10]
+        if len(messages) == 2:
+            return prefix + ([99] if kwargs.get("add_generation_prompt") else [])
+        # [*base_conversation, *new_obs]
+        return prefix + [20, 21] + ([99] if kwargs.get("add_generation_prompt") else [])
+
+    tokenizer.apply_chat_template.side_effect = mock_apply_chat_template
+    tokenizer.decode.side_effect = lambda ids, skip_special_tokens=True: (
+        "<|content_invoke_tool_json|>{}<|end_message|>" if not skip_special_tokens else "{}"
+    )
+
+    class ToolEnv(BaseTextEnv):
+        def __init__(self):
+            super().__init__()
+            self.turns = 0
+
+        def init(self, prompt):
+            return prompt, {"tools": tools_schema}
+
+        def step(self, action):
+            seen_actions.append(action)
+            self.turns += 1
+            if self.turns == 1:
+                return BaseTextEnvStepOutput(
+                    observations=[{"role": "tool", "content": "ok"}], reward=0.0, done=False, metadata={}
+                )
+            return BaseTextEnvStepOutput(observations=[], reward=1.0, done=True, metadata={})
+
+    mock_make.return_value = ToolEnv()
+
+    cfg = GeneratorConfig()
+    cfg.sampling_params.max_generate_length = 16
+    cfg.max_input_length = 512
+    cfg.batched = False
+    cfg.max_turns = 3
+    cfg.use_conversation_multi_turn = True
+    cfg.decode_action_with_special_tokens = True
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=tokenizer,
+    )
+
+    out = await generator.generate(
+        {
+            "prompts": [[{"role": "user", "content": "run bash"}]],
+            "env_extras": [{}],
+            "env_classes": [mock_env_cfg.env_class],
+        }
+    )
+
+    assert seen_actions == [
+        "<|content_invoke_tool_json|>{}<|end_message|>",
+        "<|content_invoke_tool_json|>{}<|end_message|>",
+    ]
+    # Initial prompt and multi-turn observation templating both received per-episode tools.
+    assert any(t == tools_schema for _, t, _ in seen_template_kwargs)
+    assert out["prompt_token_ids"][0] == [100, 101, 4, 10]
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_agent_loop_clamps_max_tokens_to_max_model_len(mock_make, mock_tokenizer, mock_env_cfg):
+    observed_sampling_params = []
+
+    async def fake_generate(engine_input, model=None):
+        observed_sampling_params.append(engine_input["sampling_params"])
+        return {
+            "responses": ["step"],
+            "stop_reasons": ["stop"],
+            "response_logprobs": None,
+            "response_ids": [[10, 11, 12, 4]],
+        }
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(side_effect=fake_generate)
+    mock_llm.finish_session = AsyncMock()
+
+    class TwoTurnEnv(BaseTextEnv):
+        def __init__(self):
+            super().__init__()
+            self.turns = 0
+
+        def init(self, prompt):
+            return prompt, {}
+
+        def step(self, action):
+            self.turns += 1
+            if self.turns < 3:
+                return BaseTextEnvStepOutput(
+                    observations=[{"role": "user", "content": "more"}], reward=0.0, done=False, metadata={}
+                )
+            return BaseTextEnvStepOutput(observations=[], reward=1.0, done=True, metadata={})
+
+    mock_make.return_value = TwoTurnEnv()
+
+    cfg = GeneratorConfig()
+    cfg.sampling_params.max_generate_length = 10
+    cfg.max_input_length = 100
+    cfg.batched = False
+    cfg.max_turns = 5
+    cfg.use_conversation_multi_turn = True
+    # Initial prompt is 4 tokens; turn 1 adds 4 output + 4 obs = 12 tokens -> remaining = 15 - 12 = 3 < 10.
+    cfg.inference_engine.engine_init_kwargs = {"max_model_len": 15}
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    out = await generator.generate(
+        {
+            "prompts": [[{"role": "user", "content": "hi"}]],
+            "env_extras": [{}],
+            "env_classes": [mock_env_cfg.env_class],
+        }
+    )
+
+    # Turn 1: 4 + 10 = 14 <= 15 -> sampling_params untouched (None).
+    # Turn 2: 12 + 10 > 15 -> clamped to max_tokens=3.
+    # Turn 3: 20 >= 15 -> stops with length before calling engine again.
+    assert observed_sampling_params == [None, {"max_tokens": 3}]
+    assert out["stop_reasons"] == ["length"]
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_agent_loop_closes_env_on_generate_error(mock_make, mock_tokenizer, mock_env_cfg):
+    env_mock = MagicMock()
+    env_mock.init.return_value = ([{"role": "user", "content": "hi"}], {})
+    mock_make.return_value = env_mock
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(side_effect=RuntimeError("engine boom"))
+    mock_llm.finish_session = AsyncMock()
+
+    cfg = GeneratorConfig()
+    cfg.batched = False
+    cfg.max_input_length = 64
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+
+    with pytest.raises(RuntimeError, match="engine boom"):
+        await generator.agent_loop(
+            prompt=[[{"role": "user", "content": "hi"}]][0],
+            env_class=mock_env_cfg.env_class,
+            env_extras={},
+            max_tokens=16,
+            max_input_length=64,
+        )
+
+    env_mock.close.assert_called_once()
+    mock_llm.finish_session.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_agent_loop_handles_prompt_filling_max_model_len_cleanly(mock_make, mock_tokenizer, mock_env_cfg):
+    env_mock = MagicMock()
+    env_mock.init.return_value = ([{"role": "user", "content": "hi"}], {})
+    env_mock.get_metrics.return_value = {}
+    mock_make.return_value = env_mock
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock()
+    mock_llm.finish_session = AsyncMock()
+
+    cfg = GeneratorConfig()
+    cfg.sampling_params.max_generate_length = 10
+    cfg.max_input_length = 100
+    cfg.batched = False
+    cfg.max_turns = 3
+    cfg.use_conversation_multi_turn = True
+    # Initial prompt is 4 tokens, already filling max_model_len=4.
+    cfg.inference_engine.engine_init_kwargs = {"max_model_len": 4}
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+
+    out = await generator.generate(
+        {
+            "prompts": [[{"role": "user", "content": "hi"}]],
+            "env_extras": [{}],
+            "env_classes": [mock_env_cfg.env_class],
+        }
+    )
+
+    mock_llm.generate.assert_not_awaited()
+    assert out["stop_reasons"] == ["length"]
+    assert out["loss_masks"] == [[0]]
+    assert out["rewards"] == [[0.0]]
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_step_wise_marks_last_step_length_when_max_model_len_exhausted(mock_make, mock_env_cfg):
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 4
+    tokenizer.eos_token = "<|end_of_turn|>"
+    # Each message adds 4 tokens so turn 1 has 4 tokens and after turn 1 + obs chat_history has 12 tokens >= 10.
+    tokenizer.apply_chat_template.side_effect = lambda msgs, **kw: [1, 2, 3, 4] * len(msgs)
+    tokenizer.decode.side_effect = lambda ids, **kw: "decoded"
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(
+        return_value={
+            "responses": ["step"],
+            "stop_reasons": ["stop"],
+            "response_logprobs": None,
+            "response_ids": [[10, 11, 12, 4]],
+        }
+    )
+    mock_llm.finish_session = AsyncMock()
+
+    class ContinuingEnv(BaseTextEnv):
+        def init(self, prompt):
+            return prompt, {}
+
+        def step(self, action):
+            return BaseTextEnvStepOutput(
+                observations=[{"role": "user", "content": "next"}], reward=1.0, done=False, metadata={}
+            )
+
+    mock_make.return_value = ContinuingEnv()
+
+    cfg = GeneratorConfig()
+    cfg.sampling_params.max_generate_length = 10
+    cfg.max_input_length = 100
+    cfg.batched = False
+    cfg.max_turns = 5
+    cfg.use_conversation_multi_turn = True
+    cfg.step_wise_trajectories = True
+    cfg.inference_engine.engine_init_kwargs = {"max_model_len": 10}
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=tokenizer,
+    )
+    generator.base_conversation_token_ids = []
+
+    from skyrl.train.generators.base import TrajectoryID
+
+    out = await generator.generate(
+        {
+            "prompts": [[{"role": "user", "content": "hi"}]],
+            "env_extras": [{}],
+            "env_classes": [mock_env_cfg.env_class],
+            "trajectory_ids": [TrajectoryID(instance_id="u0", repetition_id=0)],
+        }
+    )
+
+    assert out["stop_reasons"] == ["length"]

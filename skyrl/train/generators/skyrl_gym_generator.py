@@ -7,6 +7,7 @@ For details, see https://docs.skyrl.ai/docs/tutorials/skyrl_gym_generator
 
 import asyncio
 import copy
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -222,6 +223,97 @@ class SkyRLGymGenerator(GeneratorInterface):
                 - self.base_conversation_token_ids[::-1].index(self.tokenizer.eos_token_id)
             )
             self.base_conversation_token_ids = self.base_conversation_token_ids[: last_eos_token_index + 1]
+        self._tool_base_token_ids_cache: Dict[str, List[int]] = {}
+        self._tool_gen_prompt_ids_cache: Dict[str, List[int]] = {}
+
+    def _get_template_kwargs(self, tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        kw = dict(self.generator_cfg.chat_template_kwargs)
+        if tools:
+            kw["tools"] = tools
+        return kw
+
+    def _get_base_and_gen_prompt_ids(
+        self, tools: Optional[List[Dict[str, Any]]] = None
+    ) -> Tuple[List[int], Optional[List[int]]]:
+        if not tools:
+            return self.base_conversation_token_ids, self.generation_prompt_ids
+        key = json.dumps(tools, sort_keys=True, separators=(",", ":"))
+        base_ids = self._tool_base_token_ids_cache.get(key)
+        gen_ids = self._tool_gen_prompt_ids_cache.get(key)
+        if base_ids is not None and gen_ids is not None:
+            return base_ids, gen_ids
+        kw = self._get_template_kwargs(tools)
+        raw_base = list(
+            self.tokenizer.apply_chat_template(
+                self.base_conversation,
+                add_generation_prompt=False,
+                tokenize=True,
+                return_dict=False,
+                **kw,
+            )
+        )
+        base_ids = list(raw_base)
+        if self.tokenizer.eos_token_id in base_ids:
+            last_eos = len(base_ids) - 1 - base_ids[::-1].index(self.tokenizer.eos_token_id)
+            base_ids = base_ids[: last_eos + 1]
+        with_gen = list(
+            self.tokenizer.apply_chat_template(
+                self.base_conversation,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=False,
+                **kw,
+            )
+        )
+        gen_ids = (
+            with_gen[len(raw_base) :]
+            if with_gen[: len(raw_base)] == raw_base
+            else list(self.generation_prompt_ids or [])
+        )
+        self._tool_base_token_ids_cache[key] = base_ids
+        self._tool_gen_prompt_ids_cache[key] = gen_ids
+        return base_ids, gen_ids
+
+    def _get_configured_max_model_len(self) -> Optional[int]:
+        engine_init_kwargs = getattr(self.generator_cfg.inference_engine, "engine_init_kwargs", None) or {}
+        if isinstance(engine_init_kwargs, str):
+            try:
+                engine_init_kwargs = json.loads(engine_init_kwargs)
+            except json.JSONDecodeError:
+                return None
+        if not isinstance(engine_init_kwargs, dict):
+            return None
+        val = engine_init_kwargs.get("max_model_len")
+        return int(val) if val is not None else None
+
+    @staticmethod
+    def _clamp_turn_sampling_params(
+        sampling_params: Optional[Dict[str, Any]],
+        input_len: int,
+        max_model_len: Optional[int],
+        default_max_tokens: int,
+    ) -> Tuple[Optional[Dict[str, Any]], int]:
+        """Clamp per-turn ``max_tokens`` so ``input_len + max_tokens <= max_model_len``."""
+        requested = (
+            int(sampling_params["max_tokens"])
+            if sampling_params is not None and sampling_params.get("max_tokens") is not None
+            else int(default_max_tokens)
+        )
+        if max_model_len is None or max_model_len <= 0:
+            return sampling_params, requested
+        remaining = int(max_model_len) - int(input_len)
+        if remaining <= 0:
+            return sampling_params, 0
+        if remaining >= requested:
+            return sampling_params, requested
+        updated = dict(sampling_params) if sampling_params is not None else {}
+        updated["max_tokens"] = remaining
+        return updated, remaining
+
+    def _decode_action_for_env(self, output: str, output_ids: List[int]) -> str:
+        if self.generator_cfg.decode_action_with_special_tokens and output_ids:
+            return self.tokenizer.decode(output_ids, skip_special_tokens=False)
+        return output
 
     def _validate_cfg(self, generator_cfg: GeneratorConfig):
         if len(generator_cfg.chat_template_kwargs) and generator_cfg.batched:
@@ -376,6 +468,7 @@ class SkyRLGymGenerator(GeneratorInterface):
         session_id = (
             f"{trajectory_id.instance_id}_{trajectory_id.repetition_id}" if trajectory_id is not None else uuid4().hex
         )
+        env = None
         try:
             # NOTE: `custom_chat_template` was mainly for getting accurate loss masks for thinking models.
             # This is no longer needed now given that step wise training is supported
@@ -394,7 +487,9 @@ class SkyRLGymGenerator(GeneratorInterface):
             chat_history = copy.deepcopy(prompt)
 
             # init() returns the first prompt to be given to the model, and optional metadata dict
-            chat_history, _ = await self._run_in_executor_if_available(env.init, chat_history)
+            chat_history, init_meta = await self._run_in_executor_if_available(env.init, chat_history)
+            tools = init_meta.get("tools") if isinstance(init_meta, dict) else None
+            template_kwargs = self._get_template_kwargs(tools)
             initial_chat_history_length = len(chat_history)
             initial_input_ids = self.tokenizer.apply_chat_template(
                 chat_history,
@@ -404,7 +499,7 @@ class SkyRLGymGenerator(GeneratorInterface):
                 chat_template=self.custom_chat_template if retokenize_chat_history else None,
                 tokenize=True,
                 return_dict=False,
-                **self.generator_cfg.chat_template_kwargs,
+                **template_kwargs,
             )
 
             initial_prompt_length = len(initial_input_ids)
@@ -447,6 +542,10 @@ class SkyRLGymGenerator(GeneratorInterface):
                 sample_support_trace=SampleSupportTrace() if capture_sample_support and not is_step_wise else None,
             )
 
+            max_model_len = self._get_configured_max_model_len()
+            new_obs: ConversationType = []
+            stop_reason = "stop"
+
             while not agent_loop_state.done:
 
                 if len(agent_loop_state.input_ids) > max_input_length:
@@ -462,16 +561,28 @@ class SkyRLGymGenerator(GeneratorInterface):
                         add_generation_prompt=True,
                         tokenize=True,
                         return_dict=False,
-                        **self.generator_cfg.chat_template_kwargs,
+                        **template_kwargs,
                     )
                     agent_loop_state.loss_mask = []
                     agent_loop_state.rollout_logprobs = None
+
+                turn_sampling_params, eff_max_tokens = self._clamp_turn_sampling_params(
+                    sampling_params,
+                    len(agent_loop_state.input_ids),
+                    max_model_len,
+                    max_tokens,
+                )
+                if eff_max_tokens <= 0:
+                    stop_reason = "length"
+                    if is_step_wise and agent_loop_output.step_outputs:
+                        agent_loop_output.step_outputs[-1].stop_reason = "length"
+                    break
 
                 routed_expert_trace = agent_loop_state.routed_expert_trace
                 engine_input = InferenceEngineInput(
                     prompt_token_ids=[agent_loop_state.input_ids],
                     session_ids=[session_id],
-                    sampling_params=sampling_params,
+                    sampling_params=turn_sampling_params,
                     cache_salt=cache_salt,
                     routed_experts_prompt_starts=[routed_expert_trace.prompt_start] if routed_expert_trace else None,
                     return_sample_support=capture_sample_support,
@@ -533,8 +644,9 @@ class SkyRLGymGenerator(GeneratorInterface):
                         added_eos = True
 
                 # 2. Environment step
+                env_action = self._decode_action_for_env(output, output_ids)
                 env_step_start_time = time.monotonic()
-                env_step_output: BaseTextEnvStepOutput = await self._run_in_executor_if_available(env.step, output)
+                env_step_output: BaseTextEnvStepOutput = await self._run_in_executor_if_available(env.step, env_action)
                 time_splits["env"] += time.monotonic() - env_step_start_time
                 new_obs = env_step_output["observations"]
                 step_reward: float = env_step_output["reward"]
@@ -554,7 +666,10 @@ class SkyRLGymGenerator(GeneratorInterface):
                     if sample_support_rows is not None:
                         raise ValueError("Sample-support bookkeeping is incompatible with postprocessed_action")
 
-                obs_ids = self.get_obs_ids_from_obs(new_obs, agent_loop_state.done)
+                if tools:
+                    obs_ids = self.get_obs_ids_from_obs(new_obs, agent_loop_state.done, tools=tools)
+                else:
+                    obs_ids = self.get_obs_ids_from_obs(new_obs, agent_loop_state.done)
 
                 # final turn output containing generated response and environment observations
                 turn_output = TurnOutput(
@@ -628,6 +743,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             env_metrics = env.get_metrics()
             # Close the environment
             await self._run_in_executor_if_available(env.close)
+            env = None
 
             prompt_ids = agent_loop_state.input_ids[:initial_prompt_length]
             rollout_logprobs = None
@@ -640,34 +756,51 @@ class SkyRLGymGenerator(GeneratorInterface):
             # Note that during the agent loop, we still add the final observation messages/ tokens because we terminate the agent loop if the input length
             # exceeds the maximum
             if retokenize_chat_history:
-                response_encodings = self.tokenizer.apply_chat_template(
-                    agent_loop_state.chat_history[
-                        initial_chat_history_length : len(agent_loop_state.chat_history) - len(new_obs)
-                    ],
-                    chat_template=self.custom_chat_template,
-                    add_generation_prompt=False,
-                    return_dict=True,
-                    return_assistant_tokens_mask=True,
-                    tokenize=True,
-                    **self.generator_cfg.chat_template_kwargs,
-                )
-                loss_mask = response_encodings["assistant_masks"]
-                response_ids = response_encodings["input_ids"]
+                if not per_step_rewards:
+                    eos_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+                    response_ids = [eos_id]
+                    loss_mask = [0]
+                    per_step_rewards = [(0.0, 0)]
+                else:
+                    response_encodings = self.tokenizer.apply_chat_template(
+                        agent_loop_state.chat_history[
+                            initial_chat_history_length : len(agent_loop_state.chat_history) - len(new_obs)
+                        ],
+                        chat_template=self.custom_chat_template,
+                        add_generation_prompt=False,
+                        return_dict=True,
+                        return_assistant_tokens_mask=True,
+                        tokenize=True,
+                        **template_kwargs,
+                    )
+                    loss_mask = response_encodings["assistant_masks"]
+                    response_ids = response_encodings["input_ids"]
             elif not self.generator_cfg.step_wise_trajectories:
-                assert not any(
-                    agent_loop_state.loss_mask[agent_loop_state.response_end_idx - initial_prompt_length + 1 :]
-                ), "loss_mask at index after response end should be all 0"
-                loss_mask = agent_loop_state.loss_mask[: agent_loop_state.response_end_idx - initial_prompt_length + 1]
-                response_ids = agent_loop_state.input_ids[initial_prompt_length : agent_loop_state.response_end_idx + 1]
-                if agent_loop_state.rollout_logprobs is not None:
-                    rollout_logprobs = agent_loop_state.rollout_logprobs[
+                if agent_loop_state.response_end_idx is None:
+                    eos_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+                    response_ids = [eos_id]
+                    loss_mask = [0]
+                    rollout_logprobs = [0.0] if get_logprobs else None
+                    per_step_rewards = [(0.0, 0)]
+                else:
+                    assert not any(
+                        agent_loop_state.loss_mask[agent_loop_state.response_end_idx - initial_prompt_length + 1 :]
+                    ), "loss_mask at index after response end should be all 0"
+                    loss_mask = agent_loop_state.loss_mask[
                         : agent_loop_state.response_end_idx - initial_prompt_length + 1
                     ]
-                # fix index for per_step_rewards
-                per_step_rewards = [(reward, idx - initial_prompt_length) for reward, idx in per_step_rewards]
-                assert len(loss_mask) == len(
-                    response_ids
-                ), f"loss_mask and response_ids should have the same length, got {len(loss_mask)} and {len(response_ids)}"
+                    response_ids = agent_loop_state.input_ids[
+                        initial_prompt_length : agent_loop_state.response_end_idx + 1
+                    ]
+                    if agent_loop_state.rollout_logprobs is not None:
+                        rollout_logprobs = agent_loop_state.rollout_logprobs[
+                            : agent_loop_state.response_end_idx - initial_prompt_length + 1
+                        ]
+                    # fix index for per_step_rewards
+                    per_step_rewards = [(reward, idx - initial_prompt_length) for reward, idx in per_step_rewards]
+                    assert len(loss_mask) == len(
+                        response_ids
+                    ), f"loss_mask and response_ids should have the same length, got {len(loss_mask)} and {len(response_ids)}"
 
             appended_eos_token = False
             if not self.use_conversation_multi_turn:
@@ -728,6 +861,11 @@ class SkyRLGymGenerator(GeneratorInterface):
             return agent_loop_output
 
         finally:
+            if env is not None:
+                try:
+                    await self._run_in_executor_if_available(env.close)
+                except Exception:
+                    logger.exception("Failed to close environment during agent_loop cleanup")
             await self.inference_engine_client.finish_session(session_id)
 
     def _build_per_token_rewards(
@@ -768,13 +906,19 @@ class SkyRLGymGenerator(GeneratorInterface):
             reward_out = token_level_rewards
         return reward_out
 
-    def get_obs_ids_from_obs(self, new_obs: ConversationType, is_done: bool) -> List[int]:
+    def get_obs_ids_from_obs(
+        self,
+        new_obs: ConversationType,
+        is_done: bool,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[int]:
         """
         Returns observation token ids from observation messages for a turn.
 
         Args:
             new_obs: Observation messages from the environment step
             is_done: Whether the agent loop has terminated
+            tools: Optional per-episode tool definitions returned from ``env.init()``
 
         Returns:
             List[int]: Observation token IDs. For multi-turn mode, includes chat template formatting.
@@ -782,6 +926,7 @@ class SkyRLGymGenerator(GeneratorInterface):
         """
         if self.use_conversation_multi_turn:
             # 2. apply chat template for observations, also generate generation prompt for next turn
+            base_ids, gen_prompt_ids = self._get_base_and_gen_prompt_ids(tools)
             obs_ids_to_add = []
             if len(new_obs) > 0:
                 # For Qwen, this will generate `\n<|user|>Some observation<|im_end|>\n`. Note that the
@@ -791,10 +936,10 @@ class SkyRLGymGenerator(GeneratorInterface):
                     add_generation_prompt=not is_done,
                     tokenize=True,
                     return_dict=False,
-                    **self.generator_cfg.chat_template_kwargs,
-                )[len(self.base_conversation_token_ids) :]
+                    **self._get_template_kwargs(tools),
+                )[len(base_ids) :]
             elif not is_done:
-                obs_ids_to_add = self.generation_prompt_ids
+                obs_ids_to_add = gen_prompt_ids
         else:
             # Build observation token ids (encoded directly, not using chat template)
             # no generation prompt is added in this case
@@ -911,7 +1056,8 @@ class SkyRLGymGenerator(GeneratorInterface):
 
         for i, (output, response, env, env_class) in enumerate(zip(outputs, responses, envs, env_classes)):
             # step on environment and compute reward
-            env_step_output: BaseTextEnvStepOutput = await self._run_in_executor_if_available(env.step, output)
+            env_action = self._decode_action_for_env(output, response)
+            env_step_output: BaseTextEnvStepOutput = await self._run_in_executor_if_available(env.step, env_action)
             reward = env_step_output["reward"]
             rewards.append(reward)
 
