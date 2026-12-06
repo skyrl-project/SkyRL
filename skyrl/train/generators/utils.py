@@ -208,6 +208,54 @@ def get_generation_prompt_ids(tokenizer, tokenizer_kwargs: Optional[dict] = None
     return generation_prompt_ids
 
 
+def get_observation_base_token_ids(
+    tokenizer, base_conversation: ConversationType, chat_template_kwargs: Optional[dict] = None
+) -> List[int]:
+    """Token ids to slice off ``apply_chat_template([*base_conversation, *new_obs])`` to get the observation ids.
+
+    ``base_conversation`` must end with an assistant message. The returned ids end with the token that closes
+    that assistant turn (``<|im_end|>``, ``<|eot_id|>``, ``<turn|>``, ``<|end|>``, ...), since that is the
+    last token the model generates in a turn. Everything the template renders after it (Qwen's ``\\n``,
+    Gemma's ``\\n``, Phi's ``<|user|>`` role tag, ...) belongs to the observation.
+
+    The end-of-turn token is read from the rendered template instead of assuming it is
+    ``tokenizer.eos_token``: Gemma 3/4 end turns with ``<end_of_turn>``/``<turn|>`` (eos is ``<eos>``),
+    Phi-3/3.5/4-mini with ``<|end|>`` (eos is ``<|endoftext|>``, rendered only after the last message).
+    Falls back to trimming after the last ``tokenizer.eos_token_id`` if the template cannot be read this way.
+    """
+    kwargs = chat_template_kwargs or {}
+    assert base_conversation and base_conversation[-1]["role"] == "assistant"
+    assistant_content = base_conversation[-1]["content"]
+    # Render the base followed by one observation, so the base assistant turn is not the last message
+    # (templates such as Qwen3's render the last assistant turn differently).
+    probe = [*base_conversation, {"role": "user", "content": "Observation."}]
+    probe_ids = list(tokenizer.apply_chat_template(probe, tokenize=True, return_dict=False, **kwargs))
+    probe_text = tokenizer.apply_chat_template(probe, tokenize=False, **kwargs)
+    if isinstance(probe_text, str) and assistant_content in probe_text:
+        content_end = probe_text.index(assistant_content) + len(assistant_content)
+        prefix_ids = list(tokenizer.encode(probe_text[:content_end], add_special_tokens=False))
+        # Control tokens are added tokens; some (Phi's `<|end|>`) are not in `all_special_ids`.
+        control_ids = set(getattr(tokenizer, "all_special_ids", None) or [])
+        control_ids.update(getattr(tokenizer, "added_tokens_decoder", None) or {})
+        end = len(prefix_ids)
+        if probe_ids[:end] == prefix_ids and end < len(probe_ids) and probe_ids[end] in control_ids:
+            return probe_ids[: end + 1]
+
+    logger.warning(
+        "Could not find the end-of-turn token in the chat template; slicing observations after the last "
+        "`tokenizer.eos_token_id` instead. Multi-turn observation tokens may not match the chat template."
+    )
+    base_ids = list(
+        tokenizer.apply_chat_template(
+            base_conversation, add_generation_prompt=False, tokenize=True, return_dict=False, **kwargs
+        )
+    )
+    if tokenizer.eos_token_id in base_ids:
+        last_eos_token_index = len(base_ids) - 1 - base_ids[::-1].index(tokenizer.eos_token_id)
+        base_ids = base_ids[: last_eos_token_index + 1]
+    return base_ids
+
+
 @torch.no_grad()
 def get_metrics_from_generator_output(generator_output: GeneratorOutput, uids: List[str]) -> MetricsOutput:
     """
