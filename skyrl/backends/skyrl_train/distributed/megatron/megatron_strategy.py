@@ -1,4 +1,5 @@
 import contextlib
+import gc
 import hashlib
 import os
 import random
@@ -274,13 +275,23 @@ class MegatronStrategy(DistributedStrategy):
         The grad buffer belongs to the DDP-wrapped model, not the optimizer,
         so it is offloaded whenever ``offload_optimizer`` is requested even if
         ``optimizer is None`` (e.g. ``policy.inference_only_init=True`` flows).
+
+        Grads and optimizer state are freed before model parameters so that
+        releasing the fp32 grad buffers (which allocate no host copy) frees
+        memory before ``offload_megatron_model_to_cpu`` allocates pinned host
+        buffers for model parameters.
         """
-        if offload_model:
-            offload_megatron_model_to_cpu(model, is_lora=self.is_lora)
         if offload_optimizer:
             offload_megatron_grads_to_cpu(model)
             if optimizer is not None:
                 offload_megatron_optimizer(optimizer)
+            if offload_model:
+                gc.collect()
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        if offload_model:
+            offload_megatron_model_to_cpu(model, is_lora=self.is_lora)
+        gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
