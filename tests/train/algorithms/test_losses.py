@@ -82,6 +82,36 @@ def test_policy_loss_dual_clip():
     assert actual_loss.item() == pytest.approx(12.5, abs=1e-4)
 
 
+@pytest.mark.parametrize("policy_loss_type", ["regular", "dual_clip"])
+def test_policy_loss_drift_metrics(policy_loss_type):
+    """approx_kl (k3 estimator) and ratio_abs_dev measure how far the policy moved since rollout."""
+    advantages = torch.tensor([[1.0, 1.0, -1.0, -1.0]])
+    old_log_probs = torch.zeros(1, 4)
+    ratio = torch.tensor([1.5, 0.5, 0.5, 1.5])
+    log_probs = torch.log(ratio).unsqueeze(0)
+    config = AlgorithmConfig(
+        eps_clip_low=0.2,
+        eps_clip_high=0.28,
+        clip_ratio_c=10.0,
+        policy_loss_type=policy_loss_type,
+        max_seq_len=4,
+        off_policy_correction=NULL_OFF_POLICY_CORR,
+    )
+
+    _, loss_metrics = PolicyLossRegistry.get(policy_loss_type)(log_probs, old_log_probs, advantages, config)
+
+    assert loss_metrics["approx_kl"] == pytest.approx((ratio - 1 - ratio.log()).mean().item(), rel=1e-5)
+    assert loss_metrics["ratio_abs_dev"] == pytest.approx(0.5, rel=1e-5)
+
+    # Masked-out tokens do not count.
+    loss_mask = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    _, loss_metrics = PolicyLossRegistry.get(policy_loss_type)(
+        log_probs, old_log_probs, advantages, config, loss_mask=loss_mask
+    )
+    assert loss_metrics["ratio_abs_dev"] == pytest.approx(0.5, rel=1e-5)
+    assert loss_metrics["approx_kl"] == pytest.approx((1.5 - 1 - torch.tensor(1.5).log()).item(), rel=1e-5)
+
+
 def test_policy_loss_cispo():
     """Tests CISPO in PolicyLoss function."""
 
