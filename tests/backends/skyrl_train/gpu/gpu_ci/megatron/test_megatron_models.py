@@ -351,6 +351,11 @@ def _engine_overrides_for_model(model_name: str, fp8_mode: str | None = None) ->
         # to the colocated Megatron shard.
         overrides["engine_init_kwargs"]["max_model_len"] = 4096
         overrides["gpu_memory_utilization"] = 0.5
+    if "granite" in model_name.lower():
+        # 131k default context; the full 3B checkpoint and its optimizer state are colocated with
+        # the engine.
+        overrides["engine_init_kwargs"]["max_model_len"] = 4096
+        overrides["gpu_memory_utilization"] = 0.5
     return overrides
 
 
@@ -460,6 +465,21 @@ async def construct_training_input_from_generator_output(generator_output, token
         # sandwich norms, final logit softcap). Megatron side is Megatron-Bridge's BeamBridge
         # (HybridModel), vLLM side is vLLM's BeamForCausalLM; both on the 4 x L4 CI mesh.
         pytest.param(2, 1, 1, 2, 1, 2, 4, BEAM_TINY, 1e-1, 2e-1, None, None, id="beam-tiny_tp2_ep2"),
+        # IBM Granite dense models (patches/megatron/granite), full checkpoints on 2 GPUs. 4.2-3b sets
+        # only attention_multiplier. 4.1-3b also sets embedding_multiplier, residual_multiplier and
+        # logits_scaling, and ties the LM head to the embeddings.
+        pytest.param(
+            1, 1, 1, 1, None, 1, 2, "ibm-granite/granite-4.2-3b", 5e-2, 5e-2, None, None, id="granite-4.2-3b_tp1"
+        ),
+        pytest.param(
+            2, 1, 1, 1, None, 2, 2, "ibm-granite/granite-4.2-3b", 5e-2, 5e-2, None, None, id="granite-4.2-3b_tp2"
+        ),
+        pytest.param(
+            1, 1, 1, 1, None, 1, 2, "ibm-granite/granite-4.1-3b", 5e-2, 5e-2, None, None, id="granite-4.1-3b_tp1"
+        ),
+        pytest.param(
+            2, 1, 1, 1, None, 2, 2, "ibm-granite/granite-4.1-3b", 5e-2, 5e-2, None, None, id="granite-4.1-3b_tp2"
+        ),
         pytest.param(
             2,
             1,
@@ -983,6 +1003,7 @@ async def test_logprobs_matching_roundtrip(
         or "kimi-k2.5" in model_name.lower()
         or "kimi-k3" in model_name.lower()
         or "qwen3.8-flash-next" in model_name.lower()
+        or "granite" in model_name.lower()
         or _is_beam(model_name)
     )
     if _is_beam(model_name):

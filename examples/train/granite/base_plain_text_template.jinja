@@ -1,0 +1,9 @@
+{#- Plain text for a base (non-chat) checkpoint: each message's text, then a blank line. -#}
+{%- for message in messages %}
+    {{- message.content }}
+    {%- if message.role == 'assistant' %}
+        {{- '<|end_of_text|>\n' }}
+    {%- else %}
+        {{- '\n\n' }}
+    {%- endif %}
+{%- endfor %}
