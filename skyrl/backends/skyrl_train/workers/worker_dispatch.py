@@ -800,6 +800,15 @@ class WorkerDispatch:
             "init_weight_sync_state",
         )
 
+    def update_servers(self, server_urls: List[str]) -> None:
+        """Make every policy worker sync weights to exactly ``server_urls`` from now on."""
+        deadline.ray_get(
+            self._actor_groups["policy"].async_run_ray_method(
+                "pass_through", "update_servers", server_urls, self.cfg.generator.inference_engine
+            ),
+            "update_servers",
+        )
+
     def _broadcast_to_inference_engines(self, inference_engine_client, model_id: Optional[str] = None) -> None:
         """Broadcast policy weights to inference engines. Helper for save_weights_for_sampler.
 
