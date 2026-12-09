@@ -1780,6 +1780,11 @@ class GeneratorConfig(BaseConfig):
     append_eos_token_after_stop_str_in_multi_turn: bool = True
     """When ``use_conversation_multi_turn=True`` and ``sampling_params.stop`` is set, append
     ``eos_token_id`` to generations that end with a matched stop string."""
+    decode_action_with_special_tokens: bool = False
+    """When ``True``, decode ``output_ids`` with ``skip_special_tokens=False`` before passing
+    the action string to ``env.step(...)`` instead of using the engine's stripped text output.
+    Useful for models whose native tool-calling format uses special tokens (e.g. Inkling 2's
+    ``<|content_invoke_tool_json|>`` and ``<|end_message|>``)."""
     eval_sampling_params: Optional[SamplingParams] = None
     """Separate sampling params for evaluation. If ``None``, then it defaults to ``SamplingParams(temperature=0.0, max_generate_length=generator.sampling_params.max_generate_length)``."""
     eval_n_samples_per_prompt: int = 1
