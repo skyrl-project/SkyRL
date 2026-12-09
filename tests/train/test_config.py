@@ -230,6 +230,13 @@ def test_trainer_config_rejects_invalid_vocab_entropy_chunking(field_name, value
         TrainerConfig(**{field_name: value})
 
 
+def test_trainer_config_hf_export_dtype():
+    assert TrainerConfig().hf_export_dtype is None
+    assert TrainerConfig(hf_export_dtype="bfloat16").hf_export_dtype == "bfloat16"
+    with pytest.raises(ValueError, match="hf_export_dtype"):
+        TrainerConfig(hf_export_dtype="bf16")
+
+
 def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
     monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
@@ -1846,11 +1853,12 @@ def _cp2_megatron_config():
     return cfg
 
 
-def test_megatron_validation_refuses_mtp_with_cp():
+def test_megatron_validation_refuses_distribution_mtp_with_cp():
     cfg = _cp2_megatron_config()
     cfg.trainer.mtp.enabled = True
+    cfg.trainer.mtp.loss_type = "distribution"
 
-    with pytest.raises(ValueError, match="mtp.enabled=true is not supported with context_parallel_size > 1"):
+    with pytest.raises(ValueError, match="'distribution' does not support context_parallel_size > 1"):
         train_utils.validate_megatron_cfg(cfg)
 
 

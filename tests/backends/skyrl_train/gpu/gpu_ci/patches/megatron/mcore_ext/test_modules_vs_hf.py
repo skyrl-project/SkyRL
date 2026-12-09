@@ -2,7 +2,7 @@
 
 Single-GPU checks of the two modules SkyRL adds on top of megatron-core for GLM-5.3-Flash:
 
-- ``RMSNormInputHyperConnectionModule`` (megatron-core's mHC module with GLM's input norm) against
+- ``HyperConnectionModule`` (megatron-core's mHC module with GLM's input norm) against
   ``Glm5NextTextHyperConnection`` -- mapping outputs and the n-stream residual update;
 - ``KimiDeltaAttention`` (KDA) against ``Glm5NextTextLinearAttention`` on packed sequences.
 
@@ -35,15 +35,13 @@ def _init_single_rank_megatron():
 @ray.remote(num_gpus=1)
 def _hyper_connection_parity():
     from megatron.core.transformer import TransformerConfig
+    from megatron.core.transformer.hyper_connection import HyperConnectionModule
     from transformers import Glm5NextTextConfig
     from transformers.models.glm5_next.modeling_glm5_next import (
         Glm5NextTextHyperConnection,
     )
 
     import skyrl.backends.skyrl_train.workers.megatron  # noqa: F401  (FA4 import guard)
-    from skyrl.backends.skyrl_train.patches.megatron.mcore_ext.hyper_connection import (
-        RMSNormInputHyperConnectionModule,
-    )
 
     _init_single_rank_megatron()
     torch.manual_seed(0)
@@ -84,12 +82,12 @@ def _hyper_connection_parity():
         ("mhc_init_gating_factor", 0.01),
         ("use_fused_mhc", False),
         ("mhc_fused_backend", "auto"),
-        ("mhc_norm_eps", 1e-5),
+        ("layernorm_epsilon", 1e-5),
         ("mhc_norm_eps_inside_sqrt", True),
     ):
         setattr(cfg, name, value)
     with torch.device("cuda"):
-        mod = RMSNormInputHyperConnectionModule(cfg, layer_number=1)
+        mod = HyperConnectionModule(cfg, layer_number=1)
     with torch.no_grad():
         mod.mapping_proj.weight.copy_(hf.fn)
         mod.bias.copy_(hf.base)
@@ -118,11 +116,11 @@ def _hyper_connection_parity():
         "h_res": max_diff(h_res, comb.permute(1, 0, 2, 3)),
         "next_streams": max_diff(meg_next, hf_next.permute(1, 0, 2, 3)),
         "expand": max_diff(
-            RMSNormInputHyperConnectionModule.input_expand(update, n).view(seq, batch, n, hidden),
+            HyperConnectionModule.input_expand(update, n).view(seq, batch, n, hidden),
             update.unsqueeze(2).expand(-1, -1, n, -1),
         ),
         "contract": max_diff(
-            RMSNormInputHyperConnectionModule.output_contract(streams.view(seq, batch, n * hidden), n),
+            HyperConnectionModule.output_contract(streams.view(seq, batch, n * hidden), n),
             streams.mean(2),
         ),
     }

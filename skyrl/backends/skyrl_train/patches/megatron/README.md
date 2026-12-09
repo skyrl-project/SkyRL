@@ -19,17 +19,13 @@ Tests for this folder mirror its layout, so they are found and deleted together 
 | test | covers |
 |---|---|
 | `patches/megatron/glm5_next/test_dsa_kpool_math.py` (CPU) | megatron-core k-pool key compression vs HF |
-| `patches/megatron/mcore_ext/test_hyper_connection_proj_rms.py` (CPU) | `mcore_ext/hyper_connection.py` projection: bitwise vs plain autograd, no saved FP32 copy |
-| `patches/megatron/mcore_ext/test_mhc_moe_chunking.py` (CPU) | `mcore_ext/mhc_transformer_layer.py` `chunked_mlp`: chunked MLP/MoE matches one call |
+| `patches/megatron/mcore_ext/test_run_mlp.py` (CPU) | `mcore_ext/mhc_transformer_layer.py` `run_mlp`: chunks in eval too, passes megatron-core's MoE keyword arguments |
 | `gpu_ci/patches/megatron/glm5_next/test_dsa_kpool.py` | megatron-core k-pool top-k selection at GLM-5.3-Flash's shapes, query chunking |
-| `gpu_ci/patches/megatron/mcore_ext/test_modules_vs_hf.py` | `mcore_ext/kda.py`, `mcore_ext/hyper_connection.py` vs HF |
+| `gpu_ci/patches/megatron/mcore_ext/test_modules_vs_hf.py` | `mcore_ext/kda.py`, and megatron-core's mHC module as `glm5_next` configures it, vs HF |
 | `gpu_ci/patches/megatron/test_dsa_index_share_recompute.py` | `patch_dsa_index_share.py` |
 | `gpu_ci/patches/megatron/test_shared_expert_lora_tp.py` | `patch_shared_expert_lora_tp.py` |
 | `gpu_ci/patches/megatron/test_dsa_head_full.py` | `patch_dsa_head_full.py` all-to-alls vs megatron-core's and an all-gather reference (TP 2 and 4) |
-| `patches/megatron/test_sparse_mla_nope.py` (CPU) | `patch_sparse_mla_nope.py` padding/unpadding, fake kernel |
-| `gpu_ci/patches/megatron/test_sparse_mla_nope.py` (H100) | `patch_sparse_mla_nope.py` vs dense reference, real TileLang kernel |
 | `patches/megatron/test_dsa_hybrid_indexer.py` (CPU) | `patch_dsa_hybrid_indexer.py` hook resolution, fake backends |
-| `patches/megatron/test_moe_release_dispatcher_probs.py` (CPU) | `patch_moe_release_dispatcher_probs.py`, fake layer state |
 | `patches/megatron/test_distopt_mixed_dtype_group_index.py` (CPU) | `patch_distopt_mixed_dtype_group_index.py` index rebuild |
 | `patches/megatron/test_clip_grads_mixed_dtype.py` (CPU) | `patch_clip_grads_mixed_dtype.py` dtype split and the `multi_tensor_applier` wrapper |
 | `gpu_ci/patches/megatron/glm5_next/test_dsa_kpool_tp_shard.py` | `glm5_next/dsa.py` TP query sharding (two ranks) |
@@ -64,13 +60,40 @@ delete its tests here in the same change.
 Do not keep a vendored module "just in case" once upstream has it. Two implementations drifting
 apart is how the k-pool indexer once ended up silently unused in training.
 
+### Current pins and what stops the next bump
+
+The pins are megatron-bridge `52eccef3` / megatron-core `73c11cf6` (Megatron-Bridge `main` of
+2026-11-09). The next Megatron-Bridge commit, NVIDIA-NeMo/Megatron-Bridge#6733 (`0f062059`), moves
+Qwen3.5 to `HybridModel` builders: `Qwen35MoEBridge` / `Qwen35Bridge.hf_config_to_provider_kwargs`
+raise `NotImplementedError`, and SkyRL's Qwen3.5 text bridges (`workers/megatron/model_bridges.py`)
+build through that provider path. A bump past `52eccef3` needs one of these first:
+
+- override `hf_config_to_provider_kwargs` in the two SkyRL bridges to keep the `GPTModel` path
+  (small, but more carried code), or
+- move SkyRL's Qwen3.5 to the `HybridModel` builders (the Megatron parameter names change, so LoRA
+  targets, router replay indexing, weight sync and the vLLM adapter mapping change with them).
+
+Upstream moves one model family at a time from providers to builder-backed `HybridModel` configs.
+On a bump, build the provider of every supported family on CPU before the GPU runs.
+`model_bridges.py` registers inside one `try/except ImportError`, so an import that a bump breaks
+skips every registration after it without an error: run
+`tests/backends/skyrl_train/patches/megatron/` (CPU), which imports each bridge directly.
+
 ## GLM-5.3-Flash (`glm5_next`)
 
-GLM-5.3-Flash needs four upstream Megatron-LM PRs (#7522, the k-pool indexer, has landed) and a
-Megatron-Bridge model. `mcore_ext/` holds
-the megatron-core pieces and `glm5_next/` holds the Bridge model built on them. Once all of the
-megatron-core pieces have landed, `mcore_ext/` is deleted entirely. Once Megatron-Bridge ships the
-model, `glm5_next/` is deleted too.
+GLM-5.3-Flash needs four upstream Megatron-LM PRs and a Megatron-Bridge model. All of them are in
+the pins now, but upstream's model has another layout than `glm5_next/`:
+NVIDIA-NeMo/Megatron-Bridge#6044 builds a VLM wrapper (`GLM53FlashModel`) over a `HybridModel` with
+two physical layers per block (attention at `2N`, MLP/MoE at `2N+1`) and megatron-core's KDA, which
+has one fused `in_proj` where `mcore_ext/kda.py` has `q_proj` / `k_proj` / `v_proj`. `glm5_next/`
+builds a `GPTModel` with one layer per block. So `glm5_next/`, `mcore_ext/kda.py` and
+`mcore_ext/mhc_transformer_layer.py` go together, in one change that moves GLM-5.3-Flash to
+upstream's model: the Megatron parameter names change, and with them the LoRA targets, the vLLM
+adapter mapping, router replay indexing and the weight-sync FP8 spec.
+
+Until then both bridges are registered for `Glm5NextForConditionalGeneration`. `glm5_next/bridge.py`
+registers under the transformers class, as Megatron-Bridge does, so that it replaces upstream's
+entry; `MegatronWorker.init_configs` raises if the resolved bridge is not `Glm5NextBridge`.
 
 ### NVIDIA/Megatron-LM#7054: KDA (Kimi Delta Attention)
 
@@ -83,6 +106,10 @@ model, `glm5_next/` is deleted too.
 - **Landed?** megatron-core defines a KDA module or `experimental_attention_variant="kda"`, and
   `TransformerConfig` has `kda_gate_lower_bound`
   (`grep -rn "KimiDeltaAttention\|kda_gate_lower_bound" .venv/.../megatron/core`).
+  - Status at megatron-core `73c11cf6`: landed as `megatron/core/ssm/gated_delta_net/kda.py`, on
+    `KDALayerConfig` (`kda_lower_bound`, `kda_two_stage_gates`, `linear_cp_mode`). Its parameters
+    differ from `mcore_ext/kda.py` (fused `in_proj`, `beta_proj`), so switching changes the
+    Megatron parameter names: do it with the move to upstream's model (see above).
 - **Remove:**
   - `glm5_next/layer_specs.py`: import the KDA spec from megatron-core instead of `mcore_ext.kda`.
   - `glm5_next/provider.py`: drop `kda_gate_lower_bound` once `TransformerConfig` declares it.
@@ -96,38 +123,38 @@ model, `glm5_next/` is deleted too.
 
 Two pieces, which may land separately.
 
-**a) Standard-RMSNorm input norm**
-- **Carried as:** `mcore_ext/hyper_connection.py` (`RMSNormInputHyperConnectionModule`; its FP32
-  projection is checkpointed so backward keeps the activation-dtype input, not the FP32 upcast:
-  2 GiB per mHC site at 32k tokens per rank. #7521 still saves the upcast; worth proposing there).
-- **Landed?** `TransformerConfig` has `mhc_norm_eps` / `mhc_norm_eps_inside_sqrt`, and
-  `HyperConnectionModule` reads them.
-- **Remove:**
-  - `mcore_ext/mhc_transformer_layer.py` (or its upstream replacement): use megatron-core's
-    `HyperConnectionModule` directly.
-  - `glm5_next/provider.py`: drop `mhc_norm_eps_inside_sqrt` if it's now a `TransformerConfig`
-    field. The bridge must still set it for GLM-5.3-Flash.
-  - Delete `mcore_ext/hyper_connection.py`.
+**a) Standard-RMSNorm input norm (landed, removed)**
+
+megatron-core `73c11cf6` has `mhc_norm_eps_inside_sqrt` (the epsilon is `layernorm_epsilon`), and its
+`HyperConnectionModule` checkpoints the FP32 projection. `mcore_ext/hyper_connection.py` is gone;
+`glm5_next/bridge.py` sets the field and checks `layernorm_epsilon == rms_norm_eps`. megatron-core
+also has `mhc_keep_mappings_in_fp32` (upstream's GLM-5.3-Flash sets it). `glm5_next` leaves it off:
+the removed module did the stream mixing in the activation dtype, and the reference values below
+were measured that way.
 
 **b) MoE sub-layers in the mHC layer**
 - **Carried as:** `mcore_ext/mhc_transformer_layer.py` (`HyperConnectionTransformerLayer`).
   - The layer replaces megatron-core's `_forward_mlp`, where `mlp_chunks_for_training` is applied,
-    so it chunks the MLP/MoE itself (`chunked_mlp`), in eval forwards as well as training. On real
+    so it chunks the MLP/MoE itself (`run_mlp`), in eval forwards as well as training. On real
     data, routing sends some expert ranks several times their share of tokens; chunking bounds their
     dispatch/expert/combine buffers.
-  - `chunked_mlp` keeps in sync with NVIDIA/Megatron-LM#8463 (equal MoE call counts, router
-    replay per chunk, quantile balancing rejected for padded chunks, replay row-count check).
-    Under selective `"moe"` recompute with router replay, it checkpoints each chunk itself so the
-    rerun replays the chunk's slice. Once the pin includes #8463, pass the slice as
-    `MoELayer.forward(replay_topk_idx=...)` instead and drop that checkpoint (`_checkpoint`).
+  - The chunking and its router replay per chunk are megatron-core's
+    (`TransformerLayer._run_mlp_in_chunks`, NVIDIA/Megatron-LM#8463). `run_mlp` only decides when to
+    chunk and passes the MoE keyword arguments `TransformerLayer._run_mlp` passes (`input_ids`,
+    `packed_seq_params`); on every megatron-core bump, compare it with `_run_mlp`.
+    `qwen4_exp/layer_specs.py` calls `run_mlp` too.
   - Its `forward` calls the private `TransformerLayer._maybe_unflatten_for_moe` /
     `_maybe_reflatten_from_moe` helpers; on every megatron-core bump, check their signatures against
     `TransformerLayer._forward_mlp`.
 - **Landed?** megatron-core's `HyperConnectionTransformerLayer` accepts a MoE MLP submodule, with
   no `NotImplementedError` for MoE. Check that it honors `mlp_chunks_for_training` before switching.
-  - Status at megatron-core `ed9c2c8c`: upstream's layer accepts MoE (it only rejects MoE CUDA-graph
-    scopes), but it chunks the MLP in training only, and it builds megatron-core's
-    `HyperConnectionModule`, so it can't be switched to until (a) lands too.
+  - Status at megatron-core `73c11cf6`: upstream's layer accepts MoE (it only rejects MoE CUDA-graph
+    scopes), builds a `HyperConnectionModule` that has (a), and allows full recompute with mHC. It
+    still chunks the MLP in training only. Not switched yet, because the switch changes two things
+    that the roundtrip rows do not measure: eval forwards lose the chunking unless a subclass
+    overrides `_run_mlp`, and full recompute stops being downgraded to selective (see the worker
+    block below), which changes activation memory at long context. Measure both at the recipes'
+    scale (B200, 32k+ tokens per rank) when switching.
 - **Remove:**
   - `glm5_next/layer_specs.py`: build the specs on megatron-core's layer.
   - `workers/megatron/megatron_worker.py`: the `enable_mhc_connections` block in `init_configs`
@@ -140,7 +167,7 @@ Two pieces, which may land separately.
     tests run on defaults.
   - Delete `mcore_ext/mhc_transformer_layer.py`.
 - **Verify:** `gpu_ci/patches/megatron/mcore_ext/test_modules_vs_hf.py::test_hyper_connection_matches_hf`,
-  `patches/megatron/mcore_ext/test_mhc_moe_chunking.py`; the GLM roundtrip rows.
+  `patches/megatron/mcore_ext/test_run_mlp.py`; the GLM roundtrip rows.
   These run with the default full recompute, so they exercise the worker block above.
 
 ### NVIDIA/Megatron-LM#7522: k-pool DSA indexer (landed)
@@ -184,6 +211,10 @@ Not carried. GLM-5.3-Flash runs bf16 end to end.
   `HyperConnectionScaleMapping` / `HyperConnectionScaleSliceMapping` custom mappings).
 - **Landed?** Megatron-Bridge registers a bridge for `Glm5NextForConditionalGeneration` /
   `model_type="glm5_next"` (e.g. under `megatron/bridge/models/glm*`).
+  - Status at megatron-bridge `52eccef3`: landed as `megatron/bridge/models/glm5next/`
+    (`GLM53FlashBridge` -> `GLM53FlashModel` over `HybridModel`). Not switched: see the layout note
+    at the top of this section. `HyperConnectionScaleMapping` / `HyperConnectionScaleSliceMapping`
+    have an upstream equivalent now, `param_mapping.HCAlphaMapping` (`deepseek_v41/bridge.py` uses it).
 - **Remove:**
   - `workers/megatron/model_bridges.py`: drop the `glm5_next` import that registers the bridge.
   - Tests that import from `glm5_next`: repoint them at Megatron-Bridge.
@@ -218,6 +249,9 @@ switch to it and delete `qwen4_exp/` as a whole; don't port pieces between imple
 | Megatron-Bridge#6354 | Bridge alone (it carries its own modules) | `HybridModel`; built through Builder + Config only (no provider); TP + SP, PP=CP=1; rejects activation recompute |
 | Megatron-LM#7553 | core, plus a Bridge bridge on top | `HybridModel`; PP/VPP, CP, MTP, Triton QSA kernel, PLE table row-sharded over EP. Core alone does not retire `qwen4_exp/` |
 
+Megatron-Bridge#6354 merged on 2026-11-24 (`ecdb6465`), after the current megatron-bridge pin
+`52eccef3`, so "Landed?" below does not pass yet.
+
 - **Carried as:** `qwen4_exp/`: `modules.py` (gated low-rank hyper-connection, final mixer, PLE
   n-gram embedding, sigmoid-gated GDN, the frozen QSA indexer and its sparse attention:
   cuDNN frontend's QSA kernels on Blackwell, else FlexAttention on CUDA, else chunked SDPA),
@@ -238,7 +272,7 @@ switch to it and delete `qwen4_exp/` as a whole; don't port pieces between imple
     row-sharded over the EP group, loaded outside the bridge, never exported).
   - Packed (THD) sequences with the PLE n-gram context reset at every sequence boundary.
   - LoRA target module names and the vLLM adapter mapping.
-  - Router replay (R3) through its MoE layer, including `chunked_mlp` if its layer bypasses
+  - Router replay (R3) through its MoE layer, including `run_mlp` if its layer bypasses
     `TransformerLayer._forward_mlp` as the mHC layers here do.
   - QSA top-k block selection past `indexer_budget + compress_ratio - 1` tokens (ties, dtype of
     the indexer scores), and the unexported MTP head.
@@ -282,37 +316,13 @@ needed. SkyRL still carries:
 ### `patch_dsa_index_share.py` (+ `dsa_index_share_recompute.patch`): NVIDIA/Megatron-LM#6793
 
 Per-forward DSA index-share carrier under activation recompute.
+NVIDIA/Megatron-LM#6793 merged on 2026-11-11 (`ae20eba3`). The megatron-core pin `73c11cf6` is
+older; the first megatron-bridge rev whose submodule has it is `ff73c362`, which is past the
+Qwen3.5 migration (see "Current pins and what stops the next bump").
 - **Landed?** The patch checks for itself: megatron-core's DSA module has
   `_dsa_index_share_carrier_scope`, and applying the patch logs a warning telling you to delete it.
 - **Remove:** the `patch_dsa_index_share()` call in `MegatronWorker.make_megatron_module`, both
   files here, and the `*.patch` package-data entry in `pyproject.toml` if nothing else uses it.
-
-### `patch_sparse_mla_nope.py`: NVIDIA/Megatron-LM#7617
-
-Lets the TileLang SparseMLA kernel (`tilelang_dsa.fused_sparse_mla_absorbed`) take NoPE MLA
-(q/k width 512) and top-k widths that aren't a multiple of 64, by zero-padding q/k to 576 and the
-indices with -1. Exact. GLM-5.3-Flash needs both (width 512, k-pool selection 2048 + 3 = 2051).
-Without it the kernel declines and megatron-core falls back to a dense `[heads, sq, sq]` FP32
-softmax, which OOMs at 32k. Only active with `dsa_kernel_backend="tilelang"`.
-- **Landed?** The patch checks for itself: it's a no-op, and logs a warning telling you to delete
-  it, when `fused_sparse_mla_absorbed`'s source contains `query.size(-1) not in (512, 576)`.
-- **Remove:** the `patch_sparse_mla_nope()` call in `MegatronWorker.make_megatron_module`, the
-  module, and its CPU and GPU tests (`test_sparse_mla_nope.py`, and its line in
-  `ci/gpu_ci_run_h100.sh`).
-
-### `patch_moe_release_dispatcher_probs.py`: no upstream PR yet
-
-`MoEAlltoAllTokenDispatcher.dispatch_preprocess` stores `self.probs` (the router output, with its
-`grad_fn`) and only the same forward's `combine_preprocess` reads it. Kept until the next forward,
-it pins that forward's autograd graph; under full recompute that is every MoE layer's recomputed
-graph for the rest of backward (~21 GiB/GPU at 64k tokens on GLM-5.3-Flash). Generic MoE + full
-recompute, not GLM- or mHC-specific (NVIDIA/Megatron-LM#7521 makes it reachable for megatron-core's
-own mHC layers). The release wraps `MoELayer.postprocess`, where every MoE forward ends, so
-patches that replace dispatcher methods can't drop it. Applied unconditionally in
-`make_megatron_module`.
-- **Landed?** megatron-core's dispatcher clears `self.probs` after the combine (or stops storing it).
-- **Remove:** the module, its call in `make_megatron_module`, and
-  `patches/megatron/test_moe_release_dispatcher_probs.py`.
 
 ### `patch_shared_expert_lora_tp.py`: Megatron-Bridge#6089
 
@@ -472,18 +482,18 @@ Mean |logprob diff| over the response tokens, as the tests print them. Compare a
 newest column on the same GPU type and add a column for it. A column changes one pin at a time
 where possible, so a shift can be pinned on Megatron or on vLLM.
 
-| row / metric (threshold) | before 2026-10 | main 86c0bd69 | megatron bump | bump rebased on 7d4b02fe | vLLM 0.33 bump (#2604) |
-|---|---|---|---|---|---|
-| megatron-core / Megatron-Bridge | not recorded | 07147d69 / c4067f50 | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b |
-| vLLM | not recorded | 0.32.0 | 0.32.0 | 0.32.0 | 0.33.0 |
-| GPU | not recorded | 4x B200 | 4x B200 | 4x B200 | 4x H100 |
-| `glm-5.3-flash-4layer_h100_tp2_ep4`: Megatron vs vLLM (< 0.1) | 0.0651 | 0.0634 | 0.0702, 0.0731 | 0.0654 | 0.0650 |
-| ... vLLM before vs after weight sync (< 0.3) | - | 0.1321 | 0.1459, 0.1257 | 0.1338 | 0.1295 |
-| `..._kpool_beyond_topk`: Megatron vs vLLM (< 0.1) | 0.0527 | 0.0553 | 0.0536 | 0.0583 | 0.0541 |
-| ... vLLM before vs after weight sync (< 0.5) | 0.351 | 0.2867 | 0.2906 | 0.2835 | 0.2897 |
-| `..._adapter` (`test_megatron_lora_models.py`): zero adapter (< 0.1) | 0.0620 | 0.0656 | 0.0632 | 0.0650 | 0.0659 |
-| ... stale sampler vs perturbed Megatron (> 0.1) | - | 0.1532 | 0.1561 | 0.1532 | 0.1583 |
-| ... updated adapter (< 0.1) | - | 0.0653 | 0.0618 | 0.0661 | 0.0651 |
+| row / metric (threshold) | before 2026-10 | main 86c0bd69 | megatron bump | bump rebased on 7d4b02fe | vLLM 0.33 bump (#2604) | megatron bump (#2849) |
+|---|---|---|---|---|---|---|
+| megatron-core / Megatron-Bridge | not recorded | 07147d69 / c4067f50 | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | 73c11cf6 / 52eccef3 |
+| vLLM | not recorded | 0.32.0 | 0.32.0 | 0.32.0 | 0.33.0 | 0.33.0 |
+| GPU | not recorded | 4x B200 | 4x B200 | 4x B200 | 4x H100 | 8x H100 |
+| `glm-5.3-flash-4layer_h100_tp2_ep4`: Megatron vs vLLM (< 0.1) | 0.0651 | 0.0634 | 0.0702, 0.0731 | 0.0654 | 0.0650 | 0.0643 |
+| ... vLLM before vs after weight sync (< 0.3) | - | 0.1321 | 0.1459, 0.1257 | 0.1338 | 0.1295 | 0.1338 |
+| `..._kpool_beyond_topk`: Megatron vs vLLM (< 0.1) | 0.0527 | 0.0553 | 0.0536 | 0.0583 | 0.0541 | 0.0542 |
+| ... vLLM before vs after weight sync (< 0.5) | 0.351 | 0.2867 | 0.2906 | 0.2835 | 0.2897 | 0.2926 |
+| `..._adapter` (`test_megatron_lora_models.py`): zero adapter (< 0.1) | 0.0620 | 0.0656 | 0.0632 | 0.0650 | 0.0659 | 0.0656 |
+| ... stale sampler vs perturbed Megatron (> 0.1) | - | 0.1532 | 0.1561 | 0.1532 | 0.1583 | 0.1572 |
+| ... updated adapter (< 0.1) | - | 0.0653 | 0.0618 | 0.0661 | 0.0651 | 0.0672 |
 
 Two values in a cell are two runs. The megatron bump sits about 0.008 above main on `tp2_ep4`
 (reproduced, not investigated, well inside 0.1); the same pins with vLLM 0.31.0 gave 0.0630 there.
@@ -494,3 +504,9 @@ and `kimi-k2.5-2layer-int4-qat` (0.0264).
 The vLLM 0.33 column is the first on H100, so it has no same-GPU column to compare against yet; its
 values sit within 0.006 of the newest B200 column (`bump rebased on 7d4b02fe`) on every row. A B200 column for vLLM 0.33 is still to be
 recorded.
+
+The megatron bump of #2849 (megatron-core `73c11cf6`, with megatron-core's own mHC module and MLP
+chunking in place of the vendored ones) sits within 0.004 of the vLLM 0.33 column on every row. The
+same run gave, for the rows that have no column here: `tp2_cp2_ep4` 0.0629 / 0.1276 and
+`tp2_cp2_ep4_kpool_beyond_topk` 0.0534 / 0.2946 (Megatron vs vLLM / before vs after weight sync).
+It has no B200 column either.

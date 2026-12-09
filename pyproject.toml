@@ -52,7 +52,7 @@ tinker = [
 ]
 
 ray = [
-    "ray[default]==2.57.0",
+    "ray[default]==2.60.1",
 ]
 
 aws = [
@@ -88,7 +88,15 @@ skyrl-train = [
     "accelerate",
     "torchdata",
     "omegaconf",
-    "ray==2.57.0",
+    "ray==2.60.1",
+    # vLLM's Ray metrics (RayPrometheusMetric) need `from ray import serve` to succeed.
+    # Since Ray 2.60, ray.serve imports grpc_reflection at module level, and only the
+    # `ray[serve]` extra installs it. Without it, every vLLM engine fails at start with
+    # "ImportError: RayPrometheusMetric requires Ray to be installed."
+    # Ray fixed this in ray-project/ray#67444 (Ray 2.61); remove this and the protobuf
+    # pin in override-dependencies when SkyRL moves to Ray >= 2.61.
+    # <1.82: 1.81.x is the newest series that declares protobuf<7, matching that pin.
+    "grpcio-reflection<1.82",
     "peft==0.21.0",
     "debugpy==1.8.0",
     "hf_transfer",
@@ -96,6 +104,8 @@ skyrl-train = [
     "datasets>=4.0.0",
     "tensordict",
     "jaxtyping",
+    # Packs stored rollouts' sample-support ids; the version vLLM already locks.
+    "numba==0.65.0",
     "skyrl-gym",
     "flash-attn==2.8.3.post1; sys_platform == 'linux'",
     "polars",
@@ -336,6 +346,9 @@ no-build-isolation-package = [
 # override unnecessary dependencies and pin versions to override Megatron-Bridge
 # unpinned dependencies.
 override-dependencies = [
+    # Pin protobuf for now. Without the pin, adding grpcio-reflection (needed by ray.serve
+    # on Ray 2.60) lets uv move every extra to protobuf 7. Remove with grpcio-reflection.
+    "protobuf==6.33.6",
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
     "transformers>=5.6.1,<=5.16.1; sys_platform == 'linux'",
     "megatron-core>=0.16.0; sys_platform == 'linux'",
@@ -533,16 +546,19 @@ torchvision = [
 # NVRx 0.6 wheels require glibc 2.39; its supported source build also works on Ubuntu 22.04.
 nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext", rev = "6c5f2a13c7688d92a7ac7ee6e464721eb8b7345d", marker = "sys_platform == 'linux'" }
 # Megatron-Bridge upstream snapshot, with the matching Core revision below.
-megatron-bridge = {git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge", rev = "7171584bd7452caf2adfa6afd12fb89cc37fbc64", marker = "sys_platform == 'linux'"}
+megatron-bridge = {git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge", rev = "52eccef350c4976b1333c732ef47efd015e10c86", marker = "sys_platform == 'linux'"}
 # megatron-core must match the `3rdparty/Megatron-LM` submodule pin of the
 # megatron-bridge rev above -- that is the only megatron-core commit Bridge's
 # own CI validates against. Bump the two together, reading the submodule rev with
 # `git ls-tree <bridge-rev> 3rdparty/Megatron-LM`.
 #
-# Upstream PRs not yet in these pins (GLM-5.3-Flash's KDA / mHC / k-pool DSA, and a few bug
-# fixes) are carried in skyrl/backends/skyrl_train/patches/megatron/. When bumping either pin,
-# follow skyrl/backends/skyrl_train/patches/megatron/README.md to retire whatever has landed.
-megatron-core = {git = "https://github.com/NVIDIA/Megatron-LM", rev = "ed9c2c8c1cf4a5438922ae8d215181e7c8b9e0fe", marker = "sys_platform == 'linux'"}
+# Upstream PRs not yet in these pins, and code that still differs from upstream's version, are
+# carried in skyrl/backends/skyrl_train/patches/megatron/. When bumping either pin, follow
+# skyrl/backends/skyrl_train/patches/megatron/README.md to retire whatever has landed.
+#
+# 52eccef3 is the last megatron-bridge rev before NVIDIA-NeMo/Megatron-Bridge#6733, which removes
+# the Qwen3.5 provider path that SkyRL's Qwen3.5 bridges use. That README says what a later rev needs.
+megatron-core = {git = "https://github.com/NVIDIA/Megatron-LM", rev = "73c11cf61773a94581dfdf74d4a0f511c48e2b4b", marker = "sys_platform == 'linux'"}
 # NOTE (sumanthrh): This custom wheel of vllm-router includes a fix for /chat/completions endpoint: https://github.com/vllm-project/router/pull/162  on top of 0.1.14 as well as a new `sticky_least_loaded` policy: https://github.com/SumanthRH/router/tree/session-aware-lb
 vllm-router = [
     { url = "https://github.com/SumanthRH/router/releases/download/0.1.14.post1/vllm_router-0.1.14.post1-cp38-abi3-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },

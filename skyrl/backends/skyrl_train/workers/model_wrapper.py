@@ -22,9 +22,7 @@ from transformers import (
     BitsAndBytesConfig,
 )
 
-from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
-    canonical_token_metadata_layout,
-)
+from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
 from skyrl.backends.skyrl_train.distributed.ulysses.utils import (
     gather_outputs_and_unpad,
     ulysses_pad_and_slice_inputs,
@@ -53,10 +51,12 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
 
 try:
     from flash_attn.bert_padding import pad_input, unpad_input
-except ImportError:
+except ImportError as e:
     # flash-attn is CUDA/ROCm-only. On XPU, transformers loads FA2 from the kernels hub
     # (kernels-community/flash-attn2), whose builds for torch >= 2.13 no longer ship
-    # bert_padding, so use transformers' identical helpers.
+    # bert_padding, so use transformers' identical helpers. These are private transformers
+    # APIs that match bert_padding under the transformers<=5.16.1 pin; recheck on bumps.
+    logger.info(f"flash_attn.bert_padding unavailable ({e}); using transformers' padding helpers")
     from transformers.modeling_flash_attention_utils import (
         _pad_input as pad_input,
     )
@@ -81,7 +81,7 @@ class _SampleSupportChannels:
         loss_mask: torch.Tensor,
     ) -> "_SampleSupportChannels":
         """Place channels in canonical ``[batch, seq_len]`` positions."""
-        layout = canonical_token_metadata_layout(attention_mask)
+        layout = TokenLayout.build(attention_mask, packed=False, tp_size=1)
         target_loss_mask = torch.zeros_like(sequences, dtype=torch.bool)
         target_loss_mask[:, sequences.shape[1] - loss_mask.shape[1] :] = loss_mask.to(torch.bool)
         return cls(

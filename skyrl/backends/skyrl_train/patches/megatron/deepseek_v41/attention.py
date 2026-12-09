@@ -386,6 +386,7 @@ class CompressedSparseAttention2(MegatronModule):
         csa2_state: Optional[CSA2State] = None,
         boundary_hidden=None,
         boundary_kv=None,
+        out_rope=None,
     ):
         assert attention_mask is None, "DeepSeek-V4.1 attention uses an implicit causal mask"
         assert packed_seq_params is None, "packed sequences are not supported for DeepSeek-V4.1 attention"
@@ -439,9 +440,19 @@ class CompressedSparseAttention2(MegatronModule):
         groups = (window_idxs,) if compressed_idxs is None else (window_idxs, compressed_idxs)
         if self.use_fused_kernels:
             flat_idxs, topk_length = build_flat_topk_idxs(*groups, batch_size=b, compact=True)
+            # megatron-core's DSv4 hybrid attention (since NVIDIA/Megatron-LM#8399) passes the output RoPE
+            # parameters when ``apply_rope_fusion`` is set and this module uses the fused kernels. It then
+            # skips its own output rotation, so the kernel must apply it.
             return csa_sparse_attn(
-                query, kv_full, self.attn_sink.float(), flat_idxs, self.softmax_scale, topk_length=topk_length
+                query,
+                kv_full,
+                self.attn_sink.float(),
+                flat_idxs,
+                self.softmax_scale,
+                topk_length=topk_length,
+                out_rope=out_rope,
             )
+        assert out_rope is None, "megatron-core passes out_rope only to a core attention with fused kernels"
         topk_idxs = torch.cat(groups, dim=-1).int()
         return unfused_compressed_sparse_attn(query, kv_full, self.attn_sink.float(), topk_idxs, self.softmax_scale)
 
