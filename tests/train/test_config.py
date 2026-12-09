@@ -246,6 +246,19 @@ def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     assert env_vars["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] == "1"
 
 
+def test_runtime_env_forwards_daytona_endpoint(monkeypatch):
+    monkeypatch.setenv("DAYTONA_API_KEY", "key")
+    monkeypatch.setenv("DAYTONA_API_URL", "https://daytona.example.com/api")
+    monkeypatch.setenv("DAYTONA_TARGET", "eu")
+    monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
+
+    env_vars = prepare_runtime_environment(example_dummy_config())
+
+    assert env_vars["DAYTONA_API_KEY"] == "key"
+    assert env_vars["DAYTONA_API_URL"] == "https://daytona.example.com/api"
+    assert env_vars["DAYTONA_TARGET"] == "eu"
+
+
 def test_runtime_env_supports_fsdp_without_megatron_configs(monkeypatch):
     monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
     monkeypatch.delenv("NVTE_FP8_BLOCK_AMAX_EPSILON", raising=False)
