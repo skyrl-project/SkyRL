@@ -2,6 +2,24 @@ FROM anyscale/ray:2.60.1-py312-cu130
 
 RUN sudo apt-get update -y && sudo apt-get install -y wget kmod libxml2 build-essential libnuma-dev
 
+# The base image's libfabric can report same-host GPU copies complete too early (#2850).
+ARG SKYRL_EFA_INSTALLER_VERSION=1.52.0
+ARG SKYRL_EFA_INSTALLER_SHA256=e44af72a7916c0f2820393985d45ce9f791598a37c3b19d0dcdea7a22981b569
+ARG SKYRL_LIBFABRIC_VERSION=2.7.0amzn4.0
+# Disable NGC auto-detection to upgrade the Ray base's standard libnccl-ofi package in place.
+RUN efa_dir="$(mktemp -d)" \
+    && archive="$efa_dir/aws-efa-installer.tar.gz" \
+    && curl -fsSL --retry 3 "https://efa-installer.amazonaws.com/aws-efa-installer-${SKYRL_EFA_INSTALLER_VERSION}.tar.gz" -o "$archive" \
+    && echo "$SKYRL_EFA_INSTALLER_SHA256  $archive" | sha256sum -c - \
+    && tar -xzf "$archive" -C "$efa_dir" \
+    && (cd "$efa_dir/aws-efa-installer" \
+        && sudo ./efa_installer.sh -y --skip-kmod --skip-limit-conf --no-verify --disable-ngc) \
+    && version="$(/opt/amazon/efa/bin/fi_info --version)" \
+    && echo "$version" \
+    && echo "$version" | grep -Fxq "libfabric: $SKYRL_LIBFABRIC_VERSION" \
+    && sudo apt-get clean \
+    && sudo rm -rf "$efa_dir" /var/lib/apt/lists/*
+
 RUN curl -LsSf https://astral.sh/uv/0.9.4/install.sh | sh
 # The uv installer writes to ~/.local/bin, which this base (unlike the slim images)
 # leaves off PATH. Without this, `uv` is not found either by the build steps below or
