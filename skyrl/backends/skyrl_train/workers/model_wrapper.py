@@ -441,7 +441,12 @@ class HFModelWrapper(nn.Module):
             output = self.model(sequences_fwd, attention_mask=attention_mask_fwd, position_ids=position_ids_fwd)
 
         logits_BSV = output["logits"]
-        logits_BSV.div_(temperature)
+        if logits_BSV._base is not None:
+            # The logits are a view, e.g. of a vocab-padded head sliced to the real vocab. FSDP2 registers the root
+            # module's pre-backward all-gather as a hook on this tensor; an in-place op on a view would drop it.
+            logits_BSV = logits_BSV / temperature
+        else:
+            logits_BSV.div_(temperature)
 
         support_entropy = None
         if support_channels is not None:
