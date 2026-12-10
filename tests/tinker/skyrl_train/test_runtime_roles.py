@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ from skyrl.backends.skyrl_train_backend import (  # noqa: E402
     _build_skyrl_train_config,
 )
 from skyrl.tinker import types  # noqa: E402
+from skyrl.utils.storage import download_and_unpack  # noqa: E402
 
 
 def test_trainer_runtime_rejects_sampling():
@@ -120,3 +122,64 @@ def test_inference_runtime_rejects_weight_operations(operation):
             backend.load_checkpoint("/checkpoints/model.tar", "model-a", load_optimizer=False)
         else:
             backend.save_sampler_checkpoint("/checkpoints/model.tar", "model-a", persist=False)
+
+
+ADAPTER_CONFIG = '{"peft_type": "LORA"}'
+
+
+def _trainer_backend(strategy="megatron", lora_rank=8):
+    backend = object.__new__(SkyRLTrainBackend)
+    backend.config = MegatronBackendOverrides(runtime_role="trainer")
+    backend._model_ids_to_role = {"model-a": "policy"}
+    backend._base_lora_signature = None
+    backend._cfg = SimpleNamespace(
+        trainer=SimpleNamespace(
+            strategy=strategy, policy=SimpleNamespace(model=SimpleNamespace(lora=SimpleNamespace(rank=lora_rank)))
+        )
+    )
+    backend._ensure_inference_engines = Mock()
+
+    def export(model, export_dir):
+        os.makedirs(export_dir)
+        with open(os.path.join(export_dir, "adapter_config.json"), "w") as f:
+            f.write(ADAPTER_CONFIG)
+
+    backend._dispatch = Mock()
+    backend._dispatch.save_hf_adapter.side_effect = export
+    return backend
+
+
+@pytest.mark.parametrize("persist", [True, False])
+@pytest.mark.parametrize("storage", ["local", "s3"])
+def test_trainer_runtime_exports_the_lora_adapter_for_external_inference(tmp_path, monkeypatch, persist, storage):
+    """Without local engines, save_sampler_checkpoint writes the PEFT adapter as the gzip tar the
+    external inference client unpacks, also to an s3:// checkpoint base."""
+    if storage == "s3":
+        import cloudpathlib
+        from cloudpathlib.local import LocalS3Client, LocalS3Path
+
+        LocalS3Client(local_storage_dir=tmp_path / "s3").set_as_default_client()
+        output_path = LocalS3Path("s3://bucket/ckpts/model-a/sampler_weights/ckpt.tar.gz")
+        # AnyPath would rebuild a real S3Path from the string; keep the local S3 double.
+        monkeypatch.setattr(cloudpathlib, "AnyPath", lambda path: path)
+        monkeypatch.chdir(tmp_path)  # The staging directory is created relative to an s3:// path.
+    else:
+        output_path = tmp_path / "model-a" / "sampler_weights" / "ckpt.tar.gz"
+    backend = _trainer_backend()
+
+    backend.save_sampler_checkpoint(output_path, "model-a", persist=persist)
+
+    backend._ensure_inference_engines.assert_not_called()
+    backend._dispatch.ensure_active_adapter.assert_called_once_with("policy", None)
+    with output_path.open("rb") as f:
+        assert f.read(2) == b"\x1f\x8b"
+    with download_and_unpack(output_path) as extracted:
+        assert (extracted / "adapter_config.json").read_text() == ADAPTER_CONFIG
+
+
+@pytest.mark.parametrize("strategy, lora_rank", [("fsdp2", 8), ("megatron", 0)])
+def test_trainer_runtime_export_requires_a_megatron_lora_policy(tmp_path, strategy, lora_rank):
+    backend = _trainer_backend(strategy, lora_rank)
+    with pytest.raises(ValueError, match="Megatron LoRA"):
+        backend.save_sampler_checkpoint(tmp_path / "ckpt.tar.gz", "model-a")
+    backend._dispatch.save_hf_adapter.assert_not_called()

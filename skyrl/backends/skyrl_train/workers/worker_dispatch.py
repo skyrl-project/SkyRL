@@ -734,6 +734,14 @@ class WorkerDispatch:
             "save_hf_model",
         )
 
+    def save_hf_adapter(self, model: str, export_dir: str) -> None:
+        """Save only the LoRA adapter, in PEFT format (Megatron workers)."""
+        self._ensure_on_gpu(model, need_optimizer=False, need_model=True)
+        deadline.ray_get(
+            self._actor_groups[model].async_run_ray_method("pass_through", "save_hf_adapter", export_dir),
+            "save_hf_adapter",
+        )
+
     def init_model(self, model: str, model_path: str, num_training_steps: Optional[int] = None) -> None:
         """Initialize model from path. Offloads others in colocation group first."""
         # Offload others in colocation group before init

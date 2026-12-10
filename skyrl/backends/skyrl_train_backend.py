@@ -1693,13 +1693,17 @@ class SkyRLTrainBackend(AbstractBackend):
         os.makedirs(staging_root, exist_ok=True)
         return staging_root
 
-    def _create_tar_from_directory(self, source_dir: str, output_path: str) -> None:
-        """Create an uncompressed tar archive from a directory."""
+    def _create_tar_from_directory(self, source_dir: str, output_path: str, gzip: bool = False) -> None:
+        """Create a tar archive (local or cloud ``output_path``) from a directory."""
+        from cloudpathlib import AnyPath
+
         # Ensure parent directory exists
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         # Use uncompressed tar - gzip adds 5-10min CPU time on 6-7GB FSDP checkpoints
-        with tarfile.open(output_path, "w") as tar:
+        # (gzip=True writes level 0, framing only, for readers that require gzip).
+        mode, options = ("w:gz", {"compresslevel": 0}) if gzip else ("w", {})
+        with AnyPath(output_path).open("wb") as f, tarfile.open(fileobj=f, mode=mode, **options) as tar:
             tar.add(source_dir, arcname=".")
 
     def save_checkpoint(self, output_path, model_id: str) -> None:
@@ -1766,6 +1770,23 @@ class SkyRLTrainBackend(AbstractBackend):
         self._validate_model_state(model_id)
         if self._get_role(model_id) != "policy":
             raise ValueError("save_sampler_checkpoint is only supported for policy models")
+
+        if self.config.runtime_role == "trainer":
+            # No local engines: always write the PEFT adapter, even when ephemeral, as the gzip
+            # tar that --external-inference-url's client unpacks. Megatron LoRA only: its
+            # save_hf_model would export the full merged model instead.
+            if self._cfg.trainer.strategy != "megatron" or self._cfg.trainer.policy.model.lora.rank <= 0:
+                raise ValueError("runtime_role='trainer' supports Megatron LoRA policies only")
+            with tempfile.TemporaryDirectory(dir=self._staging_root(output_path)) as temp_dir:
+                adapter_dir = os.path.join(temp_dir, "adapter")
+                # With multiple LoRA tenants, export this model's adapter, as the colocated sync does.
+                self._dispatch.ensure_active_adapter(
+                    "policy", model_id if self._base_lora_signature is not None else None
+                )
+                self._dispatch.save_hf_adapter(model="policy", export_dir=adapter_dir)
+                self._create_tar_from_directory(adapter_dir, output_path, gzip=True)
+            logger.info(f"Exported sampler weights for {model_id} to {output_path}")
+            return
 
         # Lazily create inference engines on first sampling-related call
         self._ensure_inference_engines()
