@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -7906,7 +7906,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.1.12.dev10"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -7917,9 +7917,9 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e2/a4/adde3c98056c90ab8967e91b861d62743f0dbf23e96ad2dda81a0e25c34b/renderers-0.1.12.dev10.tar.gz", hash = "sha256:570d9dcc4698a736363809b098cd91d2387688044a9dcdf6e1a74d1deac0bb67", size = 441494, upload-time = "2026-09-23T22:22:45.459Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/84/31/3d6cd3cdf81796ad4e235ed3d3f75867b5b42a0f6c4e1c5786985387d5d3/renderers-0.2.0.tar.gz", hash = "sha256:ae9141ffd4f356506fcc3a8e9e34e84959ec59081ac5f14369bacc24555a373e", size = 465167, upload-time = "2026-10-29T00:16:47.072Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bb/72/858025a1ea72ffe06586883d11d0f2d898e32c04748514d5fe0d3cf4cd70/renderers-0.1.12.dev10-py3-none-any.whl", hash = "sha256:e4616fa4a757cb3d11878d3c5a0b68b35bc689640c55b44e1e50d9eb356cd026", size = 242517, upload-time = "2026-09-23T22:22:44.026Z" },
+    { url = "https://files.pythonhosted.org/packages/02/0d/c1f43f31c60f0fb9e69f29513c86e0d11119b7279eca2261953e8e0b12cc/renderers-0.2.0-py3-none-any.whl", hash = "sha256:fbccdd8dca1dca5df758c239a13e582446b8ee47da6e0e7540c59175614f2417", size = 266449, upload-time = "2026-10-29T00:16:45.167Z" },
 ]
 
 [[package]]
