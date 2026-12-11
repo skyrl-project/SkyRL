@@ -15,22 +15,31 @@ from skyrl.backends.skyrl_train.training_batch import (
 )
 from skyrl.backends.skyrl_train.utils.device import device_module
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
-from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.train.dataset.bin_packing import make_seq_packer
 from skyrl.train.dataset.replay_buffer import Experience
 
 # Loss metrics are contributions normalized over the whole optimizer step, so they sum. KL and
 # entropy are too, though their names do not end in `_loss`.
 MINIBATCH_SUM_METRICS = frozenset({"policy_kl", "policy_entropy"})
-# Per-micro-batch abs diff between train-step and rollout logprobs. The moments (`_mean`,
-# `_sq_mean`) and `_max`/`_min` reduce correctly across micro-batches, DP ranks, and
-# mini-batches; the std is reconstructed from the moments downstream.
+# Logprob-diff sums/count stay additive through microbatch and DP reduction. The worker
+# returns moments after all_reduce_metrics, preserving equal weighting across optimizer
+# steps and the existing trainer/Tinker consumers. Std is reconstructed downstream.
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX = "minibatch_rollout_logprobs_abs_diff"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_mean"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_sq_mean"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_max"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_min"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_std"
+MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_sum"
+MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_sq_sum"
+MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_count"
+_LOGPROB_DIFF_SUM_KEYS = frozenset(
+    {
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY,
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY,
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY,
+    }
+)
 
 
 def get_inference_weight_prefix(is_multimodal_lm_only: bool) -> str:
@@ -53,19 +62,23 @@ def compute_minibatch_rollout_logprob_diff_metrics(
 
     Unlike the trainer's forward-pass `rollout_train_logprobs_abs_diff` metric, this uses the
     logprobs the loss actually optimizes against, so it reflects mini-batch drift when
-    ``train_batch_size > mini_batch_size``. Masked-out tokens are excluded via the same
-    ``masked_mean`` / ``* loss_mask`` pattern as the off-policy `is_ratio_*` metrics, so the keys
-    are emitted for every micro-batch (a fully-masked one contributes 0) -- keeping them present
-    on every DP rank. Returns ``{}`` only when rollout logprobs are unavailable, which is uniform
-    across DP ranks.
+    ``train_batch_size > mini_batch_size``. Emit masked sums and their denominator so
+    microbatch and DP partitions can be pooled before deriving moments in ``all_reduce_metrics``.
+    For binary loss masks the denominator is the valid-token count; otherwise it retains
+    ``masked_mean``'s summed-weight denominator. Fully-masked microbatches emit zero sums/count
+    with the same keys on every DP rank. Returns ``{}`` only when rollout logprobs are unavailable,
+    which is uniform across DP ranks.
     """
     if rollout_logprobs is None:
         return {}
     abs_diff = (action_log_probs - rollout_logprobs).abs()
     masked_abs_diff = abs_diff if loss_mask is None else abs_diff * loss_mask
+    masked_sq_diff = abs_diff.square() if loss_mask is None else abs_diff.square() * loss_mask
+    count = abs_diff.numel() if loss_mask is None else loss_mask.sum().item()
     return {
-        MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY: masked_mean(abs_diff, loss_mask).item(),
-        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY: masked_mean(abs_diff.square(), loss_mask).item(),
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY: masked_abs_diff.sum().item(),
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY: masked_sq_diff.sum().item(),
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY: float(count),
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY: masked_abs_diff.max().item(),
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY: masked_abs_diff.min().item(),
     }
@@ -80,6 +93,7 @@ def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = Fal
     """Reduce scalar metrics from a list of entries per key with the appropriate reduction.
 
     Default reduction is mean. Metrics ending in `_min` or `_max` use min/max respectively.
+    Internal logprob-diff sums/count are always summed until DP reduction derives the moments.
 
     If sum_loss_metrics is True, metrics named 'loss', ending in `_loss` or in
     `MINIBATCH_SUM_METRICS` are summed instead of averaged.
@@ -102,7 +116,7 @@ def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = Fal
             reduced_metrics[k] = max(v)
         elif k.endswith("_min"):
             reduced_metrics[k] = min(v)
-        elif sum_loss_metrics and _is_summed_metric(k):
+        elif k in _LOGPROB_DIFF_SUM_KEYS or (sum_loss_metrics and _is_summed_metric(k)):
             reduced_metrics[k] = sum(v)
         else:
             reduced_metrics[k] = sum(v) / len(v)
@@ -119,7 +133,8 @@ def all_reduce_metrics(
 
     Default reduction is mean. Metrics ending in `_min` or `_max` use min/max respectively.
     If sum_loss_metrics is True, loss metrics and RL regularizer contributions are
-    summed instead of averaged.
+    summed instead of averaged. Logprob-diff sums/count always sum; replace them with
+    per-step moments here so downstream consumers and cross-step weighting stay unchanged.
 
     Args:
         metrics: Dictionary of metric name to scalar value.
@@ -129,7 +144,9 @@ def all_reduce_metrics(
     """
     min_metrics = {k: v for k, v in metrics.items() if k.endswith("_min")}
     max_metrics = {k: v for k, v in metrics.items() if k.endswith("_max")}
-    sum_metrics = {k: v for k, v in metrics.items() if sum_loss_metrics and _is_summed_metric(k)}
+    sum_metrics = {
+        k: v for k, v in metrics.items() if k in _LOGPROB_DIFF_SUM_KEYS or (sum_loss_metrics and _is_summed_metric(k))
+    }
     mean_metrics = {
         k: v for k, v in metrics.items() if k not in min_metrics and k not in max_metrics and k not in sum_metrics
     }
@@ -140,6 +157,14 @@ def all_reduce_metrics(
     status_mean.update(status_min)
     status_mean.update(status_max)
     status_mean.update(status_sum)
+    if MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY in status_mean:
+        count = max(status_mean.pop(MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY), 1.0)
+        status_mean[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY] = (
+            status_mean.pop(MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY) / count
+        )
+        status_mean[MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY] = (
+            status_mean.pop(MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY) / count
+        )
     return status_mean
 
 
