@@ -42,6 +42,12 @@ compare them with the measured values in that README's
 [Reference values](../../skyrl/backends/skyrl_train/patches/megatron/README.md#reference-values) table,
 then add a column for the bump.
 
+Also run the RoPE-override parity rows (`test_megatron_models.py`: the `megatron_models` row and the opt-in
+`megatron_models_nightly` rows, e.g. `-m "megatron_models_nightly and not h100"` on L4 and `-m
+"megatron_models_nightly and h100"` on 4xH100), or trigger `Megatron-Model-GPU-Nightly` with `workflow_dispatch`. Each
+row backs an entry of `_VERIFIED_ROPE_OVERRIDES` in `skyrl/backends/skyrl_train/workers/megatron/model_bridges.py`; a
+bump that breaks one must fix it or drop the entry.
+
 ## Transformer Engine
 
 TE sits under every Megatron kernel path, so run **all** Megatron GPU CI. Apply the PR labels
