@@ -30,9 +30,15 @@ from vllm.distributed.weight_transfer.packed_tensor import (
 )
 
 from skyrl.backends.skyrl_train.weight_sync.control_plane import (
-    SkyrlWeightSyncClient,
     nccl_init_payloads,
     rdt_init_payloads,
+)
+from skyrl.backends.skyrl_train.weight_sync.control_spec import (
+    DirectWeightSyncControlSpec,
+    WeightSyncControlSpec,
+)
+from skyrl.backends.skyrl_train.weight_sync.ipc_lifetime import (
+    FailClosedIPCLifetimeMixin,
 )
 from skyrl.backends.skyrl_train.weight_sync.register import RDT_BACKEND
 
@@ -61,7 +67,7 @@ class SkyrlTrainerCapabilities:
       must not fire a second concurrent reset. Checkpoint-delta sets this.
     * ``skyrl_force_disable_expandable_segments`` -- the engine shares CUDA
       memory over IPC on every run, not only under colocation, so expandable
-      (VMM) segments must be off around the send. Sharded RDT sets this.
+      (VMM) segments must be off around the send. Sharded RDT and the IPC engine set this.
     * ``skyrl_empty_cache_after_send`` -- False when the send buffers are reused
       by the next step, where scrubbing them back to CUDA is pure cost.
     """
@@ -142,9 +148,10 @@ def _build_skyrl_ipc_trainer() -> "tuple[type, type]":
         backend: ClassVar[str] = SKYRL_IPC_TRAINER_BACKEND
 
     class SkyrlIPCTrainerWeightTransferEngine(
-        SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, IPCTrainerWeightTransferEngine
+        FailClosedIPCLifetimeMixin, SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, IPCTrainerWeightTransferEngine
     ):
         init_info_cls = SkyrlIPCTrainerInitInfo
+        skyrl_force_disable_expandable_segments = True
 
     return SkyrlIPCTrainerInitInfo, SkyrlIPCTrainerWeightTransferEngine
 
@@ -190,6 +197,7 @@ def build_trainer_engine(
     server_urls: list,
     data_parallel_size: int,
     base_model_path: Optional[str] = None,
+    control_spec: Optional[WeightSyncControlSpec] = None,
 ) -> Any:
     """Resolve the backend, build this rank's source, rendezvous, and return the engine.
 
@@ -217,6 +225,8 @@ def build_trainer_engine(
         data_parallel_size: DP replicas per deployment.
         base_model_path: policy model path. Required by ``delta``, which
             publishes against that checkpoint.
+        control_spec: Provider-owned serving identities and control-client factory.
+            When unset, the existing direct-vLLM blocking client is unchanged.
     """
     from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -224,6 +234,8 @@ def build_trainer_engine(
     from skyrl.train.utils.utils import str_to_torch_dtype
 
     backend = get_transfer_strategy(ie_cfg.weight_sync_backend, colocate_all)
+    if control_spec is None:
+        control_spec = DirectWeightSyncControlSpec(tuple(server_urls), data_parallel_size)
     if getattr(ie_cfg, "fp8_weight_sync_mode", None) is not None and backend not in {"nccl", "ipc"}:
         raise ValueError("Serialized FP8 weight sync requires the NCCL or CUDA-IPC push backend, " f"got {backend!r}.")
     dtype = str_to_torch_dtype(ie_cfg.model_dtype)
@@ -245,37 +257,31 @@ def build_trainer_engine(
         base_model_path=base_model_path,
         min_packed_buffer_bytes=int(getattr(source, "skyrl_min_packed_buffer_bytes", 0) or 0),
     )
-    client = SkyrlWeightSyncClient(
-        server_urls,
-        data_parallel_size,
-        init_payload_fn=init_payload_fn,
-    )
-    if backend == "sharded_rdt":
-        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
+    client = control_spec.build_client(init_payload_fn)
+    try:
+        if backend == "sharded_rdt":
+            from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
 
-        rdt_send.log_source_choice(source)
-
-    if backend in ("nccl", "ipc"):
-        # vLLM's NCCL/IPC trainer_init reads `source.metadata` for its ownership checks. For a
-        # Megatron source that is a full dry export, which at init can run against an offloaded
-        # (zero-sized) model -- e.g. colocated multi-LoRA, where the bridge's LoRA merge then fails.
-        # Every SkyRL push source has every rank own every parameter, so the checks are vacuous:
-        # seed the cached property empty for the call and drop it, so metadata is first computed
-        # at the first send (as before vLLM 0.33). sharded_rdt and delta read real metadata at init.
-        source.__dict__["metadata"] = []
-        try:
+            rdt_send.log_source_choice(source)
+        if backend in ("nccl", "ipc"):
+            # Avoid a dry export from an offloaded model during vLLM's ownership check.
+            # Every rank owns every parameter for SkyRL's push sources.
+            source.__dict__["metadata"] = []
+            try:
+                engine = WeightTransferTrainerFactory.trainer_init(init_info, client=client, source=source)
+            finally:
+                source.__dict__.pop("metadata", None)
+        else:
             engine = WeightTransferTrainerFactory.trainer_init(init_info, client=client, source=source)
-        finally:
-            source.__dict__.pop("metadata", None)
-    else:
-        engine = WeightTransferTrainerFactory.trainer_init(init_info, client=client, source=source)
-    engine.skyrl_draft_source = draft_source
-    mark_replay_only(source, backend=backend, is_sender=getattr(engine, "is_sender", True))
+        engine.skyrl_draft_source = draft_source
+        mark_replay_only(source, backend=backend, is_sender=getattr(engine, "is_sender", True))
+        if backend == "sharded_rdt":
+            from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
 
-    if backend == "sharded_rdt":
-        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
-
-        rdt_send.freeze_trainer_heap()
+            rdt_send.freeze_trainer_heap()
+    except BaseException:
+        client.close()
+        raise
     return engine
 
 
