@@ -718,7 +718,9 @@ def get_response_ids_and_loss_mask_from_messages(
     Get the response ids and loss mask from a list of messages.
 
     We encode each message one by one, using a fixed base approach, building response token IDs, loss mask,
-    and rollout logprobs if provided. For Qwen3, this function will keep all the thinking tokens from the messages.
+    and rollout logprobs if provided. A run of consecutive tool messages is encoded together, since chat
+    templates such as Qwen's put the responses to parallel tool calls in one turn. For Qwen3, this function
+    will keep all the thinking tokens from the messages.
 
     Args:
         messages: List of message dicts with 'role' and 'content' keys. Must contain at least
@@ -743,10 +745,16 @@ def get_response_ids_and_loss_mask_from_messages(
     rollout_logprobs = None if assistant_logprobs is None else []
     assistant_msg_idx = 0
 
-    for i in range(len(messages)):
-        # 2. Use fixed base approach to encode the message and accumulate
+    i = 0
+    while i < len(messages):
+        # 2. Use fixed base approach to encode the message and accumulate. Consecutive tool
+        # messages are encoded as one unit, so their responses share a turn as in the full template.
         cur_message = messages[i]
-        cur_token_ids = encode_messages_subset([cur_message], tokenizer, tokenizer_kwargs=tokenizer_kwargs)
+        group_end = i + 1
+        if cur_message["role"] == "tool":
+            while group_end < len(messages) and messages[group_end]["role"] == "tool":
+                group_end += 1
+        cur_token_ids = encode_messages_subset(messages[i:group_end], tokenizer, tokenizer_kwargs=tokenizer_kwargs)
         response_ids.extend(cur_token_ids)
 
         # 3. Set loss mask and rollout logprobs.
@@ -816,6 +824,7 @@ def get_response_ids_and_loss_mask_from_messages(
 
         assert len(loss_mask) == len(response_ids)
         assert len(rollout_logprobs) == len(response_ids) if rollout_logprobs is not None else True
+        i = group_end
 
     return response_ids, loss_mask, rollout_logprobs
 
