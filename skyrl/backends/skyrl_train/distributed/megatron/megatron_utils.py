@@ -714,8 +714,17 @@ def model_owns_vlm_packing(model: Union[nn.Module, List[nn.Module]]) -> bool:
 
     True when every model chunk is Megatron-Bridge's ``Qwen3VLModel`` (Qwen3-VL,
     Qwen3.5-VL), which rebuilds 3D mRoPE positions per packed sub-sequence from
-    ``packed_seq_params``.
+    ``packed_seq_params``, or sets ``owns_vlm_packing = True``.
+
+    A model that sets the flag takes on the same contract as ``Qwen3VLModel``: it receives
+    the full packed stream with ``packed_seq_params`` on every context-parallel rank, places
+    its multimodal inputs and computes positions per packed sub-sequence itself, applies the
+    CP split itself, and returns rank-local logits in the 2*CP zigzag layout SkyRL's packed
+    log-prob gather expects.
     """
+    chunks = model if isinstance(model, (list, tuple)) else [model]
+    if chunks and all(getattr(unwrap_model(chunk), "owns_vlm_packing", False) is True for chunk in chunks):
+        return True
     try:
         from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import (
             Qwen3VLModel,
@@ -723,7 +732,6 @@ def model_owns_vlm_packing(model: Union[nn.Module, List[nn.Module]]) -> bool:
     except ImportError:
         return False
 
-    chunks = model if isinstance(model, (list, tuple)) else [model]
     return bool(chunks) and all(isinstance(unwrap_model(chunk), Qwen3VLModel) for chunk in chunks)
 
 
