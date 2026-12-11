@@ -266,7 +266,8 @@ class MegatronModelWrapper:
         With ``remove_microbatch_padding`` the model receives a [1, T] THD stream and
         Megatron-Bridge's Qwen3-VL model rebuilds 3D mRoPE positions per packed
         sub-sequence from ``packed_seq_params`` (``rope.get_rope_index``), without
-        re-packing the stream (NVIDIA-NeMo/Megatron-Bridge#4532). Other VLMs only run
+        re-packing the stream (NVIDIA-NeMo/Megatron-Bridge#4532). A model built by another
+        bridge can opt in by setting ``owns_vlm_packing = True``. Other VLMs only run
         unpacked (``model_owns_vlm_packing``).
 
         Context parallelism: for those models the full packed stream goes to every CP rank
@@ -280,7 +281,8 @@ class MegatronModelWrapper:
             raise ValueError(
                 "trainer.remove_microbatch_padding=true (sample packing) is supported for VLMs only on "
                 "Megatron-Bridge's Qwen3VLModel (Qwen3-VL, Qwen3.5-VL), which rebuilds mRoPE positions per "
-                f"packed sample; got {model_cls}. Set trainer.remove_microbatch_padding=false."
+                "packed sample, or on a model that sets owns_vlm_packing = True (see model_owns_vlm_packing); "
+                f"got {model_cls}. Set trainer.remove_microbatch_padding=false."
             )
         # CP needs packing (validate_megatron_cfg), so the check above also limits VLM CP to models that
         # apply the CP split themselves (shard_for_cp=False below relies on it). validate_megatron_cfg also
