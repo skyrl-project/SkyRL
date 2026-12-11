@@ -63,6 +63,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     PolicyLossRegistry,
     PolicyLossType,
     compute_approx_kl,
+    loss_scale_kwargs,
     score_centering_weight,
 )
 from skyrl.backends.skyrl_train.utils.replay_utils import (
@@ -797,6 +798,7 @@ class MegatronModelWrapper:
                 loss_mask=loss_mask,
                 rollout_logprobs=loss_rollout_logprobs,
                 **score_centering_kwargs,
+                **loss_scale_kwargs(resolved_loss_name, loss_inputs.loss_scale),
             )
 
             # Decoupled MTP / draft loss: hard-label CE on the generated tokens, or soft-CE distillation of

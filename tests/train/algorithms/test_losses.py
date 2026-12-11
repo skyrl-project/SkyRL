@@ -8,7 +8,11 @@ import pytest
 import torch
 
 from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    LOSSES_WITH_LOSS_SCALE,
     PolicyLossRegistry,
+    PolicyLossType,
+    loss_reduction_scale_minibatch,
+    reduce_loss,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.train.config import (
@@ -542,6 +546,98 @@ def test_kl_cov_policy_loss():
     assert not torch.allclose(
         loss, regular_loss, rtol=1e-3
     ), f"KL-Cov and regular PPO should differ: kl_cov={loss:.6f} vs regular={regular_loss:.6f}"
+
+
+def _responses_of_different_lengths():
+    """Six responses of different lengths to two prompts, one advantage per response."""
+    torch.manual_seed(0)
+    lengths = torch.tensor([3, 12, 7, 12, 5, 9])
+    loss_mask = (torch.arange(12)[None, :] < lengths[:, None]).float()
+    # Spread so that some covariances fall in Clip-Cov's default (1, 5) window.
+    old_log_probs = -torch.rand(6, 12) * 6
+    log_probs = old_log_probs + 0.05 * torch.randn(6, 12)
+    advantages = torch.randn(6, 1) * loss_mask
+    return log_probs, old_log_probs, advantages, loss_mask
+
+
+def _clip_cov_reference(log_probs, old_log_probs, advantages, loss_mask, config):
+    """Per-token Clip-Cov loss on unscaled advantages, with every eligible token clipped."""
+    ratio = torch.exp(log_probs - old_log_probs)
+    surr1 = -advantages * ratio
+    surr2 = -advantages * ratio.clamp(1 - config.eps_clip_low, 1 + config.eps_clip_high)
+    cov = (advantages - masked_mean(advantages, loss_mask)) * (log_probs - masked_mean(log_probs, loss_mask))
+    lb, ub = config.clip_cov.clip_cov_lb, config.clip_cov.clip_cov_ub
+    clipped = (cov > lb) & (cov < ub) & (loss_mask > 0) & ~(surr2 > surr1)
+    return torch.maximum(surr1, surr2) * ~clipped, masked_mean(clipped.float(), loss_mask).item()
+
+
+def _kl_cov_reference(log_probs, old_log_probs, advantages, loss_mask, config):
+    """Per-token KL-Cov loss on unscaled advantages."""
+    valid = loss_mask > 0
+    cov = (advantages[valid] - advantages[valid].mean()) * (log_probs[valid] - log_probs[valid].mean())
+    top = torch.topk(cov, max(1, int(cov.numel() * config.kl_cov.kl_cov_frac))).indices
+    selected = torch.zeros(int(valid.sum()), dtype=torch.bool)
+    selected[top] = True
+    on_kl = torch.zeros_like(valid)
+    on_kl[valid] = selected
+    kl = (log_probs - old_log_probs).abs()
+    return -advantages * torch.exp(log_probs - old_log_probs) + config.kl_cov.ppo_kl_coef * kl * on_kl, 0.0
+
+
+COV_LOSS_REFERENCES = {"clip_cov": _clip_cov_reference, "kl_cov": _kl_cov_reference}
+
+
+@pytest.mark.parametrize(
+    "loss_reduction", ["token_mean", "token_mean_legacy", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean"]
+)
+@pytest.mark.parametrize("loss_name", sorted(COV_LOSS_REFERENCES))
+def test_cov_losses_with_loss_scale_match_unscaled_reference(loss_name, loss_reduction):
+    """With ``loss_scale``, the loss equals the unscaled reference reduced by ``loss_reduction``."""
+    log_probs, old_log_probs, advantages, loss_mask = _responses_of_different_lengths()
+    loss_scale = loss_reduction_scale_minibatch(
+        loss_mask, loss_reduction, micro_batch_size=3, max_seq_len=12, prompt_boundaries=[(0, 3), (3, 6)]
+    )
+    config = AlgorithmConfig(
+        policy_loss_type=loss_name,
+        clip_cov=ClipCovConfig(clip_ratio=1.0),
+        kl_cov=KLCovConfig(),
+        off_policy_correction=NULL_OFF_POLICY_CORR,
+    )
+
+    loss, metrics = PolicyLossRegistry.get(loss_name)(
+        log_probs, old_log_probs, advantages * loss_scale, config, loss_mask, loss_scale=loss_scale
+    )
+
+    token_losses, clip_ratio = COV_LOSS_REFERENCES[loss_name](log_probs, old_log_probs, advantages, loss_mask, config)
+    torch.testing.assert_close(loss, reduce_loss(token_losses * loss_scale, loss_mask))
+    assert metrics["clip_ratio"] == pytest.approx(clip_ratio)
+    if loss_name == "clip_cov":
+        assert clip_ratio > 0
+
+
+@pytest.mark.parametrize(
+    "loss_name", sorted(set(PolicyLossType) - LOSSES_WITH_LOSS_SCALE - {PolicyLossType.CROSS_ENTROPY})
+)
+def test_policy_loss_scales_with_the_advantage(loss_name):
+    """Pre-scaling advantages gives the loss reduction only if scaling a row's advantages scales its loss.
+    Losses that fail this belong in `LOSSES_WITH_LOSS_SCALE`; cross-entropy does not read advantages."""
+    log_probs, old_log_probs, advantages, loss_mask = _responses_of_different_lengths()
+    rollout_logprobs = old_log_probs + 0.01 * torch.randn_like(old_log_probs)
+    row_scale = torch.rand(6, 1) + 0.5
+    config = AlgorithmConfig(policy_loss_type=loss_name, off_policy_correction=NULL_OFF_POLICY_CORR)
+    loss_fn = PolicyLossRegistry.get(loss_name)
+
+    scaled, _ = loss_fn(
+        log_probs, old_log_probs, advantages * row_scale, config, loss_mask, rollout_logprobs=rollout_logprobs
+    )
+
+    row_losses = []
+    for row in range(len(loss_mask)):
+        row_mask = torch.zeros_like(loss_mask)
+        row_mask[row] = loss_mask[row]
+        row_loss, _ = loss_fn(log_probs, old_log_probs, advantages, config, row_mask, rollout_logprobs=rollout_logprobs)
+        row_losses.append(row_scale[row, 0] * row_loss)
+    torch.testing.assert_close(scaled, torch.stack(row_losses).sum())
 
 
 def test_sapo_policy_loss_basic():

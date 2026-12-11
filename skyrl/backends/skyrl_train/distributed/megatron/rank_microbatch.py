@@ -157,6 +157,7 @@ class LossTensors:
     old_action_log_probs: Optional[torch.Tensor] = None
     base_action_log_probs: Optional[torch.Tensor] = None
     advantages: Optional[torch.Tensor] = None
+    loss_scale: Optional[torch.Tensor] = None  # factor ``advantages`` were scaled by
     loss_mask: Optional[torch.Tensor] = None
     rollout_action_logprobs: Optional[torch.Tensor] = None
     response_mask: Optional[torch.Tensor] = None
@@ -233,6 +234,7 @@ class HostMicrobatch:
                 old_action_log_probs=_pad_rows("old_action_log_probs", loss.old_action_log_probs, count),
                 base_action_log_probs=_pad_rows("base_action_log_probs", loss.base_action_log_probs, count),
                 advantages=_pad_rows("advantages", loss.advantages, count),
+                loss_scale=_pad_rows("loss_scale", loss.loss_scale, count),
                 loss_mask=_pad_rows("loss_mask", loss.loss_mask, count),
                 rollout_action_logprobs=_pad_rows("rollout_action_logprobs", loss.rollout_action_logprobs, count),
                 response_mask=_pad_rows("response_mask", loss.response_mask, count),
