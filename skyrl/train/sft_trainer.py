@@ -824,7 +824,8 @@ class SFTTrainer:
         self.is_vlm = False
         self.dispatch: WorkerDispatch | None = None
         self.tracker: Tracking | None = None
-        # Stateful dataloaders, built in train() once data is tokenized.
+        # Stateful dataloaders; train_dataloader is built in setup() for epoch-mode runs
+        # (so the LR scheduler receives the resolved step count) or in train() otherwise.
         self.train_dataloader: StatefulDataLoader | None = None
         # One ``(name, dataloader)`` pair per configured eval dataset; ``None``
         # when eval is disabled. Names are unique (enforced in config validation)
@@ -960,9 +961,24 @@ class SFTTrainer:
         self.tokenizer = get_tokenizer(self.cfg.trainer.policy.model.path, **tokenizer_kwargs)
         self.collator = self._build_collator(self.tokenizer)
         self._init_tracker()
-        self._init_workers()
 
-    def _init_workers(self):
+        if self.sft_cfg.dummy_run_full_ctx:
+            explicit_steps = self.sft_cfg.dummy_run_max_steps
+            steps_per_epoch = 0
+        else:
+            explicit_steps = self.sft_cfg.num_steps
+            steps_per_epoch = self._prepare_train_data() if explicit_steps is None else 0
+
+        num_training_steps = self._resolve_num_steps(
+            num_steps=explicit_steps,
+            num_epochs=self.sft_cfg.num_epochs,
+            steps_per_epoch=steps_per_epoch,
+            max_training_steps=self.sft_cfg.max_training_steps,
+        )
+
+        self._init_workers(num_training_steps=num_training_steps)
+
+    def _init_workers(self, num_training_steps: int):
         """Create PPORayActorGroup and WorkerDispatch.
 
         Selects the correct PolicyWorker based on strategy.
@@ -993,17 +1009,6 @@ class SFTTrainer:
             sequence_parallel_size=self.cfg.trainer.policy.sequence_parallel_size,
             record_memory=self.cfg.trainer.policy.record_memory,
         )
-        num_training_steps = (
-            self.sft_cfg.dummy_run_max_steps if self.sft_cfg.dummy_run_full_ctx else self.sft_cfg.num_steps
-        )
-        if self.sft_cfg.max_training_steps is not None:
-            num_training_steps = (
-                self.sft_cfg.max_training_steps
-                if num_training_steps is None
-                else min(num_training_steps, self.sft_cfg.max_training_steps)
-            )
-        # num_steps may be None when num_epochs is used; without an explicit cap,
-        # the worker will use its default large value for the LR scheduler.
         ray.get(
             actor_group.async_init_model(
                 self.sft_cfg.model.path,
@@ -1896,37 +1901,19 @@ class SFTTrainer:
             resolved = min(resolved, max_training_steps)
         return resolved
 
-    def train(self):
-        """Full training loop: load data, iterate, log, checkpoint."""
-        if self.sft_cfg.dummy_run_full_ctx:
-            if self.sft_cfg.resume_from:
-                logger.warning("resume_from is ignored in dummy run mode")
-            return self._train_dummy()
-
+    def _prepare_train_data(self) -> int:
+        """Load the training dataset, build ``self.train_dataloader``, and return steps per epoch."""
         tokenized = self.load_dataset()
 
         # Log tokenized sequence length statistics (once, before training loop)
         self._log_dataset_stats(tokenized)
 
-        # Load eval datasets (if configured). We load once up-front so the
-        # tokenization cost is amortized across all eval invocations.
-        eval_datasets = self.load_eval_datasets()
-        if eval_datasets is not None:
-            for eval_name, eval_tokenized in eval_datasets:
-                logger.info(f"Eval dataset '{eval_name}' loaded: {len(eval_tokenized)} examples")
-
-        batch_size = self.sft_cfg.batch_size
-
         self._validate_batch_parallelism()
 
-        # Build stateful dataloaders (replaces manual list shuffling/slicing).
+        # Build stateful dataloader (replaces manual list shuffling/slicing).
         # The training sampler is selected by ``sft_cfg.sampler`` and its
         # position is captured in the checkpoint for resume.
         self.train_dataloader = self.build_train_dataloader(tokenized)
-        if eval_datasets is not None:
-            self.eval_dataloaders = [
-                (eval_name, self.build_eval_dataloader(eval_tokenized)) for eval_name, eval_tokenized in eval_datasets
-            ]
 
         # Validate the invariant the training loop relies on: the dataloader must
         # yield at least one batch. With drop_last=False (the final short batch is
@@ -1944,6 +1931,29 @@ class SFTTrainer:
         # steps_per_epoch is derived from the dataloader. With drop_last=False it
         # is ceil(len(sampler) / batch_size) -- the trailing partial batch counts
         # as a step. Callbacks rely on it; guaranteed >= 1 by the check above.
+        return len(self.train_dataloader)
+
+    def train(self):
+        """Full training loop: load data, iterate, log, checkpoint."""
+        if self.sft_cfg.dummy_run_full_ctx:
+            if self.sft_cfg.resume_from:
+                logger.warning("resume_from is ignored in dummy run mode")
+            return self._train_dummy()
+
+        if self.train_dataloader is None:
+            self._prepare_train_data()
+
+        # Load eval datasets (if configured). We load once up-front so the
+        # tokenization cost is amortized across all eval invocations.
+        eval_datasets = self.load_eval_datasets()
+        if eval_datasets is not None:
+            for eval_name, eval_tokenized in eval_datasets:
+                logger.info(f"Eval dataset '{eval_name}' loaded: {len(eval_tokenized)} examples")
+            self.eval_dataloaders = [
+                (eval_name, self.build_eval_dataloader(eval_tokenized)) for eval_name, eval_tokenized in eval_datasets
+            ]
+
+        batch_size = self.sft_cfg.batch_size
         steps_per_epoch = len(self.train_dataloader)
 
         if self.sft_cfg.num_steps is None:
