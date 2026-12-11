@@ -441,7 +441,13 @@ class HFModelWrapper(nn.Module):
             output = self.model(sequences_fwd, attention_mask=attention_mask_fwd, position_ids=position_ids_fwd)
 
         logits_BSV = output["logits"]
-        logits_BSV.div_(temperature)
+        if temperature != 1.0:
+            # vLLM's sampler divides an fp32 copy of the logits by temperature.
+            # Dividing the bf16 logits in place rounds the quotient back to bf16,
+            # so trainer log-probs drift from rollout log-probs at temperature != 1.
+            logits_BSV = logits_BSV.float().div_(temperature)
+        else:
+            logits_BSV.div_(temperature)
 
         support_entropy = None
         if support_channels is not None:

@@ -309,6 +309,91 @@ def test_replay_disabled_takes_the_ordinary_full_vocabulary_path():
             torch.testing.assert_close(disabled[row, slot], expected)
 
 
+class _BF16TokenIndexedLM(nn.Module):
+    """Fake LM returning bf16 logits, as the FSDP2 mixed-precision policy does."""
+
+    def __init__(self, vocab_size: int = VOCAB):
+        super().__init__()
+        self.table = nn.Parameter(torch.randn(vocab_size, vocab_size, dtype=torch.bfloat16))
+
+    def forward(self, input_ids, **kwargs):
+        return {"logits": self.table[input_ids]}
+
+
+def _plain_batch():
+    """Two unpadded rows, so every action position is a real token."""
+    sequences = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
+    return sequences, torch.ones_like(sequences)
+
+
+def _sampler_reference_logprobs(table, sequences, num_actions, temperature):
+    """vLLM sampler formula: log_softmax of the fp32 logits divided by temperature."""
+    with torch.no_grad():
+        logits = table[sequences]
+        ref = torch.log_softmax(logits.float() / temperature, dim=-1)
+        rolled = torch.roll(sequences, shifts=-1, dims=1)
+        full = ref.gather(-1, rolled.unsqueeze(-1)).squeeze(-1)
+    return full[:, -num_actions - 1 : -1]
+
+
+def _sampler_reference_entropy(table, sequences, num_actions, temperature):
+    """Entropy of the sampler distribution at the action positions."""
+    with torch.no_grad():
+        logits = table[sequences]
+        logp = torch.log_softmax(logits.float() / temperature, dim=-1)
+        entropy = -(logp.exp() * logp).sum(-1)
+    return entropy[:, -num_actions - 1 : -1]
+
+
+def test_temperature_scaling_matches_sampler_in_fp32():
+    """Dividing bf16 logits by temperature must match log_softmax(logits.float() / T)."""
+    torch.manual_seed(0)
+    sequences, attention_mask = _plain_batch()
+    model = _BF16TokenIndexedLM()
+    wrapper = _wrapper(model)
+
+    actual = wrapper(sequences, 2, attention_mask=attention_mask, temperature=0.6)
+    expected = _sampler_reference_logprobs(model.table.detach(), sequences, 2, 0.6)
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual.double(), expected.double(), atol=1e-4, rtol=0)
+
+
+def test_temperature_one_keeps_bf16_logprobs():
+    """At temperature 1.0 the forward is unchanged: bf16 log-softmax, no upcast."""
+    torch.manual_seed(0)
+    sequences, attention_mask = _plain_batch()
+    model = _BF16TokenIndexedLM()
+    wrapper = _wrapper(model)
+
+    actual = wrapper(sequences, 2, attention_mask=attention_mask, temperature=1.0)
+    with torch.no_grad():
+        logits = model.table.detach()[sequences]
+        ref = torch.log_softmax(logits, dim=-1)
+        rolled = torch.roll(sequences, shifts=-1, dims=1)
+        expected = ref.gather(-1, rolled.unsqueeze(-1)).squeeze(-1)[:, -3:-1]
+    assert actual.dtype == torch.bfloat16
+    assert torch.equal(actual, expected)
+
+
+def test_temperature_scaled_entropy_matches_sampler():
+    """Entropy at temperature != 1 comes from the same fp32 scaled logits."""
+    torch.manual_seed(0)
+    sequences, attention_mask = _plain_batch()
+    model = _BF16TokenIndexedLM()
+    wrapper = _wrapper(model)
+
+    _, output = wrapper(
+        sequences,
+        2,
+        attention_mask=attention_mask,
+        temperature=0.6,
+        return_output=True,
+        compute_entropy=True,
+    )
+    expected = _sampler_reference_entropy(model.table.detach(), sequences, 2, 0.6)
+    torch.testing.assert_close(output["entropy"][:, -3:-1].double(), expected.double(), atol=1e-4, rtol=0)
+
+
 @pytest.mark.parametrize(
     ("omitted", "message"),
     [("sample_support", f"received no {SAMPLE_SUPPORT_FIELD!r}"), ("loss_mask", "no loss mask")],
