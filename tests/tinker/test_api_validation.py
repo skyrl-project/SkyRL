@@ -109,6 +109,16 @@ def test_adam_params_carry_grad_clip_norm():
     assert api.AdamParams(grad_clip_norm=1.0).to_types().grad_clip_norm == 1.0
 
 
+def test_load_weights_request_accepts_session_instead_of_model():
+    req = api.LoadWeightsRequest(session_id="session_1", model_seq_id=0, path="tinker://model_1/weights/step")
+    assert req.model_id is None
+
+
+def test_load_weights_request_needs_a_model_or_a_session():
+    with pytest.raises(ValidationError, match="Either 'model_id' or both 'session_id' and 'model_seq_id'"):
+        api.LoadWeightsRequest(session_id="session_1", path="tinker://model_1/weights/step")
+
+
 @pytest.mark.parametrize("optimizer", [False, True])
 def test_load_weights_request_preserves_optimizer_choice(optimizer):
     request = api.LoadWeightsRequest(

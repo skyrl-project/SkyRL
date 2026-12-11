@@ -8,9 +8,9 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from skyrl.tinker import types
+from skyrl.tinker import api, types
 from skyrl.tinker.api import create_future
-from skyrl.tinker.db_models import FutureDB, enable_sqlite_wal
+from skyrl.tinker.db_models import FutureDB, ModelDB, SessionDB, enable_sqlite_wal
 
 
 def optim_input(learning_rate: float = 1e-4) -> types.OptimStepInput:
@@ -128,4 +128,58 @@ async def test_training_requests_without_sequence_numbers_remain_distinct(tmp_pa
     assert second_id != first_id
     assert len(futures) == 2
     assert [future.seq_id for future in futures] == [None, None]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_load_that_loses_the_model_creation_race_backs_off(tmp_path, monkeypatch):
+    """A session-addressed LoadWeightsRequest that finds no model, but whose model another
+    request creates before it inserts, backs off to the retry path without a second model."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tinker.db'}")
+    enable_sqlite_wal(engine.sync_engine)
+    async with engine.begin() as connection:
+        await connection.run_sync(SQLModel.metadata.create_all)
+
+    lora_config = types.LoraConfig(rank=8, alpha=32.0, seed=0)
+    async with AsyncSession(engine) as session:
+        session.add(SessionDB(session_id="session_1", sdk_version="0.41.0"))
+        source_request_id = await create_future(
+            session,
+            types.RequestType.CREATE_MODEL,
+            "model_1",
+            types.CreateModelInput(lora_config=lora_config, model_role="policy"),
+        )
+        session.add(
+            ModelDB(
+                model_id="model_1",
+                base_model="base",
+                lora_config=lora_config.model_dump(),
+                status="created",
+                request_id=source_request_id,
+                session_id="session_1",
+            )
+        )
+        await session.commit()
+
+    request = api.LoadWeightsRequest(session_id="session_1", model_seq_id=0, path="tinker://model_1/weights/step")
+    get_model = api.get_model
+
+    async def create_from_other_request(session, model_id):
+        # Runs after this request found no model: another request creates it and commits first.
+        monkeypatch.setattr(api, "get_model", get_model)
+        async with AsyncSession(engine) as other:
+            assert await api._create_model_for_load(other, request, "session_1:train:0", "model_1")
+            await other.commit()
+        return await get_model(session, model_id)
+
+    monkeypatch.setattr(api, "get_model", create_from_other_request)
+    async with AsyncSession(engine) as session:
+        assert not await api._create_model_for_load(session, request, "session_1:train:0", "model_1")
+        await session.commit()
+
+    async with AsyncSession(engine) as session:
+        models = (await session.exec(select(ModelDB).where(ModelDB.model_id == "session_1:train:0"))).all()
+        creates = (await session.exec(select(FutureDB).where(FutureDB.model_id == "session_1:train:0"))).all()
+    assert len(models) == 1
+    assert [future.request_type for future in creates] == [types.RequestType.CREATE_MODEL]
     await engine.dispose()

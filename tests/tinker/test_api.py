@@ -547,6 +547,71 @@ def test_unload_model(api_server):
         verify_training_client(training_client)
 
 
+def test_load_weights_creates_model_for_newer_sdks(service_client):
+    """tinker >= 0.41's create_training_client_from_state sends a single LoadWeightsRequest that
+    names a session and model_seq_id instead of a model_id. The server creates the model from the
+    checkpoint under the id the SDK derives, and a retry of the request returns the same load."""
+    training_client = service_client.create_lora_training_client(base_model=BASE_MODEL)
+    tokenizer = training_client.get_tokenizer()
+    data = [make_datum(tokenizer, "Hello", " world")]
+    training_client.forward_backward(data, "cross_entropy").result()
+    training_client.optim_step(types.AdamParams(learning_rate=1e-3)).result()
+    expected = training_client.forward(data, "cross_entropy").result()
+    path = training_client.save_state(name="created-by-load").result().path
+
+    holder = service_client.holder
+    session_id = holder.get_session_id()
+    model_seq_id = holder.get_training_client_id()
+    # The body tinker >= 0.41 sends; the installed SDK predates it, so post it directly.
+    body = {
+        "session_id": session_id,
+        "model_seq_id": model_seq_id,
+        "base_model": BASE_MODEL,
+        "user_metadata": None,
+        "path": path,
+        "optimizer": True,
+        "optimizer_config": None,
+        "weights_access_token": None,
+        "type": "load_weights",
+    }
+
+    async def load_with_retries():
+        async with tinker._client.AsyncTinker(
+            api_key=TINKER_API_KEY, base_url=f"http://0.0.0.0:{TEST_SERVER_PORT}/"
+        ) as client:
+
+            async def load():
+                return await client.post("/api/v1/load_weights", body=body, cast_to=types.UntypedAPIFuture)
+
+            # Two concurrent first requests and a later retry all return the same load.
+            futures = [*await asyncio.gather(load(), load()), await load()]
+            while True:
+                response = await client.futures.with_raw_response.retrieve(
+                    request=types.FutureRetrieveRequest(request_id=futures[0].request_id)
+                )
+                result = await response.json()
+                if result.get("type") != "try_again":
+                    return futures, result
+                await asyncio.sleep(0.1)
+
+    futures, result = asyncio.run(asyncio.wait_for(load_with_retries(), timeout=120))
+    assert len({future.request_id for future in futures}) == 1
+    assert result["type"] == "load_weights"
+
+    model_id = f"{session_id}:train:{model_seq_id}"
+    loaded = tinker.TrainingClient(holder, model_seq_id=model_seq_id, model_id=model_id)
+    assert loaded.get_info().model_data.model_name == BASE_MODEL
+    assert_loss_fn_outputs_equal(
+        loaded.forward(data, "cross_entropy").result().loss_fn_outputs, expected.loss_fn_outputs
+    )
+
+    # The checkpoint routes accept the derived model id.
+    loaded.save_state(name="after-load").result()
+    rest_client = service_client.create_rest_client()
+    checkpoints = rest_client.list_checkpoints(model_id).result().checkpoints
+    assert [checkpoint.checkpoint_id for checkpoint in checkpoints] == ["after-load"]
+
+
 def test_stale_session_cleanup(api_server_fast_cleanup):
     """Test that stale sessions are automatically cleaned up and models are unloaded.
 
