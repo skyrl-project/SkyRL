@@ -299,8 +299,12 @@ def _metrics(
             [o.reward for o in trained],
             trajectory_completion_times=None if any(t is None for t in times) else times,
         )
-        num_turns = sum(len(s.targets) for o in trained for s in o.samples)
-        metrics["generate/skycap/avg_num_turns"] = num_turns / len(trained)
+        # Turns per trial: the model replies on its paths (each sample's ``targets``). A context_length trial
+        # whose loss masks overlong filtering zeroed is still in ``trained``, so its replies count too.
+        num_turns = [sum(len(s.targets) for s in o.samples) for o in trained]
+        metrics["generate/skycap/avg_num_turns"] = sum(num_turns) / len(trained)
+        metrics["generate/skycap/max_num_turns"] = max(num_turns)
+        metrics["generate/skycap/min_num_turns"] = min(num_turns)
         metrics["generate/skycap/avg_num_paths"] = sum(len(o.samples) for o in trained) / len(trained)
         metrics["generate/skycap/trajectories_context_length_exceeded"] = sum(
             o.stop_reason == "context_length" for o in trained

@@ -330,6 +330,10 @@ async def test_final_keeps_one_row_per_trial_across_a_mixed_batch(skycap, trials
     # A summarizing trial trains only what follows the summary: the history before it is off the final path.
     summarized = [i for i, t in enumerate(out["trajectory_ids"]) if t.instance_id == "summarize"]
     assert all(decode(out["prompt_token_ids"][i]).startswith("usersummary") for i in summarized)
+    # Turns per trial: 2 for "discard" (its first and last replies) and "linear", 1 for "summarize".
+    metrics = out["rollout_metrics"]
+    assert metrics["generate/skycap/min_num_turns"] == 1 and metrics["generate/skycap/max_num_turns"] == 2
+    assert metrics["generate/skycap/avg_num_turns"] == pytest.approx(5 / 3)
 
 
 @pytest.mark.asyncio
