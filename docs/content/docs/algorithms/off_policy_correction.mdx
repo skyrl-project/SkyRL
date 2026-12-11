@@ -188,6 +188,24 @@ off_policy_correction:
 ```
 To enable TIS in SkyRL, set `tis_ratio_type` to either `token` or `sequence` to use a token-wise or sequence-wise correction term. If `tis_ratio_type` is `token`, `token_tis_ratio_clip_high` will be used for the clamping term $C$; if `sequence`, `sequence_tis_ratio_clip_high` will be used.
 
+## DPPO ratio cap
+The default loss, `dppo`, weights each token inside its trust region by $r = \pi_\theta / \mu$ against the rollout logprobs. The trust region bounds the probability difference $|\pi_\theta - \mu|$, not $r$, so a token the sampler rarely picks can keep a large weight: one sampled at 0.1% that the trainer now gives 5% stays inside a 0.2 TV region with $r = 50$. `dppo.ratio_cap` truncates that weight, in the form the reference implementations use:
+
+$$
+\mathcal{L} = -\,\textcolor{red}{\text{sg}\left[\min(r, c)\right]} \cdot M \cdot A \cdot \log \pi_\theta
+$$
+
+where $\text{sg}$ stops the gradient and $M$ is DPPO's trust-region mask. Below the cap the gradient equals the uncapped loss's.
+
+```yaml
+trainer:
+  algorithm:
+    dppo:
+      ratio_cap: null  # null: uncapped (default); e.g. 10.0
+```
+
+The default leaves the weight uncapped, as in the [DPPO paper](https://arxiv.org/abs/2602.04879)'s objective; its Section 5.4 reports that truncated importance sampling biases the update against low-probability tokens. Implementations that cap it read the cap from the actor's `clip_ratio_c`, which defaults to 3 in both verl's `dppo_tv` and `dppo_kl` losses and [Stable-RL](https://github.com/sail-sg/Stable-RL); verl's code recommends a large value, citing the same Section 5.4. The cap matters most when the sampler lags the trainer, as in fully async training. Score centering applies the same $\min(r, c)$ weight over the support. The metric `dppo/ratio_capped_frac` reports the fraction of loss tokens inside the trust region whose weight was capped.
+
 ## Sequence Masking
 [Liu et. al 2025](https://yingru.notion.site/When-Speed-Kills-Stability-Demystifying-RL-Collapse-from-the-Training-Inference-Mismatch-271211a558b7808d8b12d403fd15edda) propose masking out sequences with sequence-level importance sampling ratios outside a given range (also used by [Deepseek v3.2](https://arxiv.org/pdf/2512.02556) and Cognition's [SWE-Grep](https://cognition.ai/blog/swe-grep)) to maintain training stability and tolerance for off-policy updates.
 
@@ -281,7 +299,7 @@ Here $\pi^S_\theta$ and $\tilde q$ are the trainer and the sampler renormalized 
 | `reinforce` | $1$: plain score centering |
 | `rollout_is` | $r \cdot \mathbb{1}[1-\epsilon_l < r < 1+\epsilon_h]$ (masked IS) |
 | `cispo` with `cispo_anchor: rollout` | $\text{clamp}(r, 1-\epsilon_l, 1+\epsilon_h)$; truncated IS with `cispo_eps_clip_low: 1.0` |
-| `dppo` | $r$ inside DPPO's trust region, which depends on the advantage's sign |
+| `dppo` | $r$ inside DPPO's trust region, which depends on the advantage's sign; $\min(r, c)$ with `dppo.ratio_cap: c` |
 
 A loss weighted by $\pi_\theta / \pi_{\text{old}}$ (`regular`, `dual_clip`, `gspo`, `sapo`, `cispo` with `cispo_anchor: old`) does not qualify: $\pi_{\text{old}}$ comes from the trainer itself, so that ratio never sees the training-inference mismatch.
 
