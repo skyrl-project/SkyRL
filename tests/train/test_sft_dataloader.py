@@ -108,6 +108,21 @@ def _concat_dataset(*sizes: int):
     return ConcatSFTDataset(parts)
 
 
+def _concat_token_dataset(*source_specs: tuple[int, int]):
+    """ConcatSFTDataset of dict examples with fixed per-source token lengths.
+
+    Each ``(num_examples, seq_len)`` spec produces a ``TextDataset`` whose
+    examples carry ``input_ids`` of length ``seq_len`` and a ``source`` tag.
+    """
+    from skyrl.train.dataset.sft_dataset import ConcatSFTDataset, TextDataset
+
+    parts = []
+    for source_idx, (n, seq_len) in enumerate(source_specs):
+        examples = [{"input_ids": [1] * seq_len, "source": source_idx} for _ in range(n)]
+        parts.append(TextDataset(examples))
+    return ConcatSFTDataset(parts)
+
+
 def _make_trainer(**overrides) -> SFTTrainer:
     """Build a bare SFTTrainer (no setup/Ray/GPU) for dataloader-building tests.
 
@@ -718,3 +733,82 @@ class TestMultiDatasetMixing:
         trainer = _make_trainer(sampler="random", batch_size=20, seed=3, train_dataset_weights=[0.5, 0.5])
         frac = self._source0_fraction(trainer, data, boundary=20)
         assert 0.45 < frac < 0.55, frac
+
+
+class TestTokenLevelDataMixing:
+    """Token-level data mixing normalizes per-source sampling weights by mean
+    sequence length so expected token proportions match ``train_dataset_weights``."""
+
+    def test_concat_dataset_mean_tokens(self):
+        data = _concat_token_dataset((10, 16), (20, 160))
+        assert data.dataset_mean_tokens == pytest.approx([16.0, 160.0])
+
+    def test_rejects_nonpositive_mean_tokens(self):
+        data = _concat_token_dataset((10, 16), (10, 0))
+        trainer = _make_trainer(
+            sampler="random",
+            train_dataset_weights=[0.5, 0.5],
+            train_dataset_weight_unit="total_tokens",
+        )
+        with pytest.raises(ValueError, match="mean_tokens > 0"):
+            trainer.build_train_sampler(data)
+
+    def test_token_balanced_mixing_matches_target_token_ratio(self):
+        # Source 0: 50 examples of 10 tokens; Source 1: 50 examples of 100 tokens.
+        # With train_dataset_weight_unit="total_tokens" and weights=[0.5, 0.5],
+        # ~50% of drawn tokens should come from source 0 (~90.9% of drawn samples).
+        data = _concat_token_dataset((50, 10), (50, 100))
+        trainer = _make_trainer(
+            sampler="random",
+            batch_size=20,
+            seed=7,
+            train_dataset_weights=[0.5, 0.5],
+            train_dataset_weight_unit="total_tokens",
+        )
+        dl = trainer.build_train_dataloader(data)
+        tokens_by_source = [0, 0]
+        for _ in range(30):
+            for ex in _flatten(dl):
+                tokens_by_source[ex["source"]] += len(ex["input_ids"])
+        token_frac_0 = tokens_by_source[0] / sum(tokens_by_source)
+        assert 0.45 < token_frac_0 < 0.55, token_frac_0
+
+    def test_token_balanced_mixing_with_unequal_weights_and_sizes(self):
+        # Source 0: 20 examples of 20 tokens; Source 1: 180 examples of 100 tokens.
+        # Target token ratio 0.8 / 0.2.
+        data = _concat_token_dataset((20, 20), (180, 100))
+        trainer = _make_trainer(
+            sampler="random",
+            batch_size=20,
+            seed=11,
+            train_dataset_weights=[0.8, 0.2],
+            train_dataset_weight_unit="total_tokens",
+        )
+        dl = trainer.build_train_dataloader(data)
+        tokens_by_source = [0, 0]
+        for _ in range(25):
+            for ex in _flatten(dl):
+                tokens_by_source[ex["source"]] += len(ex["input_ids"])
+        token_frac_0 = tokens_by_source[0] / sum(tokens_by_source)
+        assert 0.75 < token_frac_0 < 0.85, token_frac_0
+
+    def test_token_balanced_sampler_resume_mid_epoch(self):
+        data = _concat_token_dataset((30, 10), (30, 100))
+        trainer = _make_trainer(
+            sampler="random",
+            batch_size=6,
+            seed=13,
+            train_dataset_weights=[0.5, 0.5],
+            train_dataset_weight_unit="total_tokens",
+        )
+        dl = trainer.build_train_dataloader(data)
+        it = iter(dl)
+        next(it)
+        next(it)
+        state = dl.state_dict()
+        rest_full = [b for b in it]
+
+        dl2 = trainer.build_train_dataloader(data)
+        dl2.load_state_dict(state)
+        rest_resumed = [b for b in dl2]
+        assert rest_full == rest_resumed
