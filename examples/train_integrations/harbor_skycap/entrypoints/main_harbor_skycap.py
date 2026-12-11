@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import ray
-import yaml
 from loguru import logger
 from skycap.exposure import load_exposure
 from skycap.paths import BUILTIN_RULES, load_rule
@@ -28,10 +27,9 @@ from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
 
 from ...harbor.entrypoints.main_harbor import (
-    HARBOR_DEFAULT_CONFIG,
     HarborExp,
     HarborSkyRLConfig,
-    _deep_merge,
+    load_harbor_trial_config,
 )
 from skyrl.integration.harbor_skycap.harbor_generator import HarborSkycapGenerator
 from skyrl.integration.harbor_skycap.record_index import RecordLog, SkycapRecordIndex
@@ -243,9 +241,7 @@ def skyrl_entrypoint(cfg):
 
 def main() -> None:
     cfg = HarborSkycapConfig.from_cli_overrides(sys.argv[1:])
-    with open(HARBOR_DEFAULT_CONFIG) as f:
-        defaults = yaml.safe_load(f)
-    cfg.harbor_trial_config = _deep_merge(defaults, cfg.harbor_trial_config)
+    cfg.harbor_trial_config = load_harbor_trial_config(cfg.harbor_trial_config)
     validate_cfg(cfg)
     _exposure(cfg)
     if cfg.trainer.algorithm.max_seq_len is None:
