@@ -3,6 +3,7 @@ server in token mode, which calls a mock SkyRL router."""
 
 import asyncio
 import re
+import resource
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -448,12 +449,13 @@ async def test_a_timeout_before_the_first_model_call_is_still_a_timeout(skycap, 
 
 
 @pytest.mark.asyncio
-async def test_an_agent_that_exits_on_skycaps_context_length_error_is_a_context_length_trial(
-    skycap, trials, generator
+@pytest.mark.parametrize("script", ["overflow", "overflow_in_process"], ids=["installed-agent", "in-process-agent"])
+async def test_an_agent_that_stops_on_skycaps_context_length_error_is_a_context_length_trial(
+    skycap, trials, generator, script
 ) -> None:
-    out = await generator(apply_overlong_filtering=True).generate(batch("overflow", "linear"), disable_tqdm=True)
+    out = await generator(apply_overlong_filtering=True).generate(batch(script, "linear"), disable_tqdm=True)
 
-    overflow = out["trajectory_ids"].index(TrajectoryID("overflow", 0))
+    overflow = out["trajectory_ids"].index(TrajectoryID(script, 0))
     # Not the verifier's reward: the agent stopped, it didn't finish.
     assert out["rewards"][overflow] == 0.0 and out["stop_reasons"][overflow] == "context_length"
     assert not any(out["loss_masks"][overflow])
@@ -634,6 +636,21 @@ def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch
     cfg.generator.chat_template_kwargs = {"reasoning_effort": 0.9}
     main_harbor_skycap.start_skycap(cfg, "http://router")
     assert [settings["chat_template_kwargs"] for settings in started] == [None, {"reasoning_effort": 0.9}]
+
+
+@pytest.mark.parametrize(
+    "soft, hard, raised_to",
+    [(1024, 524288, 524288), (524288, 524288, None), (1024, resource.RLIM_INFINITY, 1 << 20)],
+    ids=["below-hard", "at-hard", "unlimited-hard"],
+)
+def test_the_driver_raises_its_open_file_limit_for_the_trials(monkeypatch, soft, hard, raised_to) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+
+    calls = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (soft, hard))
+    monkeypatch.setattr(resource, "setrlimit", lambda _, limits: calls.append(limits))
+    main_harbor_skycap._raise_open_file_limit()
+    assert calls == ([] if raised_to is None else [(raised_to, hard)])
 
 
 def test_the_engine_rejects_support_that_does_not_cover_the_completion() -> None:

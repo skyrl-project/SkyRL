@@ -14,6 +14,7 @@ run inside their sandbox (mini-swe-agent, ...) reach it through
 
 import asyncio
 import os
+import resource
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -236,8 +237,25 @@ class HarborSkycapExp(HarborExp):
                 asyncio.run(self.generator.close())
 
 
+def _raise_open_file_limit() -> None:
+    """Raise this process's soft limit on open files to its hard limit.
+
+    The trials run in this process: each holds a connection to its sandbox and one per LLM call in flight, so a few
+    hundred concurrent trials exceed the usual soft limit of 1024 and fail with `[Errno 24] Too many open files`."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = hard if hard != resource.RLIM_INFINITY else 1 << 20
+    if soft >= target:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        logger.info(f"raised the open-file limit from {soft} to {target}")
+    except (ValueError, OSError) as exc:
+        logger.warning(f"could not raise the open-file limit from {soft}: {exc}")
+
+
 @ray.remote(num_cpus=1)
 def skyrl_entrypoint(cfg):
+    _raise_open_file_limit()
     HarborSkycapExp(cfg).run()
 
 
