@@ -1,6 +1,6 @@
 """CPU tests: callbacks fire end-to-end during RayPPOTrainer and FullyAsyncRayPPOTrainer training runs.
 
-Each run is 2 training steps (1 epoch over a 4-example dummy dataset, train_batch_size=2)
+The callback tests run 2 training steps (1 epoch over a 4-example dummy dataset, train_batch_size=2)
 with three callbacks registered:
   * RecorderCallback — snapshots every event for sequence + payload assertions.
   * ForceEvaluateAtStep — sets ``control.should_evaluate = True`` on the
@@ -17,6 +17,7 @@ uv run --isolated --extra dev pytest tests/train/test_rl_callbacks.py -v
 """
 
 import asyncio
+import itertools
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -179,36 +180,27 @@ def _build_test_cfg():
     return cfg
 
 
-# ---------------------------------------------------------------------------
-# Test
-# ---------------------------------------------------------------------------
-
-
-# TODO (sumanthrh): See if heavy mocking in this test can be reduced
+# TODO (sumanthrh): See if heavy mocking in this helper can be reduced
 # Currently there isn't a better option due to the number of worker-related training methods
-def test_callbacks_fire_during_rl_training(monkeypatch):
-    """A 2-step PPO run fires every relevant event, in order, with the right payloads."""
-    cfg = _build_test_cfg()
+def _build_mocked_trainer(cfg, monkeypatch, callbacks, train_examples: int = 4) -> RayPPOTrainer:
+    """Build a RayPPOTrainer whose generation and worker calls are mocked.
 
+    ``train()`` then only exercises the trainer's own orchestration. The default dataset has 4
+    examples, which is 2 batches per epoch.
+    """
     tokenizer = MagicMock()
     tokenizer.pad_token_id = 0
     tokenizer.eos_token_id = 2
-
-    tracker = MagicMock()
-
-    recorder = RecorderCallback()
-    force_eval = ForceEvaluateAtStep(step=1)
-    force_save = ForceSaveAtStep(step=2)
     trainer = RayPPOTrainer(
         cfg=cfg,
-        tracker=tracker,
+        tracker=MagicMock(),
         tokenizer=tokenizer,
-        # train_batch_size=2 (from example_dummy_config) -> 4 examples gives 2 batches = 2 steps.
-        train_dataset=DummyDataset(size=4),
+        # train_batch_size=2 (from example_dummy_config) -> 4 examples gives 2 batches per epoch.
+        train_dataset=DummyDataset(size=train_examples),
         eval_dataset=DummyDataset(size=2),
         inference_engine_client=None,
         generator=MagicMock(),
-        callbacks=[recorder, force_eval, force_save],
+        callbacks=callbacks,
     )
 
     # Replace dispatch (normally built by build_models). The loop awaits
@@ -235,16 +227,11 @@ def test_callbacks_fire_during_rl_training(monkeypatch):
         ),
     )
     monkeypatch.setattr(trainer, "eval", AsyncMock(return_value={"eval/score": 0.5}))
-
     monkeypatch.setattr(trainer, "postprocess_generator_output", lambda gen_out, uids: (gen_out, uids))
     monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_args, **_kw: _stub_training_input())
     monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda batch: batch)
     monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda batch: batch)
     monkeypatch.setattr(trainer, "train_critic_and_policy", lambda batch: {"policy_loss": 0.42})
-
-    # Stub save_checkpoints so the callback-driven save doesn't touch disk.
-    # on_save still receives the fake path the stub returns.
-    monkeypatch.setattr(trainer, "save_checkpoints", lambda: _FAKE_CKPT_PATH)
 
     # prepare_generator_input has a heavy signature; bypass it via a
     # module-level patch so the trainer's call site gets back something
@@ -253,6 +240,26 @@ def test_callbacks_fire_during_rl_training(monkeypatch):
         "skyrl.train.trainer.prepare_generator_input",
         lambda *_args, **_kw: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
     )
+    return trainer
+
+
+# ---------------------------------------------------------------------------
+# Test
+# ---------------------------------------------------------------------------
+
+
+def test_callbacks_fire_during_rl_training(monkeypatch):
+    """A 2-step PPO run fires every relevant event, in order, with the right payloads."""
+    cfg = _build_test_cfg()
+
+    recorder = RecorderCallback()
+    force_eval = ForceEvaluateAtStep(step=1)
+    force_save = ForceSaveAtStep(step=2)
+    trainer = _build_mocked_trainer(cfg, monkeypatch, [recorder, force_eval, force_save])
+
+    # Stub save_checkpoints so the callback-driven save doesn't touch disk.
+    # on_save still receives the fake path the stub returns.
+    monkeypatch.setattr(trainer, "save_checkpoints", lambda: _FAKE_CKPT_PATH)
 
     # Enable the resume branch and stamp a "load_checkpoints" marker into
     # recorder.events so the event-order assertion below proves on_train_start
@@ -359,47 +366,13 @@ def test_step_in_flight_at_epoch_boundary_is_abandoned_cleanly(monkeypatch):
     cfg.trainer.algorithm.dynamic_sampling.type = "filter"
     cfg.generator.inference_engine.enable_ray_prometheus_stats = True
 
-    tokenizer = MagicMock()
-    tokenizer.pad_token_id = 0
-    tokenizer.eos_token_id = 2
-
     recorder = RecorderCallback()
-    trainer = RayPPOTrainer(
-        cfg=cfg,
-        tracker=MagicMock(),
-        tokenizer=tokenizer,
-        train_dataset=DummyDataset(size=4),
-        eval_dataset=DummyDataset(size=2),
-        inference_engine_client=None,
-        generator=MagicMock(),
-        callbacks=[recorder],
-    )
-
-    dispatch_mock = MagicMock()
-    dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
-    dispatch_mock.get_lcm_dp_size = MagicMock(return_value=1)
-    trainer.dispatch = dispatch_mock
+    trainer = _build_mocked_trainer(cfg, monkeypatch, [recorder])
 
     # Real scraper (so its start/pause/resume/stop guards are exercised), but with
     # the Ray/Prometheus read stubbed out. A None snapshot makes stop() return {}.
     assert trainer._vllm_metrics_scraper is not None
     monkeypatch.setattr(trainer._vllm_metrics_scraper, "_read_snapshot", AsyncMock(return_value=None))
-
-    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
-    monkeypatch.setattr(
-        trainer,
-        "generate",
-        AsyncMock(return_value={"rollout_metrics": None, "response_ids": [[1]], "rewards": [0.0]}),
-    )
-    monkeypatch.setattr(trainer, "postprocess_generator_output", lambda gen_out, uids: (gen_out, uids))
-    monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_args, **_kw: _stub_training_input())
-    monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda batch: batch)
-    monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda batch: batch)
-    monkeypatch.setattr(trainer, "train_critic_and_policy", lambda batch: {"policy_loss": 0.42})
-    monkeypatch.setattr(
-        "skyrl.train.trainer.prepare_generator_input",
-        lambda *_args, **_kw: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
-    )
 
     # Resample on the 2nd batch -- the last one of epoch 0 -- so the step spans the
     # epoch boundary. Every other batch completes its step normally.
@@ -431,6 +404,87 @@ def test_step_in_flight_at_epoch_boundary_is_abandoned_cleanly(monkeypatch):
     assert trainer.dynamic_sampling_state is None
     assert not trainer.all_metrics
     assert not trainer.all_timings
+
+
+@pytest.mark.parametrize(
+    ("batches_per_step", "relaunch_step", "checkpoint_has_epoch"),
+    [
+        pytest.param(1, 1, True, id="mid-epoch"),
+        pytest.param(1, 2, True, id="epoch-end"),
+        pytest.param(1, 4, True, id="last-epoch-end"),
+        pytest.param(1, 2, False, id="epoch-end-checkpoint-without-epoch"),
+        pytest.param(2, 2, True, id="dynamic-sampling-epoch-end"),
+        pytest.param(2, 3, True, id="dynamic-sampling-mid-epoch"),
+    ],
+)
+def test_relaunch_from_checkpoint_trains_the_remaining_steps(
+    monkeypatch, tmp_path, batches_per_step, relaunch_step, checkpoint_has_epoch
+):
+    """A run relaunched from a checkpoint trains the steps that were left.
+
+    They run under the epoch numbers of the uninterrupted run, and the evaluation due at the last
+    step runs. 3 epochs of 2 steps. The checkpoints of steps 2 and 4 are saved on the last batch
+    of an epoch, so the dataloader state in them has no batches left. With dynamic sampling a
+    step uses 2 batches, so the step count no longer gives the epoch. Checkpoints written before
+    the epoch was saved in ``trainer_state.pt`` take it from the step count.
+    """
+    batches_per_epoch = 2 * batches_per_step
+
+    def run(resume_from=None):
+        cfg = _build_test_cfg()
+        cfg.trainer.epochs = 3
+        cfg.trainer.eval_interval = 6
+        cfg.trainer.ckpt_interval = 1
+        cfg.trainer.ckpt_path = str(tmp_path / ("first" if resume_from is None else "relaunch"))
+        if resume_from is not None:
+            cfg.trainer.resume_mode = "from_path"
+            cfg.trainer.resume_path = str(tmp_path / "first" / f"global_step_{resume_from}")
+        if batches_per_step > 1:
+            cfg.trainer.algorithm.dynamic_sampling.type = "filter"
+        recorder, trained_prompts = RecorderCallback(), []
+        # save_checkpoints and load_checkpoints stay real: data.pt and trainer_state.pt go through disk.
+        trainer = _build_mocked_trainer(cfg, monkeypatch, [recorder], train_examples=2 * batches_per_epoch)
+        # Removing old checkpoints runs a Ray task on every worker node.
+        monkeypatch.setattr(trainer, "_cleanup_old_checkpoints", lambda: None)
+
+        def _record_prompts(rand_prompts, *_args, **_kw):
+            trained_prompts.append(sorted(prompt[0]["content"] for prompt, _ in rand_prompts))
+            return {"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]
+
+        monkeypatch.setattr("skyrl.train.trainer.prepare_generator_input", _record_prompts)
+
+        # Dynamic sampling keeps sampling until a step has used `batches_per_step` batches.
+        def _keep_sampling(generator_output, uids):
+            keep_sampling = len(trained_prompts) % batches_per_step != 0
+            trainer.dynamic_sampling_state = {"sample_batch_count": 1} if keep_sampling else None
+            return generator_output, uids, keep_sampling
+
+        monkeypatch.setattr(trainer, "handle_dynamic_sampling", _keep_sampling)
+        asyncio.run(trainer.train())
+        steps = [(snap["global_step"], snap["epoch"]) for name, snap in recorder.events if name == "on_step_end"]
+        evals = [snap["global_step"] for name, snap in recorder.events if name == "on_eval_end"]
+        epoch_starts = [snap["epoch"] for name, snap in recorder.events if name == "on_epoch_start"]
+        return steps, evals, epoch_starts, trained_prompts
+
+    full_steps, _, _, full_prompts = run()
+    assert full_steps == [(1, 0), (2, 0), (3, 1), (4, 1), (5, 2), (6, 2)]
+
+    if not checkpoint_has_epoch:
+        trainer_state_path = tmp_path / "first" / f"global_step_{relaunch_step}" / "trainer_state.pt"
+        trainer_state = torch.load(trainer_state_path, weights_only=False)
+        del trainer_state["train_dataloader_epoch"]
+        torch.save(trainer_state, trainer_state_path)
+
+    steps, evals, epoch_starts, prompts = run(resume_from=relaunch_step)
+    assert steps == full_steps[relaunch_step:]
+    assert evals == [6]
+    assert epoch_starts == sorted({epoch for _, epoch in steps})
+    # Every epoch trains each prompt once, counting the batches from before the relaunch.
+    trained = full_prompts[: relaunch_step * batches_per_step] + prompts
+    all_prompts = [f"q{i}" for i in range(2 * batches_per_epoch)]
+    for epoch in range(3):
+        epoch_batches = trained[batches_per_epoch * epoch : batches_per_epoch * (epoch + 1)]
+        assert sorted(itertools.chain.from_iterable(epoch_batches)) == all_prompts
 
 
 def test_callbacks_fire_during_fully_async_training(monkeypatch):
