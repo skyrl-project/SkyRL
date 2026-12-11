@@ -95,9 +95,10 @@ class SkycapConfig:
     """Renderers (tokenizer copies) each server renders prompts with in parallel."""
     use_raw_content: bool = True
     """Answer with the completion's own text as ``content``, a thinking model's reasoning inline, as
-    SkyRL's vLLM does (it runs no reasoning parser). Terminus-2 replays ``content``, and LiteLLM's
-    ``hosted_vllm/`` provider strips ``reasoning_content`` from what it sends back; with parsed
-    replies every replayed turn would lose its reasoning, edit history and fork the graph."""
+    SkyRL's vLLM does (it runs no reasoning parser). For a harness that replays ``content`` alone, as
+    Terminus-2 does by default: with parsed replies its replayed turns would lose their reasoning, edit
+    history and fork the graph. ``false`` answers with parsed replies (``reasoning_content``,
+    ``tool_calls``), for a harness that sends those fields back with each turn."""
     train_paths: str = "all"
     """Which captured paths train (skycap's path rule). ``all``: every root-to-leaf path of a rollout's graph,
     each sampled message trained once, so a reply the harness discarded and asked again for trains with the
