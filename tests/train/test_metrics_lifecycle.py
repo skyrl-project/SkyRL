@@ -162,6 +162,7 @@ def test_resume_guard_distinguishes_missing_latest_from_loaded_step_zero(tmp_pat
     trainer.cfg.trainer.ckpt_path = str(tmp_path)
     trainer.cfg.trainer.critic.model.path = ""
     trainer._resumed_from_checkpoint = False
+    trainer.adapo_controller = None
     trainer.dispatch = Mock()
     if checkpoint_exists:
         checkpoint = tmp_path / "global_step_0"
