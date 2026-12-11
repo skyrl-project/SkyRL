@@ -1232,9 +1232,14 @@ class RayPPOTrainer:
             advantages = last_step_advantages[traj_ids] * response_mask_float
             returns = last_step_returns[traj_ids] * response_mask_float
         else:
+            # Exclude the rows appended by `pad_training_input_batch`: they copy row 0 (including its
+            # response mask), so batch-level estimators (GAE, REINFORCE++) would otherwise count row 0
+            # several times in their whitening statistics.
+            real_sample_mask = data.real_sample_mask.to(device=data["response_mask"].device)
+            response_mask = data["response_mask"] * real_sample_mask[:, None].to(data["response_mask"].dtype)
             advantages, returns = ppo_utils.compute_advantages_and_returns(
                 token_level_rewards=token_level_rewards,
-                response_mask=data["response_mask"],
+                response_mask=response_mask,
                 index=data.metadata["uids"],
                 adv_estimator=self.cfg.trainer.algorithm.advantage_estimator,
                 config=self.cfg.trainer.algorithm,
@@ -1492,12 +1497,17 @@ class RayPPOTrainer:
         rewards = rewards - kl * max(0, kl_loss_coef)
         data["rewards"] = rewards
 
-        avg_kl: float = kl_mean.mean().item()
-        avg_kl_max: float = kl_max.mean().item()
+        # Rows appended by `pad_training_input_batch` carry no loss tokens; counting them would
+        # pull the KL statistics (and the adaptive controller fed from them) towards zero.
+        real_sample_mask = data.real_sample_mask.to(device=kl_mean.device, dtype=torch.bool)
+        num_real_samples = int(real_sample_mask.sum().item())
+        avg_kl: float = masked_mean(kl_mean, real_sample_mask.to(kl_mean.dtype)).item()
+        avg_kl_max: float = masked_mean(kl_max, real_sample_mask.to(kl_max.dtype)).item()
 
         # update the kl controller
         if self.reward_kl_controller is not None:
-            self.reward_kl_controller.update(current=avg_kl, n_steps=kl.shape[0])  # n_steps is just the batch size
+            # n_steps is the number of real samples in the batch
+            self.reward_kl_controller.update(current=avg_kl, n_steps=num_real_samples)
         if "metrics" not in data.metadata:
             data.metadata["metrics"] = {}
 

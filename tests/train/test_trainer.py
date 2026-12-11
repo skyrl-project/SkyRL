@@ -18,6 +18,7 @@ from skyrl.backends.skyrl_train.training_batch import (
 from skyrl.backends.skyrl_train.utils.loss_normalization import (
     MinibatchLossNormalization,
 )
+from skyrl.backends.skyrl_train.utils.ppo_utils import get_kl_controller
 from skyrl.backends.skyrl_train.workers.worker import CriticWorkerBase, PolicyWorkerBase
 from skyrl.backends.skyrl_train.workers.worker_utils import BatchIterator
 from skyrl.train.config import SkyRLTrainConfig
@@ -205,6 +206,96 @@ def test_calc_advantages_and_returns(mock_compute_adv_and_ret, dummy_config):
     assert metrics["avg_advantages"] == approx(
         torch.masked_select(mock_advantages, data["response_mask"].bool()).mean().item(), rel=1e-5
     )
+
+
+def _make_padding_test_batch() -> TrainingInputBatch:
+    """Three real rows (two prompts) with distinct rewards and values, before DP padding."""
+    response_mask = torch.tensor([[0, 1, 1, 1], [1, 1, 1, 1], [0, 0, 1, 1]], dtype=torch.int32)
+    rewards = torch.zeros(3, 4)
+    rewards[0, -1] = 3.0
+    rewards[1, -1] = -1.0
+    rewards[2, -1] = 0.5
+    data = TrainingInputBatch(
+        {
+            "sequences": torch.arange(18, dtype=torch.long).reshape(3, 6),
+            "attention_mask": torch.ones(3, 6, dtype=torch.int32),
+            "loss_mask": response_mask.clone(),
+            "response_mask": response_mask,
+            "rewards": rewards,
+            "values": torch.tensor([[0.0, 0.5, 1.5, 2.0], [0.3, -0.4, 0.2, 0.1], [0.0, 0.0, -1.0, 0.7]]),
+            "base_action_log_probs": torch.log(torch.full((3, 4), 0.25)),
+            "action_log_probs": torch.log(
+                torch.tensor([[0.25, 0.9, 0.1, 0.5], [0.3, 0.2, 0.25, 0.4], [0.25, 0.25, 0.6, 0.05]])
+            ),
+        },
+    )
+    data.metadata = {
+        "uids": ["p0", "p0", "p1"],
+        "response_length": 4,
+        "avg_response_length": 3.0,
+    }
+    return data
+
+
+@pytest.mark.parametrize("estimator", ["gae", "reinforce++"])
+def test_calc_advantages_and_returns_ignores_dp_padding_rows(dummy_config, estimator):
+    """Rows appended by `pad_training_input_batch` copy row 0, including its response mask.
+
+    Batch-level estimators whiten over every masked token, so the padding rows must not count;
+    otherwise the real rows' advantages depend on how many padding rows the DP size required.
+    """
+    dummy_config.trainer.algorithm.advantage_estimator = estimator
+    dummy_config.trainer.algorithm.gamma = 1.0
+    dummy_config.trainer.algorithm.lambd = 0.95
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=DummyDataset(),
+        inference_engine_client=None,
+        generator=dummy_generator,
+    )
+
+    unpadded = trainer.compute_advantages_and_returns(_make_padding_test_batch())
+    padded = trainer.compute_advantages_and_returns(pad_training_input_batch(_make_padding_test_batch(), 3))
+
+    assert padded["advantages"].shape[0] == 6
+    torch.testing.assert_close(padded["advantages"][:3], unpadded["advantages"])
+    torch.testing.assert_close(padded["returns"][:3], unpadded["returns"])
+    assert padded.metadata["metrics"]["avg_advantages"] == approx(unpadded.metadata["metrics"]["avg_advantages"])
+
+
+def test_apply_reward_kl_penalty_ignores_dp_padding_rows(dummy_config):
+    """Padding rows have no loss tokens, so their KL is zero; they must not dilute the KL
+    statistics or the adaptive KL controller's update."""
+    dummy_config.trainer.algorithm.use_kl_in_reward = True
+    dummy_config.trainer.algorithm.kl_ctrl.type = "adaptive"
+    dummy_config.trainer.algorithm.kl_ctrl.kl_target = 0.01
+    dummy_config.trainer.algorithm.kl_ctrl.horizon = 10
+
+    def run(pad_size: int):
+        trainer = RayPPOTrainer(
+            cfg=dummy_config,
+            tracker=None,
+            tokenizer=None,
+            train_dataset=DummyDataset(),
+            eval_dataset=DummyDataset(),
+            inference_engine_client=None,
+            generator=dummy_generator,
+        )
+        trainer.reward_kl_controller = get_kl_controller(dummy_config.trainer.algorithm)
+        data = pad_training_input_batch(_make_padding_test_batch(), pad_size)
+        data = trainer.apply_reward_kl_penalty(data)
+        return data, trainer.reward_kl_controller.value
+
+    unpadded, unpadded_coef = run(0)
+    padded, padded_coef = run(3)
+
+    for key in ("avg_kl", "avg_kl_max"):
+        assert padded.metadata["metrics"][key] == approx(unpadded.metadata["metrics"][key])
+    assert padded_coef == approx(unpadded_coef)
+    torch.testing.assert_close(padded["rewards"][:3], unpadded["rewards"])
 
 
 def test_calc_advantages_and_returns_step_wise_broadcast(dummy_config):
