@@ -54,19 +54,51 @@ def test_failed_trials_mask_themselves_or_their_instance(stop_reasons, fraction,
     }
 
 
+@pytest.mark.parametrize("stop_reasons", [["agent_timeout"] * 2 + ["complete"] * 2, ["error", "agent_timeout"]])
+def test_in_eval_each_failed_trial_is_masked_by_itself(stop_reasons) -> None:
+    trials = [("a", stop_reason) for stop_reason in stop_reasons] + [("b", "complete")]
+
+    masked, counts = mask_failed_trials(trials, 0.25, mask_groups=False)
+
+    timeouts = stop_reasons.count("agent_timeout")
+    assert masked == [stop_reason in ("agent_timeout", "error") for stop_reason in stop_reasons] + [False]
+    assert counts == {
+        "num_timeout_trajectories": timeouts,
+        "num_error_trajectories": stop_reasons.count("error"),
+        "num_masked_instances": 0,
+        "num_instance_with_timeouts_unmasked": 1,
+        "num_traj_masked_individually": timeouts,
+    }
+
+
 @pytest.mark.parametrize(
-    "fraction, rewards, loss_masks", [(0.25, [0.0, 0.0], [[0], [0]]), (1.0, [0.0, 1.0], [[0], [1]])]
+    "fraction, mask_groups, rewards, loss_masks, stop_reasons",
+    [
+        (0.25, True, [0.0, 0.0], [[0], [0]], ["error", "error"]),
+        (1.0, True, [0.0, 1.0], [[0], [1]], ["error", "complete"]),
+        # Eval: the timeout scores 0 alone, though 1 of 2 reaches the fraction.
+        (0.25, False, [0.0, 1.0], [[0], [1]], ["agent_timeout", "complete"]),
+    ],
+    ids=["training-share-reached", "training-share-not-reached", "eval"],
 )
-def test_the_plain_harbor_generator_masks_a_lone_timeout_by_itself(fraction, rewards, loss_masks) -> None:
+def test_the_plain_harbor_generator_masks_a_lone_timeout_by_itself(
+    fraction, mask_groups, rewards, loss_masks, stop_reasons
+) -> None:
     turn = [{"prompt_token_ids": [[1, 2]], "completion_token_ids": [[3]], "logprobs": [[-0.5]]}]
     timed_out = HarborTrajectoryOutput(trajectory_id=TrajectoryID("a", 0), stop_reason="agent_timeout")
-    passed = HarborTrajectoryOutput(trajectory_id=TrajectoryID("a", 1), rollout_details=turn, reward=1.0)
+    passed = HarborTrajectoryOutput(
+        trajectory_id=TrajectoryID("a", 1), rollout_details=turn, reward=1.0, stop_reason="complete"
+    )
 
     out = build_step_wise_generator_output(
-        [timed_out, passed], overlong_filtering=False, timeout_mask_instance_fraction=fraction
+        [timed_out, passed],
+        overlong_filtering=False,
+        timeout_mask_instance_fraction=fraction,
+        mask_groups=mask_groups,
     )
 
     assert out["rewards"] == rewards and out["loss_masks"] == loss_masks
+    assert out["stop_reasons"] == stop_reasons
 
 
 def test_the_harbor_generator_config_still_fills_the_generator_defaults() -> None:
