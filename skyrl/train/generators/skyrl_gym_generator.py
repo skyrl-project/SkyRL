@@ -1341,8 +1341,10 @@ class SkyRLGymGenerator(GeneratorInterface):
 
         Returns:
             AgentLoopState: Updated agent loop state with appended turn IDs, loss mask, and logprobs.
-                The EOS token is removed from response tokens (if present) since we are continuing
-                the current assistant message. Observations are encoded directly without chat template formatting.
+                An intermediate EOS token is removed from response tokens (if present) since we are
+                continuing the current assistant message; a sampled EOS on the final turn is kept
+                together with its logprob. Observations are encoded directly without chat template
+                formatting.
         """
         agent_loop_state.chat_history = self._update_chat_history(
             agent_loop_state.chat_history, turn_output.output, turn_output.new_obs
@@ -1350,9 +1352,13 @@ class SkyRLGymGenerator(GeneratorInterface):
 
         obs_ids_to_add = turn_output.obs_ids
 
-        # Remove EOS token from response tokens since we are continuing the current assistant message
+        # Remove the EOS token from response tokens only while the current assistant message
+        # continues. A sampled EOS on the final turn is a real action, so keep it together with
+        # its logprob instead of letting finalization re-append an EOS with logprob 0.0.
         new_resp_tokens = turn_output.output_ids.copy()
-        dropped_eos = bool(new_resp_tokens) and new_resp_tokens[-1] == self.tokenizer.eos_token_id
+        dropped_eos = (
+            not agent_loop_state.done and bool(new_resp_tokens) and new_resp_tokens[-1] == self.tokenizer.eos_token_id
+        )
         if dropped_eos:
             new_resp_tokens = new_resp_tokens[:-1]
         # Keep the sliced EOS token's support row so the trajectory's re-appended EOS can carry it.
