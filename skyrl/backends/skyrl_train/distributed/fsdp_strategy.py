@@ -5,8 +5,10 @@ import os
 import random
 import shutil
 import tempfile
+import time
+import uuid
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import List, Optional, Union
 
 import numpy as np
@@ -17,6 +19,7 @@ from loguru import logger
 from packaging import version
 from torch import distributed as dist
 from torch import optim
+from transformers.dynamic_module_utils import custom_object_save
 from transformers.trainer import get_scheduler
 
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
@@ -29,10 +32,12 @@ from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     fsdp2_get_full_state_dict,
     fsdp2_get_full_state_dict_in_dtype,
     fsdp2_load_full_state_dict,
+    get_hf_export_keys,
     load_fsdp2_model_to_gpu,
     load_fsdp_optimizer,
     offload_fsdp2_model_to_cpu,
     offload_fsdp_optimizer,
+    save_fsdp2_hf_shards,
 )
 from skyrl.backends.skyrl_train.distributed.strategy import DistributedStrategy
 from skyrl.backends.skyrl_train.distributed.utils import ModelOrModelOptimPair
@@ -96,6 +101,9 @@ class FSDPStrategy(DistributedStrategy):
         self.is_lora = self.model_config.lora.rank > 0 if self.model_config is not None else False
 
         self.time_steps = defaultdict(int)
+
+        # Pinned host buffer for the distributed HF export; see _get_hf_export_staging_buffer.
+        self._hf_export_staging_buffer: Optional[torch.Tensor] = None
 
     def set_seed(self, seed: int) -> None:
         random.seed(seed)
@@ -564,7 +572,14 @@ class FSDPStrategy(DistributedStrategy):
         export_dtype: Optional[torch.dtype] = None,
         **kwargs,
     ) -> None:
-        """Save model in HuggingFace safetensors format using FSDP's full state dict gathering"""
+        """Save model in HuggingFace safetensors format.
+
+        By default rank 0 gathers the full state dict and calls ``save_pretrained``. With
+        ``fsdp_config.hf_export_config.distributed_save``, every rank writes one safetensors shard
+        (``save_fsdp2_hf_shards``) when the model qualifies and all ranks can see the export
+        directory; rank 0 still writes the config, tokenizer and processor. If ``export_dtype`` is
+        set, floating-point weights are cast to it on the GPU on either path.
+        """
 
         # Step 1: Create output directory (rank 0 only)
         if self.is_rank_0():
@@ -579,19 +594,37 @@ class FSDPStrategy(DistributedStrategy):
         if not hasattr(model_to_save, "config") or not hasattr(model_to_save, "save_pretrained"):
             raise ValueError("Model must be a HuggingFace model with config and save_pretrained method")
 
-        # Step 3: Collect full state dict on rank 0 only
-        if export_dtype is None:
-            output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
-        else:
-            # Cast on the GPU before the copy to CPU, so a bf16 export moves half the bytes of fp32.
-            output_state_dict = fsdp2_get_full_state_dict_in_dtype(fsdp_model, export_dtype)
+        export_keys = self._distributed_hf_export_keys(model_to_save, kwargs)
 
-        # Step 4: Save on rank 0 only
-        if self.is_rank_0():
-            with self._atomic_local_export_dir(output_dir) as work_dir:
-                # Save the model in HuggingFace format using safetensors
-                model_to_save.save_pretrained(work_dir, state_dict=output_state_dict, safe_serialization=True, **kwargs)
+        with self._atomic_local_export_dir(output_dir) if self.is_rank_0() else nullcontext() as work_dir:
+            if export_keys is not None:
+                shared_work_dir = self._share_export_dir(work_dir)
+                if shared_work_dir is None:
+                    export_keys = None
+                    self.print(
+                        "[rank-0]: Falling back to rank-0 save_pretrained for the HF export: not every rank can "
+                        f"see the export staging directory {work_dir}"
+                    )
 
+            if export_keys is not None:
+                # Step 3a: Every rank writes its own shard
+                self._save_hf_weights_distributed(fsdp_model, model_to_save, export_keys, shared_work_dir, export_dtype)
+            else:
+                # Step 3b: Collect full state dict on rank 0 only and save it from there
+                if export_dtype is None:
+                    output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
+                else:
+                    # Cast on the GPU before the copy to CPU, so a bf16 export moves half the bytes of fp32.
+                    output_state_dict = fsdp2_get_full_state_dict_in_dtype(fsdp_model, export_dtype)
+                if self.is_rank_0():
+                    # Save the model in HuggingFace format using safetensors
+                    model_to_save.save_pretrained(
+                        work_dir, state_dict=output_state_dict, safe_serialization=True, **kwargs
+                    )
+                del output_state_dict
+
+            # Step 4: Save config, tokenizer and processor on rank 0 only
+            if self.is_rank_0():
                 # Fix and save the config
                 config_to_save = self.config_with_export_dtype(
                     self._fix_fsdp_config(model_to_save.config), export_dtype
@@ -612,9 +645,97 @@ class FSDPStrategy(DistributedStrategy):
                 except Exception as e:
                     logger.warning(f"Could not save processor for '{model_to_save.config.name_or_path}'. Error: {e}")
 
+        if self.is_rank_0():
             self.print(f"[rank-0]: Successfully saved model to {output_dir}")
 
         dist.barrier()
+
+    def _distributed_hf_export_keys(
+        self, model_to_save: nn.Module, save_pretrained_kwargs: dict
+    ) -> Optional[List[str]]:
+        """Keys for ``save_fsdp2_hf_shards``, or None to export with rank-0 ``save_pretrained``."""
+        if not self.fsdp_config.hf_export_config.distributed_save:
+            return None
+        if save_pretrained_kwargs:
+            reason = f"save_pretrained arguments {sorted(save_pretrained_kwargs)} were passed"
+        elif self.is_lora or hasattr(model_to_save, "peft_config"):
+            reason = "LoRA exports are written by PEFT's save_pretrained"
+        elif self.fsdp_config.cpu_offload:
+            reason = "fsdp_config.cpu_offload=True keeps the sharded parameters on CPU"
+        else:
+            keys, reason = get_hf_export_keys(model_to_save)
+            if keys is not None:
+                return keys
+        self.print(f"[rank-0]: Falling back to rank-0 save_pretrained for the HF export: {reason}")
+        return None
+
+    def _share_export_dir(self, work_dir: Optional[str]) -> Optional[str]:
+        """Broadcast rank 0's export staging dir; return it on every rank if every rank can see it, else None."""
+        probe = None
+        if self.is_rank_0():
+            probe = os.path.join(work_dir, f".skyrl-export-probe-{uuid.uuid4().hex}")
+            open(probe, "w").close()
+        paths = [work_dir, probe]
+        dist.broadcast_object_list(paths, src=0)
+        work_dir, probe = paths
+        visible = torch.tensor([int(os.path.isfile(probe))], device=torch.cuda.current_device())
+        dist.all_reduce(visible, op=dist.ReduceOp.MIN)
+        all_visible = bool(visible.item())
+        if self.is_rank_0():
+            os.remove(probe)
+        return work_dir if all_visible else None
+
+    def _save_hf_weights_distributed(
+        self,
+        fsdp_model: nn.Module,
+        model_to_save: nn.Module,
+        export_keys: List[str],
+        work_dir: str,
+        export_dtype: Optional[torch.dtype],
+    ) -> None:
+        """Write the weights from every rank, then the index and the non-config files ``save_pretrained`` writes."""
+        start = time.perf_counter()
+        weight_map, total_size = save_fsdp2_hf_shards(
+            fsdp_model, export_keys, work_dir, self._get_hf_export_staging_buffer(), export_dtype=export_dtype
+        )
+        if not self.is_rank_0():
+            return
+        index = {
+            "metadata": {"total_parameters": model_to_save.num_parameters(), "total_size": total_size},
+            "weight_map": weight_map,
+        }
+        with open(os.path.join(work_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+            f.write(json.dumps(index, indent=2, sort_keys=True) + "\n")
+
+        # Same config updates and extra files as save_pretrained; config.json itself is written by the
+        # caller, which applies export_dtype to a copy of the config.
+        model_to_save.config.dtype = str(model_to_save.dtype).split(".")[1]
+        model_to_save.config.architectures = [model_to_save.__class__.__name__.removeprefix("FSDP")]
+        if model_to_save.is_remote_code():
+            custom_object_save(model_to_save, work_dir, config=model_to_save.config)
+        if model_to_save.can_generate():
+            model_to_save.generation_config.save_pretrained(work_dir)
+
+        elapsed = time.perf_counter() - start
+        self.print(
+            f"[rank-0]: Wrote {total_size / 1e9:.2f} GB of HF weights from {dist.get_world_size()} ranks "
+            f"in {elapsed:.1f}s ({total_size / 1e9 / elapsed:.2f} GB/s)"
+        )
+
+    def _get_hf_export_staging_buffer(self) -> torch.Tensor:
+        """Pinned host buffer for the distributed HF export, allocated once and reused across exports."""
+        nbytes = self.fsdp_config.hf_export_config.staging_buffer_mb * 1024**2
+        if self._hf_export_staging_buffer is None or self._hf_export_staging_buffer.numel() != nbytes:
+            self._hf_export_staging_buffer = None
+            start = time.perf_counter()
+            self._hf_export_staging_buffer = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+            world_size = dist.get_world_size()
+            self.print(
+                f"[rank-0]: Allocated {nbytes / 1024**2:.0f} MiB of pinned host memory per rank "
+                f"({nbytes * world_size / 1024**3:.1f} GiB across {world_size} ranks) for HF export staging "
+                f"in {time.perf_counter() - start:.1f}s; kept for later exports"
+            )
+        return self._hf_export_staging_buffer
 
     @contextmanager
     def _atomic_local_export_dir(self, output_dir: str):

@@ -15,8 +15,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
+import queue
+import struct
+import threading
 from collections import OrderedDict
-from typing import Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -238,6 +243,240 @@ def fsdp2_get_full_state_dict_in_dtype(model: torch.nn.Module, dtype: torch.dtyp
             state_dict[name] = full.cpu()
         del full
     return state_dict
+
+
+# torch dtype -> safetensors dtype tag, for the dtypes the distributed HF export writes.
+_SAFETENSORS_DTYPES = {
+    torch.float64: "F64",
+    torch.float32: "F32",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int64: "I64",
+    torch.int32: "I32",
+    torch.int16: "I16",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.bool: "BOOL",
+    torch.float8_e4m3fn: "F8_E4M3",
+    torch.float8_e5m2: "F8_E5M2",
+}
+
+
+def get_hf_export_keys(model: nn.Module) -> Tuple[Optional[List[str]], str]:
+    """Return the state-dict keys of ``model`` if ``save_pretrained`` would write them unchanged.
+
+    Besides writing tensors, ``save_pretrained`` drops ``_keys_to_ignore_on_save``, removes tied
+    duplicates, and (transformers v5) reverts load-time weight conversions such as fused MoE experts.
+    This dry-runs the reverse conversion on meta tensors and accepts the model only if the conversion
+    passes every tensor through under its own name. Models with tied parameters are rejected rather
+    than deduplicated.
+
+    Returns:
+        ``(keys, "")`` with the keys to write, in state-dict order, or ``(None, reason)`` if the
+        model's export needs ``save_pretrained``.
+    """
+    if getattr(model, "hf_quantizer", None) is not None:
+        return None, "the model is quantized"
+    first_name_of_param = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        if id(param) in first_name_of_param:
+            return None, f"parameters {first_name_of_param[id(param)]} and {name} are tied"
+        first_name_of_param[id(param)] = name
+
+    state_dict = model.state_dict()
+    for name, tensor in state_dict.items():
+        if tensor.dtype not in _SAFETENSORS_DTYPES:
+            return None, f"{name} has dtype {tensor.dtype}, which the distributed export does not write"
+
+    ignored = set(getattr(model, "_keys_to_ignore_on_save", None) or [])
+    meta_state_dict = {
+        name: torch.empty(tuple(tensor.shape), dtype=tensor.dtype, device="meta")
+        for name, tensor in state_dict.items()
+        if name not in ignored
+    }
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+
+        reverted = revert_weight_conversion(model, dict(meta_state_dict))
+    except Exception as e:
+        return None, f"dry run of transformers' save-time weight conversion failed: {e!r}"
+    if reverted.keys() != meta_state_dict.keys() or any(reverted[k] is not meta_state_dict[k] for k in reverted):
+        return None, "transformers converts this model's weights on save"
+    return [name for name in state_dict if name in meta_state_dict], ""
+
+
+def _assign_shard_owners(sizes: List[Tuple[str, int]], world_size: int) -> Dict[str, int]:
+    """Assign each key to the rank with the fewest bytes so far, in key order."""
+    loads = [0] * world_size
+    owners = {}
+    for name, nbytes in sizes:
+        rank = min(range(world_size), key=loads.__getitem__)
+        owners[name] = rank
+        loads[rank] += nbytes
+    return owners
+
+
+def _safetensors_header(entries: List[Tuple[str, torch.dtype, Tuple[int, ...], int]]) -> bytes:
+    """Serialize a safetensors header for tensors laid out back to back in ``entries`` order."""
+    header = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    for name, dtype, shape, nbytes in entries:
+        header[name] = {
+            "dtype": _SAFETENSORS_DTYPES[dtype],
+            "shape": list(shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    raw += b" " * (-len(raw) % 8)
+    return struct.pack("<Q", len(raw)) + raw
+
+
+class _PinnedShardWriter:
+    """Appends tensor bytes to a file through a pinned host buffer split into two slots.
+
+    The caller fills one slot with async device-to-host copies while a background thread waits on the
+    other slot's copy event and writes it to the file. After a write error, the writer keeps accepting
+    tensors without copying them so the caller can finish its collectives; ``close`` returns the error.
+    """
+
+    def __init__(self, path: str, header: bytes, staging_buffer: torch.Tensor):
+        half = staging_buffer.numel() // 2
+        self._slots = [staging_buffer[:half], staging_buffer[half : 2 * half]]
+        self._free_slots = queue.Queue()
+        for index in range(len(self._slots)):
+            self._free_slots.put(index)
+        self._filled_slots = queue.Queue()
+        self._slot = None
+        self._fill = 0
+        self.error = None
+        try:
+            self._file = open(path, "wb")
+            self._file.write(header)
+        except OSError as e:
+            self._file = None
+            self.error = e
+        self._thread = threading.Thread(target=self._drain, name="hf-export-writer", daemon=True)
+        self._thread.start()
+
+    def append(self, tensor: torch.Tensor) -> None:
+        if self.error is not None:
+            return
+        data = tensor.contiguous().reshape(-1).view(torch.uint8)
+        offset = 0
+        while offset < data.numel():
+            if self._slot is None:
+                self._slot = self._free_slots.get()
+                self._fill = 0
+            slot = self._slots[self._slot]
+            nbytes = min(data.numel() - offset, slot.numel() - self._fill)
+            slot[self._fill : self._fill + nbytes].copy_(data[offset : offset + nbytes], non_blocking=True)
+            self._fill += nbytes
+            offset += nbytes
+            if self._fill == slot.numel():
+                self._submit()
+
+    def close(self) -> Optional[BaseException]:
+        if self._slot is not None:
+            if self._fill:
+                self._submit()
+            else:
+                self._free_slots.put(self._slot)
+                self._slot = None
+        self._filled_slots.put(None)
+        self._thread.join()
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError as e:
+                self.error = self.error or e
+        return self.error
+
+    def _submit(self) -> None:
+        copied = torch.cuda.Event()
+        copied.record()
+        self._filled_slots.put((self._slot, self._fill, copied))
+        self._slot = None
+
+    def _drain(self) -> None:
+        while (item := self._filled_slots.get()) is not None:
+            index, nbytes, copied = item
+            try:
+                if self.error is None:
+                    copied.synchronize()
+                    self._file.write(memoryview(self._slots[index][:nbytes].numpy()))
+            except BaseException as e:
+                self.error = e
+            finally:
+                self._free_slots.put(index)
+
+
+def save_fsdp2_hf_shards(
+    model: nn.Module,
+    keys: List[str],
+    output_dir: str,
+    staging_buffer: torch.Tensor,
+    export_dtype: Optional[torch.dtype] = None,
+) -> Tuple[Dict[str, str], int]:
+    """Write ``keys`` of an FSDP2 model as HF safetensors shards, one file per rank.
+
+    Collective: every rank calls it with the same ``keys`` and an ``output_dir`` that all ranks can
+    see. Keys are assigned to ranks greedily by size, so each rank writes about ``1/world_size`` of
+    the bytes. Tensors are gathered one at a time with ``full_tensor()``; the owning rank streams each
+    one through ``staging_buffer`` (pinned host memory, see ``_PinnedShardWriter``) into
+    ``model-{rank+1:05d}-of-{world_size:05d}.safetensors``, so host memory per rank stays bounded by
+    the buffer size. Ranks that own no key write no file.
+
+    Args:
+        model: The FSDP2-wrapped model.
+        keys: State-dict keys to write, e.g. from ``get_hf_export_keys``.
+        output_dir: Directory to write the shards into.
+        staging_buffer: 1-D pinned ``uint8`` tensor of at least 2 bytes, reused across calls.
+        export_dtype: If set, floating-point tensors are cast to it on the GPU before the copy.
+
+    Returns:
+        ``(weight_map, total_size)`` for ``model.safetensors.index.json``, identical on every rank.
+
+    Raises:
+        RuntimeError: On every rank, if any rank failed to write its shard.
+    """
+    from torch.distributed.tensor import DTensor
+
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    state_dict = model.state_dict()
+    entries = []
+    for name in keys:
+        tensor = state_dict[name]
+        dtype = export_dtype if export_dtype is not None and tensor.is_floating_point() else tensor.dtype
+        entries.append((name, dtype, tuple(tensor.shape), tensor.numel() * dtype.itemsize))
+    owners = _assign_shard_owners([(name, nbytes) for name, _, _, nbytes in entries], world_size)
+    filenames = [f"model-{r + 1:05d}-of-{world_size:05d}.safetensors" for r in range(world_size)]
+    my_entries = [entry for entry in entries if owners[entry[0]] == rank]
+
+    writer = None
+    if my_entries:
+        writer = _PinnedShardWriter(
+            os.path.join(output_dir, filenames[rank]), _safetensors_header(my_entries), staging_buffer
+        )
+    for name in keys:
+        tensor = state_dict[name]
+        full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+        if owners[name] == rank:
+            if export_dtype is not None and full_tensor.is_floating_point():
+                full_tensor = full_tensor.to(export_dtype)
+            writer.append(full_tensor)
+        del full_tensor
+    error = writer.close() if writer is not None else None
+
+    num_failed = torch.tensor([0 if error is None else 1], device=torch.cuda.current_device())
+    dist.all_reduce(num_failed)
+    if error is not None:
+        raise RuntimeError(f"Rank {rank} failed to write {filenames[rank]} in {output_dir}") from error
+    if num_failed.item():
+        raise RuntimeError(f"{num_failed.item()} rank(s) failed to write their HF export shard; see their logs")
+
+    weight_map = {name: filenames[owners[name]] for name, _, _, _ in entries}
+    return weight_map, sum(nbytes for _, _, _, nbytes in entries)
 
 
 def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
