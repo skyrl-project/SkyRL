@@ -6,7 +6,7 @@ import random
 import shutil
 import tempfile
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import List, Optional, Union
 
 import numpy as np
@@ -579,19 +579,20 @@ class FSDPStrategy(DistributedStrategy):
         if not hasattr(model_to_save, "config") or not hasattr(model_to_save, "save_pretrained"):
             raise ValueError("Model must be a HuggingFace model with config and save_pretrained method")
 
-        # Step 3: Collect full state dict on rank 0 only
-        if export_dtype is None:
-            output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
-        else:
-            # Cast on the GPU before the copy to CPU, so a bf16 export moves half the bytes of fp32.
-            output_state_dict = fsdp2_get_full_state_dict_in_dtype(fsdp_model, export_dtype)
-
-        # Step 4: Save on rank 0 only
-        if self.is_rank_0():
-            with self._atomic_local_export_dir(output_dir) as work_dir:
+        with self._atomic_local_export_dir(output_dir) if self.is_rank_0() else nullcontext() as work_dir:
+            # Step 3: Collect full state dict on rank 0 only and save it from there
+            if export_dtype is None:
+                output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
+            else:
+                # Cast on the GPU before the copy to CPU, so a bf16 export moves half the bytes of fp32.
+                output_state_dict = fsdp2_get_full_state_dict_in_dtype(fsdp_model, export_dtype)
+            if self.is_rank_0():
                 # Save the model in HuggingFace format using safetensors
                 model_to_save.save_pretrained(work_dir, state_dict=output_state_dict, safe_serialization=True, **kwargs)
+            del output_state_dict
 
+            # Step 4: Save config, tokenizer and processor on rank 0 only
+            if self.is_rank_0():
                 # Fix and save the config
                 config_to_save = self.config_with_export_dtype(
                     self._fix_fsdp_config(model_to_save.config), export_dtype
@@ -612,7 +613,7 @@ class FSDPStrategy(DistributedStrategy):
                 except Exception as e:
                     logger.warning(f"Could not save processor for '{model_to_save.config.name_or_path}'. Error: {e}")
 
-            self.print(f"[rank-0]: Successfully saved model to {output_dir}")
+        self.print(f"[rank-0]: Successfully saved model to {output_dir}")
 
         dist.barrier()
 
