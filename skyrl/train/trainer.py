@@ -1133,10 +1133,32 @@ class RayPPOTrainer:
 
         # Check if rewards are already token-level (List[List[float]]) or response-level (List[float])
         if rewards and isinstance(rewards[0], list):
-            # Token-level rewards: rewards is List[List[float]]
-            per_token_rewards = rewards
-        else:
+            # Token-level rewards: rewards is List[List[float]].
+            # zero_variance_filter's equal-sum check is response-level only (equal sums can still carry
+            # non-zero token-level GAE signal), so only drop and scrub UIDs with non-finite rewards.
             if self.cfg.trainer.algorithm.zero_variance_filter:
+                non_finite_uids = {
+                    uid
+                    for uid, traj_rewards in zip(uids, rewards)
+                    if not (all(math.isfinite(v) for v in traj_rewards) and math.isfinite(sum(traj_rewards)))
+                }
+                self.all_metrics["reward/num_zero_variance_filtered"] = len(non_finite_uids)
+                if non_finite_uids:
+                    generator_output["loss_masks"] = [
+                        [0] * len(mask) if uid in non_finite_uids else mask
+                        for uid, mask in zip(uids, generator_output["loss_masks"])
+                    ]
+                    per_token_rewards = [
+                        [0.0] * len(r) if uid in non_finite_uids else r for uid, r in zip(uids, rewards)
+                    ]
+                else:
+                    per_token_rewards = rewards
+            else:
+                per_token_rewards = rewards
+        else:
+            non_finite_uids: set[str] = set()
+            if self.cfg.trainer.algorithm.zero_variance_filter:
+                non_finite_uids = {uid for uid, r in zip(uids, rewards) if not math.isfinite(r)}
                 kept_indices_set = set(
                     zero_variance_filter(
                         rewards,
@@ -1152,10 +1174,11 @@ class RayPPOTrainer:
                     [0] * len(mask) if i not in kept_indices_set else mask
                     for i, mask in enumerate(generator_output["loss_masks"])
                 ]
-            # Response-level rewards: rewards is List[float], convert to per-token rewards
-            for reward, response in zip(rewards, responses):
+            # Response-level rewards: rewards is List[float], convert to per-token rewards.
+            # Only scrub dropped non-finite UIDs so finite zero-variance groups stay unchanged.
+            for uid, reward, response in zip(uids, rewards, responses):
                 per_token_reward = [0.0] * len(response)
-                per_token_reward[-1] = float(reward)
+                per_token_reward[-1] = 0.0 if uid in non_finite_uids else float(reward)
                 per_token_rewards.append(per_token_reward)
 
         n_samples_per_prompt = self.cfg.generator.n_samples_per_prompt

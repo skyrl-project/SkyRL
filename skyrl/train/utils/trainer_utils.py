@@ -643,8 +643,9 @@ def zero_variance_filter(
     """
     Given trajectory-level rewards and uids, return the indices of the trajectories to keep.
 
-    A group (trajectories sharing a uid) is dropped only when it has >1 *live* trajectory and their
-    reward spread is within ``tol`` (no GRPO signal); groups with <=1 live trajectory are always kept.
+    A group (trajectories sharing a uid) is dropped if any trajectory in the group has a non-finite
+    reward (NaN/Inf), or if it has >1 *live* trajectory whose reward spread is within ``tol`` (no
+    GRPO signal); finite groups with <=1 live trajectory are always kept.
     A trajectory is "live" if it has loss tokens (or all live when ``num_loss_tokens`` is None) -- so
     trajectories masked upstream don't make a genuine zero-variance group look varied.
 
@@ -660,18 +661,22 @@ def zero_variance_filter(
     """
     is_live = [True] * len(rewards) if num_loss_tokens is None else [count > 0 for count in num_loss_tokens]
 
-    # Group live rewards by UID.
+    # Track all rewards per UID for finiteness, and live rewards per UID for variance.
+    uid2all_rewards = defaultdict(list)
     uid2live_rewards = defaultdict(list)
     for uid, reward, live in zip(uids, rewards, is_live):
+        uid2all_rewards[uid].append(reward)
         if live:
             uid2live_rewards[uid].append(reward)
 
-    def _is_zero_variance(uid: str) -> bool:
+    def _should_drop(uid: str) -> bool:
+        if not all(math.isfinite(v) for v in uid2all_rewards[uid]):
+            return True
         vals = uid2live_rewards.get(uid, [])
         return len(vals) > 1 and (max(vals) - min(vals)) <= tol
 
-    # Keep everything except groups with >1 live trajectory and no reward spread.
-    kept_uids_set = {uid for uid in set(uids) if not _is_zero_variance(uid)}
+    # Keep everything except groups with non-finite rewards or >1 live trajectory with no reward spread.
+    kept_uids_set = {uid for uid in set(uids) if not _should_drop(uid)}
 
     # Return indices of trajectories with kept UIDs
     return [i for i, uid in enumerate(uids) if uid in kept_uids_set]

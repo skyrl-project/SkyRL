@@ -736,6 +736,37 @@ def test_zero_variance_filter_single_live_trajectory_kept():
     assert zero_variance_filter(rewards, uids, num_loss_tokens=num_loss_tokens) == [0, 1]
 
 
+@pytest.mark.parametrize(
+    "bad_group",
+    [
+        [float("nan")],
+        [float("nan"), 1.0, 1.0],
+        [1.0, float("nan"), 1.0],
+        [1.0, 1.0, float("nan")],
+        [float("inf"), float("inf")],
+        [float("-inf"), float("inf")],
+        [1.0, float("inf")],
+    ],
+)
+def test_zero_variance_filter_drops_non_finite_groups_order_independently(bad_group):
+    """Groups with non-finite rewards are dropped regardless of index order or group size."""
+    rewards = bad_group + [0.0, 1.0]
+    uids = ["bad"] * len(bad_group) + ["good", "good"]
+
+    kept_indices = zero_variance_filter(rewards, uids)
+
+    assert kept_indices == [len(bad_group), len(bad_group) + 1]
+
+
+def test_zero_variance_filter_drops_group_with_masked_non_finite_reward():
+    """A non-finite reward on a masked trajectory still drops the UID so live siblings are not poisoned."""
+    rewards = [float("nan"), 0.0, 1.0]
+    uids = ["a", "a", "a"]
+    num_loss_tokens = [0, 4, 4]
+
+    assert zero_variance_filter(rewards, uids, num_loss_tokens=num_loss_tokens) == []
+
+
 def test_validate_generator_output_valid_case():
     """Test validate_generator_output with valid case."""
     input_batch = GeneratorInput(

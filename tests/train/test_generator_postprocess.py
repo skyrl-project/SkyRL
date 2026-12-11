@@ -7,6 +7,15 @@ uv run --isolated --extra dev pytest tests/train/test_generator_postprocess.py
 
 from unittest.mock import MagicMock
 
+import numpy as np
+import pytest
+import torch
+
+from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    apply_loss_reduction_to_advantages_minibatch,
+    compute_grpo_outcome_advantage,
+    reduce_loss,
+)
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.generators.base import GeneratorOutput
 from skyrl.train.trainer import RayPPOTrainer
@@ -211,3 +220,115 @@ def test_postprocess_metrics_over_superset():
         ["u1"],
     )
     assert trainer.all_metrics["reward/avg_raw_reward"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "rewards",
+    [
+        [float("nan"), 1.0, 0.0, 1.0],
+        [[float("nan")], [1.0], [0.0], [1.0]],
+    ],
+    ids=["response_level", "token_level"],
+)
+def test_zero_variance_filter_scrubs_non_finite_rewards_before_loss_backward(rewards):
+    """Rejected non-finite UIDs must not leave NaN in per_token_rewards or backward gradients."""
+    config = create_config(2)
+    config.generator.n_samples_per_prompt = 2
+    config.trainer.algorithm.zero_variance_filter = True
+    trainer = RayPPOTrainer(
+        cfg=config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    trainer.all_metrics = {}
+
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1], [2], [2]],
+        "response_ids": [[3], [4], [5], [6]],
+        "rewards": rewards,
+        "loss_masks": [[1], [1], [1], [1]],
+        "stop_reasons": ["stop", "stop", "stop", "stop"],
+        "rollout_metrics": None,
+    }
+    uids = ["bad", "bad", "good", "good"]
+    result, _ = trainer.postprocess_generator_output(generator_output, uids)
+
+    assert result["loss_masks"] == [[0], [0], [1], [1]]
+    assert result["rewards"] == [[0.0], [0.0], [0.0], [1.0]]
+    assert trainer.all_metrics["reward/num_zero_variance_filtered"] == 1
+
+    token_rewards = torch.tensor(result["rewards"], dtype=torch.float32)
+    response_mask = torch.ones_like(token_rewards)
+    loss_mask = torch.tensor(result["loss_masks"], dtype=torch.float32)
+    advantages, _ = compute_grpo_outcome_advantage(
+        token_level_rewards=token_rewards,
+        response_mask=response_mask,
+        index=np.array(uids),
+        grpo_norm_by_std=False,
+    )
+    assert torch.isfinite(advantages).all()
+
+    scaled_adv = apply_loss_reduction_to_advantages_minibatch(
+        advantages=advantages,
+        loss_mask=loss_mask,
+        loss_reduction="prompt_mean",
+        micro_batch_size=4,
+        max_seq_len=1,
+        prompt_boundaries=[(0, 2), (2, 4)],
+    )
+    log_probs = torch.full((4, 1), -1.0, requires_grad=True)
+    loss = reduce_loss(-log_probs * scaled_adv, loss_mask)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert torch.isfinite(log_probs.grad).all()
+    torch.testing.assert_close(log_probs.grad.squeeze(-1), torch.tensor([0.0, 0.0, 0.25, -0.25]))
+
+
+def test_zero_variance_filter_preserves_finite_token_level_gae_and_finite_zero_var_rewards():
+    """Finite equal-sum token-level rewards stay untouched and finite zero-var scalar rewards are not scrubbed."""
+    config = create_config(1)
+    config.generator.n_samples_per_prompt = 2
+    config.trainer.algorithm.zero_variance_filter = True
+    trainer = RayPPOTrainer(
+        cfg=config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    trainer.all_metrics = {}
+
+    # 1. Equal-sum finite token-level rewards [[1, 0], [0, 1]] must keep masks and non-zero GAE gradients.
+    tok_out: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[3, 4], [5, 6]],
+        "rewards": [[1.0, 0.0], [0.0, 1.0]],
+        "loss_masks": [[1, 1], [1, 1]],
+        "stop_reasons": ["stop", "stop"],
+        "rollout_metrics": None,
+    }
+    res_tok, _ = trainer.postprocess_generator_output(tok_out, ["u1", "u1"])
+    assert res_tok["loss_masks"] == [[1, 1], [1, 1]]
+    assert res_tok["rewards"] == [[1.0, 0.0], [0.0, 1.0]]
+    assert trainer.all_metrics["reward/num_zero_variance_filtered"] == 0
+
+    # 2. Finite zero-variance response-level group zeroes loss_masks but keeps raw per_token_rewards intact.
+    trainer.all_metrics = {}
+    scalar_out: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[3, 4], [5, 6]],
+        "rewards": [1.0, 1.0],
+        "loss_masks": [[1, 1], [1, 1]],
+        "stop_reasons": ["stop", "stop"],
+        "rollout_metrics": None,
+    }
+    res_scalar, _ = trainer.postprocess_generator_output(scalar_out, ["u1", "u1"])
+    assert res_scalar["loss_masks"] == [[0, 0], [0, 0]]
+    assert res_scalar["rewards"] == [[0.0, 1.0], [0.0, 1.0]]
+    assert trainer.all_metrics["reward/num_zero_variance_filtered"] == 1
