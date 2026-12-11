@@ -69,6 +69,7 @@ def build_step_wise_generator_output(
     trajectory_outputs: List[HarborTrajectoryOutput],
     overlong_filtering: bool,
     timeout_mask_instance_fraction: float = TIMEOUT_MASK_INSTANCE_FRACTION,
+    mask_groups: bool = True,
 ) -> GeneratorOutput:
     """Flatten per-trajectory rollout details into one entry per LLM turn.
 
@@ -76,18 +77,18 @@ def build_step_wise_generator_output(
     ``is_last_step=True``. A failed trajectory (timeout / unknown error / empty
     rollout details) is replaced with a single zeroed-out placeholder step, and
     so is every other rollout of its prompt when ``mask_failed_trials`` masks
-    the whole instance.
+    the whole instance. Eval passes ``mask_groups=False``: each failed trajectory
+    scores 0 alone and keeps its stop reason.
     """
     # 1. Decide which trajectories to mask. One without rollout details that didn't time out is an error.
+    trial_stop_reasons = [
+        "error" if traj.stop_reason != "agent_timeout" and traj.rollout_details is None else traj.stop_reason
+        for traj in trajectory_outputs
+    ]
     masked, masking_counts = mask_failed_trials(
-        [
-            (
-                traj.trajectory_id.instance_id,
-                "error" if traj.stop_reason != "agent_timeout" and traj.rollout_details is None else traj.stop_reason,
-            )
-            for traj in trajectory_outputs
-        ],
+        [(traj.trajectory_id.instance_id, stop) for traj, stop in zip(trajectory_outputs, trial_stop_reasons)],
         timeout_mask_instance_fraction,
+        mask_groups=mask_groups,
     )
 
     # 2. Walk trajectories and emit one entry of GeneratorOutput per step.
@@ -109,16 +110,16 @@ def build_step_wise_generator_output(
     # One generation time per emitted step, aligned 1:1 with the flattened per-step arrays above.
     # Per trajectory we replicate its trajectory-level e2e_time across all of its steps.
     out_trajectory_generation_times: List[Optional[float]] = []
-    for traj, is_masked in zip(trajectory_outputs, masked):
+    for traj, is_masked, trial_stop_reason in zip(trajectory_outputs, masked, trial_stop_reasons):
         tid = traj.trajectory_id
 
-        # 2.1. For masked trajectories, set loss mask to [0] and stop reason to "error".
+        # 2.1. For masked trajectories, set loss mask to [0]; in training the stop reason is "error".
         if is_masked:
             prompt_token_ids.append([0])
             response_ids.append([0])
             rewards.append(0.0)
             loss_masks.append([0])
-            stop_reasons.append("error")
+            stop_reasons.append("error" if mask_groups else trial_stop_reason)
             is_last_step_list.append(True)
             out_trajectory_ids.append(tid)
             rollout_logprobs_list.append([0.0])
@@ -349,10 +350,13 @@ class HarborGenerator(GeneratorInterface):
         finally:
             progress.close()
 
+        # Eval scores each trial on its own: there is no group baseline to protect.
+        phase = getattr(input_batch.get("batch_metadata"), "training_phase", "train")
         output = build_step_wise_generator_output(
             all_outputs,
             overlong_filtering=self.generator_cfg.apply_overlong_filtering,
             timeout_mask_instance_fraction=self.generator_cfg.timeout_mask_instance_fraction,
+            mask_groups=phase != "eval",
         )
         output["rollout_metrics"].update(trial_metrics(all_attempts))
         return output
@@ -402,7 +406,8 @@ class HarborGenerator(GeneratorInterface):
 
                 async with self._rate_limiter:
                     results = await trial.run()
-                attempts.record(results)
+                # record() reads the attempt's trajectory file, so it runs off the event loop.
+                await asyncio.to_thread(attempts.record, results)
 
                 # Parse exception type
                 exc_type = results.exception_info.exception_type if results.exception_info else None
