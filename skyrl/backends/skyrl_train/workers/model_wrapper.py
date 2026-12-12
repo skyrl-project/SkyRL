@@ -219,8 +219,10 @@ class HFModelWrapper(nn.Module):
                 with torch.device("meta"):
                     self.model = model_class.from_config(model_config, trust_remote_code=True)
                 target_dtype = torch.bfloat16 if bf16 else torch.float32
-                # Cast just params + persistent buffers to the target dtype;
-                # leave non-persistent buffers at their init dtype. For example, transformers
+                # Cast just params + persistent floating-point buffers to the target dtype;
+                # leave non-persistent buffers (e.g. fp32 RoPE `inv_freq`) and non-floating
+                # buffers (e.g. int64 N-gram hash/offset tables in Qwen4 PLE) at their init
+                # dtype, matching `nn.Module.to(dtype)`. For example, transformers
                 # builds `Qwen3RotaryEmbedding.inv_freq` via a RoPE init that hardcodes
                 # `dtype=torch.float`, so it is fp32 no matter the model dtype, which rank-0's
                 # `from_pretrained` preserves but a blanket `.to` would clobber.
@@ -232,7 +234,7 @@ class HFModelWrapper(nn.Module):
                 for p in self.model.parameters():
                     p.data = p.data.to(target_dtype)
                 for name, buf in self.model.named_buffers():
-                    if name not in non_persistent_names:
+                    if name not in non_persistent_names and buf.is_floating_point():
                         buf.data = buf.data.to(target_dtype)
             else:
                 self.model = model_class.from_pretrained(

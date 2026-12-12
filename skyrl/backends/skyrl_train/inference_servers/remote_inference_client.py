@@ -1697,6 +1697,11 @@ class RemoteInferenceClient(InferenceEngineInterface):
         state["_gen_sem"] = None
         state["_detok_sem"] = None
         state["_sem_loop"] = None
+        # Exclude the local tokenizer when pickling across Ray actors: policy workers
+        # only use HTTP control-plane endpoints, and trust_remote_code tokenizers
+        # (e.g. Qwen4) live under dynamic `transformers_modules.*` packages that are
+        # not on worker sys.path. tokenize()/detokenize() fall back to HTTP when None.
+        state["tokenizer"] = None
         return state
 
     def __setstate__(self, state: dict) -> None:
