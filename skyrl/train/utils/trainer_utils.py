@@ -570,6 +570,10 @@ def handle_filter_sampling(
         if traj_uid in kept_uids_set:
             kept_traj_idxs.append(idx)
 
+    if not kept_traj_idxs:
+        logger.info(f"No prompts passed dynamic sampling filter in batch {collected_state['sample_batch_count']}")
+        return generator_output, uids, True, collected_state
+
     # Apply filtering to generator output
     filtered_output = filter_generator_output(generator_output, kept_traj_idxs)
     filtered_uids = [uids[idx] for idx in kept_traj_idxs]

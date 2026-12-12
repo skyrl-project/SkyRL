@@ -563,6 +563,35 @@ def test_handle_filter_sampling_insufficient_prompts_continue():
     assert state["sample_batch_count"] == 1
 
 
+@pytest.mark.parametrize("has_collected_prompts", [False, True])
+def test_handle_filter_sampling_resamples_when_no_prompts_pass(has_collected_prompts):
+    generator_output = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[2], [3]],
+        "rewards": [0.0, 0.0],
+        "loss_masks": [[1], [1]],
+    }
+    uids = ["rejected", "rejected"]
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2}
+    collected_state = {"sample_batch_count": 1}
+    if has_collected_prompts:
+        valid_output = {**generator_output, "rewards": [0.0, 1.0]}
+        _, _, _, collected_state = handle_filter_sampling(
+            valid_output, ["kept", "kept"], sampling_config, collected_state
+        )
+        collected_state["sample_batch_count"] += 1
+    expected_state = copy.deepcopy(collected_state)
+
+    result_output, result_uids, keep_sampling, state = handle_filter_sampling(
+        generator_output, uids, sampling_config, collected_state
+    )
+
+    assert keep_sampling is True
+    assert result_output is generator_output
+    assert result_uids is uids
+    assert state == expected_state
+
+
 def test_handle_filter_sampling_accumulation():
     """Test filter sampling accumulation across multiple batches."""
     # First batch
