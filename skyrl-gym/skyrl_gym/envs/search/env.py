@@ -52,13 +52,8 @@ class SearchEnv(BaseTextEnv):
         return [match.group(1)] if match else [None]
 
     def _get_reward(self, action: str, done: bool) -> float:
-        if done:
-            # Concat all chat history into a single string and compute reward
-            chat_history_str = "".join([item["content"] for item in self.chat_history])
-            return compute_score(chat_history_str, self.ground_truth)
-        else:
-            # No reward for intermediate steps for Search tasks
-            return 0
+        # Retrieved documents can contain their own <answer> tags.
+        return compute_score(action, self.ground_truth) if done else 0
 
     def _is_done(self, action: str) -> bool:
         if self.turns >= self.max_turns:

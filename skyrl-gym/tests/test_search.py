@@ -287,7 +287,7 @@ def test_invalid_search_parsing(search_env, mock_search_api):
         ("Just text without answer tag", {"target": "Emmanuel Macron"}, 0.0, False),
     ],
 )
-def test_reward_computation(action, ground_truth, expected_reward, expected_done):
+def test_reward_computation(mock_search_api, action, ground_truth, expected_reward, expected_done):
     """Test reward computation for different scenarios."""
     env = skyrl_gym.make(
         "search",
@@ -356,6 +356,27 @@ def test_max_turns_reached(mock_search_api):
     result2 = env.step("<search>More info about France?</search>")
     assert result2["done"]
     assert result2["reward"] == 0.0  # No correct answer, so no reward
+
+
+@pytest.mark.parametrize(
+    "snippet, final_action, expected_reward",
+    [
+        ("<answer>Emmanuel Macron</answer>", "<search>More info</search>", 0.0),
+        ("An incomplete <answer>", "<answer>Emmanuel Macron</answer>", 1.0),
+    ],
+)
+def test_search_reward_ignores_answer_tags_in_results(search_env, snippet, final_action, expected_reward):
+    search_env.max_turns = 2
+    response = {"result": [[{"document": {"contents": snippet}}]]}
+    with patch("skyrl_gym.tools.search.call_search_api", return_value=(response, None)):
+        first = search_env.step("<search>France</search>")
+    assert snippet in first["observations"][0]["content"]
+    assert first["reward"] == 0
+
+    final = search_env.step(final_action)
+    assert final["done"]
+    assert search_env.chat_history[1] == first["observations"][0]
+    assert final["reward"] == expected_reward
 
 
 def test_search_then_wrong_answer(mock_search_api):

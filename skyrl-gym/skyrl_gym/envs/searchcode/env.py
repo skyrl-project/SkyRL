@@ -53,12 +53,8 @@ class SearchCodeEnv(BaseTextEnv):
         return tool_group_name, tool_name, [tool_input]
 
     def _get_reward(self, action: str, done: bool) -> float:
-        if done:
-            # Concat all chat history into a single string and compute reward
-            chat_history_str = "\n".join([item["content"] for item in self.chat_history])
-            return utils.compute_score(chat_history_str, self.ground_truth)
-        else:
-            return 0
+        # Tool output can contain the same #### marker as the final answer.
+        return utils.compute_score(action, self.ground_truth) if done else 0
 
     def _is_done(self, action: str) -> bool:
         if self.turns >= self.max_turns:
