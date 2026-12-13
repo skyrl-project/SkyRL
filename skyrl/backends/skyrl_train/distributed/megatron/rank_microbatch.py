@@ -76,6 +76,8 @@ class RankView:
     # the replayed layers. None when the model has no MoE layers.
     stage_layer_range: Optional[tuple[int, int]] = None
     hybrid_layer_pattern: Optional[str] = None
+    num_moe_experts: Optional[int] = None
+    ep_size: int = 1
 
     @classmethod
     def for_model(
@@ -89,6 +91,7 @@ class RankView:
         import megatron.core.parallel_state as mpu
 
         model_config = get_model_config(model)
+        num_moe_experts = getattr(model_config, "num_moe_experts", None)
         return cls(
             tp_size=mpu.get_tensor_model_parallel_world_size(),
             tp_rank=mpu.get_tensor_model_parallel_rank(),
@@ -102,11 +105,11 @@ class RankView:
             model_scatters_padding_mask=replay_utils.model_scatters_router_padding_mask(model),
             # A stage may own no MoE layer (and so no router) and still receive routes.
             stage_layer_range=(
-                replay_utils._get_current_pp_stage_layer_range(model_config)
-                if getattr(model_config, "num_moe_experts", None)
-                else None
+                replay_utils._get_current_pp_stage_layer_range(model_config) if num_moe_experts else None
             ),
             hybrid_layer_pattern=getattr(model_config, "hybrid_layer_pattern", None),
+            num_moe_experts=num_moe_experts,
+            ep_size=mpu.get_expert_model_parallel_world_size(),
         )
 
 
@@ -468,6 +471,8 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
             hybrid_layer_pattern=view.hybrid_layer_pattern,
             tp_size=view.tp_size,
             tp_rank=view.tp_rank,
+            num_moe_experts=view.num_moe_experts,
+            ep_size=view.ep_size,
         )
         padding_mask = _sequence_parallel_chunk(router_padding_mask, view)
 
