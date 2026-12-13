@@ -106,6 +106,18 @@ from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
 
 
+def _rows_with_loss(data: TrainingInputBatch) -> torch.Tensor:
+    """Bool mask over rows that carry at least one loss token, on ``loss_mask``'s device.
+
+    Rows appended by ``pad_training_input_batch`` and groups loss-masked by ``zero_variance_filter``
+    keep their response mask but contribute no gradient, so batch-level statistics (GAE/REINFORCE++
+    whitening, reward-KL stats) should skip them.
+    """
+    loss_mask = data["loss_mask"]
+    real_rows = data.real_sample_mask.to(device=loss_mask.device, dtype=torch.bool)
+    return real_rows & (loss_mask != 0).any(dim=-1)
+
+
 class RayPPOTrainer:
     def __init__(
         self,
@@ -1232,9 +1244,18 @@ class RayPPOTrainer:
             advantages = last_step_advantages[traj_ids] * response_mask_float
             returns = last_step_returns[traj_ids] * response_mask_float
         else:
+            # Batch-level estimators (GAE, REINFORCE++) whiten over every response token. Skip rows with no
+            # loss tokens: DP padding rows (copies of row 0, including its response mask) and groups
+            # loss-masked by `zero_variance_filter` would otherwise shift the statistics for the rest.
+            trained_rows = _rows_with_loss(data)
+            if not trained_rows.any():
+                # Nothing trains this step (e.g. every group was zero-variance); keep the whitening defined.
+                trained_rows = data.real_sample_mask.to(device=trained_rows.device, dtype=torch.bool)
+            trained_rows = trained_rows.to(device=data["response_mask"].device, dtype=data["response_mask"].dtype)
+            response_mask = data["response_mask"] * trained_rows[:, None]
             advantages, returns = ppo_utils.compute_advantages_and_returns(
                 token_level_rewards=token_level_rewards,
-                response_mask=data["response_mask"],
+                response_mask=response_mask,
                 index=data.metadata["uids"],
                 adv_estimator=self.cfg.trainer.algorithm.advantage_estimator,
                 config=self.cfg.trainer.algorithm,
@@ -1492,12 +1513,18 @@ class RayPPOTrainer:
         rewards = rewards - kl * max(0, kl_loss_coef)
         data["rewards"] = rewards
 
-        avg_kl: float = kl_mean.mean().item()
-        avg_kl_max: float = kl_max.mean().item()
+        # Rows with no loss tokens (DP padding, zero-variance filtered groups) have zero KL by
+        # construction; counting them would pull the KL statistics (and the adaptive controller fed
+        # from them) towards zero.
+        trained_rows = _rows_with_loss(data).to(device=kl_mean.device)
+        num_trained_rows = int(trained_rows.sum().item())
+        avg_kl: float = masked_mean(kl_mean, trained_rows.to(kl_mean.dtype)).item()
+        avg_kl_max: float = masked_mean(kl_max, trained_rows.to(kl_max.dtype)).item()
 
         # update the kl controller
         if self.reward_kl_controller is not None:
-            self.reward_kl_controller.update(current=avg_kl, n_steps=kl.shape[0])  # n_steps is just the batch size
+            # n_steps is the number of rows that carry loss in the batch
+            self.reward_kl_controller.update(current=avg_kl, n_steps=num_trained_rows)
         if "metrics" not in data.metadata:
             data.metadata["metrics"] = {}
 
