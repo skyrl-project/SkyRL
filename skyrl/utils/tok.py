@@ -11,7 +11,7 @@ from transformers import (
 _CONFIG_LOCATION_KWARGS = ("subfolder", "revision", "token", "cache_dir", "local_files_only", "trust_remote_code")
 
 
-def _default_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs) -> None:
+def _ensure_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs) -> None:
     """Sets the pad token, if the tokenizer has none, to its EOS token, else to the first of the model
     config's EOS ids that is in the tokenizer's vocabulary (some models define their stop token only in
     config.json). Padded positions are masked out, so any real token works."""
@@ -57,7 +57,7 @@ def get_tokenizer(model_name_or_path, **tokenizer_kwargs) -> AutoTokenizer:
         # eagerly calls get_vocab() and crashes. Fall back to the fast tokenizer.
         tokenizer_kwargs.pop("use_fast", None)
         tokenizer = PreTrainedTokenizerFast.from_pretrained(model_name_or_path, **tokenizer_kwargs)
-    _default_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs)
+    _ensure_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs)
     return tokenizer
 
 
@@ -80,5 +80,5 @@ def get_processor(model_name_or_path, **tokenizer_kwargs) -> AutoProcessor:
     Sets the pad token ID to EOS token ID if `None`; else to the model config's ``eos_token_id``"""
     tokenizer_kwargs.setdefault("trust_remote_code", True)
     processor = AutoProcessor.from_pretrained(model_name_or_path, **tokenizer_kwargs)
-    _default_pad_token(processor.tokenizer, model_name_or_path, tokenizer_kwargs)
+    _ensure_pad_token(processor.tokenizer, model_name_or_path, tokenizer_kwargs)
     return processor
