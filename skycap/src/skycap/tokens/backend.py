@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import zlib
 from collections.abc import Mapping
 from typing import Any
 
@@ -40,12 +41,41 @@ def _error(message: str, status: int, *, kind: str = "invalid_request_error", co
     return web.Response(body=error_body(message, kind=kind, code=code), status=status, content_type="application/json")
 
 
+
+BRANCH_HEADER = "X-Worker-Branch"
+
+
+def episode_affine_engine_index(
+    meta: dict[str, Any] | None, num_engines: int, fallback_id: str = ""
+) -> int:
+    """Balanced episode-affine dispatch: `(task_idx + replica_idx) % num_engines`.
+
+    Keeps all turns of a trajectory pinned to one engine (maximizing private
+    prefix-cache hits) while spreading replicas of heavy tasks evenly across
+    all engines (preventing LRU thrash).
+    """
+    if num_engines <= 1:
+        return 0
+    m = meta or {}
+    task = m.get("task_idx")
+    if task is None:
+        raw_inst = m.get("instance_id", fallback_id)
+        try:
+            task = int(raw_inst)
+        except (TypeError, ValueError):
+            task = zlib.crc32(str(raw_inst).encode("utf-8"))
+    else:
+        task = int(task)
+    replica = int(m.get("replica_idx", m.get("repetition_id", 0)) or 0)
+    return (task + replica) % num_engines
+
 class TokensBackend:
     def __init__(
         self,
         engine_url: str,
         renderer: TokenRenderer,
         *,
+        engine_urls: list[str] | tuple[str, ...] | None = None,
         engine: VLLMEngine | None = None,
         api_key: str | None = None,
         model: str | None = None,
@@ -64,6 +94,9 @@ class TokensBackend:
         Responses, are answered with parsed replies, which their clients replay unchanged.
         """
         self.engine_url = engine_url.rstrip("/")
+        self.engine_urls = (
+            tuple(u.rstrip("/") for u in engine_urls) if engine_urls else (self.engine_url,)
+        )
         self.renderer = renderer
         self.engine = engine or VLLMEngine()
         self.api_key = api_key
@@ -77,7 +110,10 @@ class TokensBackend:
         self.media_error: str | None = None
         #: The chat template ``developer`` messages are folded for, if the renderer exposes one.
         self.chat_template: str | None = getattr(renderer, "chat_template", None)
+        # Short prefix-graph lock per trajectory (never held across HTTP).
         self._locks: dict[str, asyncio.Lock] = {}
+        # Per-(trajectory_id, worker_branch) lock allowing concurrent sub-agents.
+        self._branch_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._session: aiohttp.ClientSession | None = None
         #: Whether the first call with images has checked that images can be sent to the engine (``_check_media``).
         self._media_checked = False
@@ -200,14 +236,24 @@ class TokensBackend:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
+    def _engine_url_for(self, trajectory: Trajectory) -> str:
+        if len(self.engine_urls) == 1:
+            return self.engine_urls[0]
+        idx = episode_affine_engine_index(
+            getattr(trajectory, "meta", None), len(self.engine_urls), trajectory.id
+        )
+        return self.engine_urls[idx]
+
     async def release(self, trajectory: Trajectory) -> None:
         """Tell the engine's router this trajectory's session is over. Best effort."""
         self._locks.pop(trajectory.id, None)
+        for k in [k for k in self._branch_locks if k[0] == trajectory.id]:
+            self._branch_locks.pop(k, None)
         if self.engine.release_path is None:
             return
         try:
             async with self.session.post(
-                f"{self.engine_url}{self.engine.release_path}",
+                f"{self._engine_url_for(trajectory)}{self.engine.release_path}",
                 params={"session_id": trajectory.id},
                 headers=self._headers(),
                 timeout=aiohttp.ClientTimeout(total=10),
@@ -251,14 +297,21 @@ class TokensBackend:
         self, trajectory: Trajectory, request: web.Request, chat: CallRequest, raw: bytes
     ) -> web.StreamResponse:
         dialect = chat.dialect.get_dialect()
-        lock = self._locks.setdefault(trajectory.id, asyncio.Lock())
-        async with lock:
+        branch = request.headers.get(BRANCH_HEADER) or request.headers.get("X-Agent-Branch") or ""
+        branch_lock = self._branch_locks.setdefault((trajectory.id, branch), asyncio.Lock())
+        graph_lock = self._locks.setdefault(trajectory.id, asyncio.Lock())
+        async with branch_lock:
             if not trajectory.is_open:
                 return dialect.error(chat, f"trajectory is {trajectory.status}", 410, code="trajectory_closed")
-            return await self._turn(trajectory, request, chat, dialect)
+            return await self._turn(trajectory, request, chat, dialect, graph_lock)
 
     async def _turn(
-        self, trajectory: Trajectory, request: web.Request, chat: CallRequest, dialect: Dialect
+        self,
+        trajectory: Trajectory,
+        request: web.Request,
+        chat: CallRequest,
+        dialect: Dialect,
+        graph_lock: asyncio.Lock,
     ) -> web.StreamResponse:
         started = time.time()
         raw_content = self.use_raw_content and dialect.raw_content
@@ -270,17 +323,18 @@ class TokensBackend:
         model = self.model or chat.model
         graph = trajectory.graph
         tools_key = hashing.tools_hash(chat.tools)
-        if tools_key and chat.tools is not None:
-            graph.tools.setdefault(tools_key, [dict(tool) for tool in chat.tools])
         key = hashing.MatchKey.tokens(tools_key, model)
-        try:
-            planned = await asyncio.to_thread(turn.plan, graph, self.renderer, messages, chat.tools, key)
-            # A first call has nothing to extend; after that, not extending is worth reporting.
-            # A call commits its messages and its reply together (``turn.commit``), so the graph
-            # has nodes exactly when an earlier call went through.
-            follows_a_call = bool(graph.nodes)
-        except turn.TokenError as error:
-            return dialect.error(chat, str(error), 400)
+        async with graph_lock:
+            if not trajectory.is_open:
+                return dialect.error(chat, f"trajectory is {trajectory.status}", 410, code="trajectory_closed")
+            if tools_key and chat.tools is not None:
+                graph.tools.setdefault(tools_key, [dict(tool) for tool in chat.tools])
+            try:
+                planned = await asyncio.to_thread(turn.plan, graph, self.renderer, messages, chat.tools, key)
+                follows_a_call = bool(graph.nodes)
+            except turn.TokenError as error:
+                return dialect.error(chat, str(error), 400)
+            routes_from = turn.routes_from(graph, planned)
 
         # `max_completion_tokens` is an alias of `max_tokens`; resolving it on each side before
         # merging is what lets an override win over a caller's alias.
@@ -301,7 +355,6 @@ class TokensBackend:
             sampling["max_tokens"] = max_tokens
         sampling.setdefault("stop_token_ids", self.renderer.stop_token_ids())
 
-        routes_from = turn.routes_from(graph, planned)
         features = None
         if planned.media and not self._media_checked:
             await self._check_media()
@@ -324,7 +377,7 @@ class TokensBackend:
         )
         try:
             async with self.session.post(
-                f"{self.engine_url}{self.engine.generate_path}",
+                f"{self._engine_url_for(trajectory)}{self.engine.generate_path}",
                 data=orjson.dumps(body),
                 headers={
                     **self._headers(),
@@ -379,23 +432,24 @@ class TokensBackend:
         )
         status = "ok"
         recorded = False
-        if trajectory.is_open:
-            try:
-                turn.commit(
-                    graph,
-                    planned,
-                    messages=messages,
-                    reply=replay,
-                    reply_match=key(replay),
-                    output=output,
-                    call=call,
-                )
-                recorded = True
-            except turn.TokenError as error:
-                logger.warning("trajectory %s failed: %s", trajectory.id, error)
-                self._fail(trajectory, None, f"token attribution: {error}")
-                trajectory.seal("failed", cancel=False)
-                status = "failed"
+        async with graph_lock:
+            if trajectory.is_open:
+                try:
+                    turn.commit(
+                        graph,
+                        planned,
+                        messages=messages,
+                        reply=replay,
+                        reply_match=key(replay),
+                        output=output,
+                        call=call,
+                    )
+                    recorded = True
+                except turn.TokenError as error:
+                    logger.warning("trajectory %s failed: %s", trajectory.id, error)
+                    self._fail(trajectory, None, f"token attribution: {error}")
+                    trajectory.seal("failed", cancel=False)
+                    status = "failed"
         body_out = dialect.reply(chat, sampled)
         headers = {STATUS_HEADER: status}
         if not chat.stream:
