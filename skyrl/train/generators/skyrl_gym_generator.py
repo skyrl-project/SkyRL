@@ -823,9 +823,11 @@ class SkyRLGymGenerator(GeneratorInterface):
             ConversationType: Updated chat history with assistant response and observations appended.
                 The EOS token is removed from output if present, as it will be reapplied by the chat template.
         """
-        # remove eos token from end of output if it exists, since it will be reapplied by the chat template
-        if output.endswith(self.tokenizer.eos_token):
-            output = output[: -len(self.tokenizer.eos_token)]
+        # remove eos token from end of output if it exists, since it will be reapplied by the chat template.
+        # A tokenizer may define no EOS token when the model's stop token is only in its config.
+        eos_token = self.tokenizer.eos_token
+        if eos_token and output.endswith(eos_token):
+            output = output[: -len(eos_token)]
 
         # Add assistant response to chat history
         chat_history += [{"role": "assistant", "content": output}]

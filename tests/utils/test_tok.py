@@ -27,6 +27,28 @@ def test_pad_defaults_to_config_eos_when_tokenizer_has_none(tmp_path):
     assert (tokenizer.pad_token, tokenizer.pad_token_id) == ("<end_turn>", 3)
 
 
+def test_pad_skips_config_eos_ids_outside_the_vocab(tmp_path):
+    path = _save_tokenizer(tmp_path)
+    LlamaConfig(vocab_size=4, eos_token_id=[6, 3]).save_pretrained(path)
+    tokenizer = get_tokenizer(path)
+    assert (tokenizer.pad_token, tokenizer.pad_token_id) == ("<end_turn>", 3)
+
+
+def test_config_eos_outside_the_vocab_raises_at_load(tmp_path):
+    path = _save_tokenizer(tmp_path)
+    LlamaConfig(vocab_size=4, eos_token_id=6).save_pretrained(path)
+    with pytest.raises(ValueError, match="no pad token and no EOS token"):
+        get_tokenizer(path)
+
+
+def test_pad_uses_config_from_the_tokenizer_subfolder(tmp_path):
+    LlamaConfig(vocab_size=4, eos_token_id=2).save_pretrained(tmp_path)
+    path = _save_tokenizer(tmp_path / "sub")
+    LlamaConfig(vocab_size=4, eos_token_id=3).save_pretrained(path)
+    tokenizer = get_tokenizer(str(tmp_path), subfolder="sub")
+    assert (tokenizer.pad_token, tokenizer.pad_token_id) == ("<end_turn>", 3)
+
+
 def test_no_pad_or_eos_anywhere_raises_at_load(tmp_path):
     path = _save_tokenizer(tmp_path)
     LlamaConfig(vocab_size=4, bos_token_id=None, eos_token_id=None).save_pretrained(path)
@@ -52,6 +74,13 @@ def processor_from_tokenizer(monkeypatch):
 def test_processor_pad_defaults_to_config_eos(tmp_path, processor_from_tokenizer):
     path = _save_tokenizer(tmp_path)
     LlamaConfig(vocab_size=4, eos_token_id=3).save_pretrained(path)
+    processor = tok.get_processor(path)
+    assert (processor.tokenizer.pad_token, processor.tokenizer.pad_token_id) == ("<end_turn>", 3)
+
+
+def test_processor_pad_skips_config_eos_ids_outside_the_vocab(tmp_path, processor_from_tokenizer):
+    path = _save_tokenizer(tmp_path)
+    LlamaConfig(vocab_size=4, eos_token_id=[6, 3]).save_pretrained(path)
     processor = tok.get_processor(path)
     assert (processor.tokenizer.pad_token, processor.tokenizer.pad_token_id) == ("<end_turn>", 3)
 
