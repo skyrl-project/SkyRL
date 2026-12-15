@@ -414,13 +414,13 @@ async def test_agent_loop_single_turn(
 
         expected_response_ids = mock_llm_output_ids.copy()
         if has_eos_in_mock:
-            # Had EOS: removed then re-added, so final IDs same as mock
+            # Sampled EOS is kept on the final turn, so final IDs same as mock
             expected_response_ids = mock_llm_output_ids
+            expected_loss_mask = [1] * len(expected_response_ids)
         else:
-            # No EOS: just add it
+            # No EOS sampled: finalization appends one, masked out of the loss
             expected_response_ids = mock_llm_output_ids + [mock_tokenizer.eos_token_id]
-
-        expected_loss_mask = [1] * len(expected_response_ids)
+            expected_loss_mask = [1] * len(mock_llm_output_ids) + [0]
 
     if logprobs_setting is not None:
         assert output.rollout_logprobs is not None
