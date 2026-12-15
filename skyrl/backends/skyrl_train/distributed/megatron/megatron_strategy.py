@@ -529,6 +529,17 @@ class MegatronStrategy(DistributedStrategy):
         if _async_calls is not None:
             _async_calls.maybe_finalize_async_calls(blocking=True)
 
+    @torch.no_grad()
+    def reload_main_params_from_model(self, optimizer) -> None:
+        """Copy the model's current weights into the optimizer's main params.
+
+        The DistributedOptimizer keeps an fp32 main copy of every trained weight and writes it
+        back over the model weights on each step. A checkpoint load that skips the optimizer
+        state changes only the model weights, so this refreshes the main copy to match them.
+        """
+        with _without_stub_optimizers(optimizer):
+            optimizer.reload_model_params()
+
     def finalize_pending_saves(self) -> None:
         """Block until any in-flight async checkpoint write completes.
 
