@@ -11,21 +11,6 @@ from transformers import (
 _CONFIG_LOCATION_KWARGS = ("subfolder", "revision", "token", "cache_dir", "local_files_only", "trust_remote_code")
 
 
-def _config_eos_token_ids(model_name_or_path, tokenizer_kwargs) -> list:
-    """The model config's ``eos_token_id`` (or its text config's), as a list; empty if none."""
-    config_kwargs = {k: tokenizer_kwargs[k] for k in _CONFIG_LOCATION_KWARGS if k in tokenizer_kwargs}
-    try:
-        config = AutoConfig.from_pretrained(model_name_or_path, **config_kwargs)
-    except (OSError, ValueError):
-        return []
-    eos = getattr(config, "eos_token_id", None)
-    if eos is None:
-        eos = getattr(config.get_text_config(), "eos_token_id", None)
-    if eos is None:
-        return []
-    return list(eos) if isinstance(eos, (list, tuple)) else [eos]
-
-
 def _default_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs) -> None:
     """Sets the pad token, if the tokenizer has none, to its EOS token, else to the first of the model
     config's EOS ids that is in the tokenizer's vocabulary (some models define their stop token only in
@@ -36,7 +21,16 @@ def _default_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs) -> None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
         tokenizer.pad_token = tokenizer.eos_token
         return
-    for pad_id in _config_eos_token_ids(model_name_or_path, tokenizer_kwargs):
+    config_kwargs = {k: tokenizer_kwargs[k] for k in _CONFIG_LOCATION_KWARGS if k in tokenizer_kwargs}
+    try:
+        config = AutoConfig.from_pretrained(model_name_or_path, **config_kwargs)
+    except (OSError, ValueError):
+        config = None
+    eos = getattr(config, "eos_token_id", None)
+    if eos is None and config is not None:
+        eos = getattr(config.get_text_config(), "eos_token_id", None)
+    eos_ids = [] if eos is None else list(eos) if isinstance(eos, (list, tuple)) else [eos]
+    for pad_id in eos_ids:
         pad_token = tokenizer.convert_ids_to_tokens(pad_id)
         if pad_token is not None:
             tokenizer.pad_token_id = pad_id
