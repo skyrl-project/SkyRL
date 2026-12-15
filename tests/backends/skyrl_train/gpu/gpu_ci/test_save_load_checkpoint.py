@@ -247,7 +247,8 @@ def test_save_load_checkpoint(ray_init_fixture, strategy, lora, fully_reshardabl
 
 @pytest.mark.megatron
 @pytest.mark.lora
-def test_weights_only_load_survives_optim_step(ray_init_fixture):
+@pytest.mark.parametrize("optimizer_cpu_offload", [False, True], ids=["gpu_optimizer", "optimizer_cpu_offload"])
+def test_weights_only_load_survives_optim_step(ray_init_fixture, optimizer_cpu_offload):
     """
     Test that a checkpoint loaded without its optimizer state stays loaded through the next step:
     1. Train one step and save a checkpoint
@@ -263,6 +264,11 @@ def test_weights_only_load_survives_optim_step(ray_init_fixture):
 
     cfg = get_test_actor_config("megatron")
     cfg.trainer.policy.model.lora = SkyRLLoraConfig(rank=32, alpha=32)
+    if optimizer_cpu_offload:
+        # HybridDeviceOptimizer keeps separate CPU and fp32 copies of the main params.
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["optimizer_cpu_offload"] = True
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["use_precision_aware_optimizer"] = True
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["optimizer_offload_fraction"] = 1
 
     checkpoint_dir = None
     try:
