@@ -9,6 +9,7 @@ The trainer interacts with the worker dispatch if all models are always on GPU.
 """
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -24,6 +25,7 @@ from skyrl.backends.skyrl_train.distributed.dispatch import (
 from skyrl.backends.skyrl_train.training_batch import (
     TrainingInputBatch,
 )
+from skyrl.backends.skyrl_train.utils.io import io
 from skyrl.backends.skyrl_train.workers.worker import PPORayActorGroup
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.utils import deadline
@@ -33,6 +35,12 @@ if TYPE_CHECKING:
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
         RemoteInferenceClient,
     )
+
+
+def _is_dynamic_remote_code_tokenizer(tokenizer) -> bool:
+    """Return True for trust_remote_code tokenizers defined under ``transformers_modules.*``,
+    which fail to unpickle on Ray workers without HF_MODULES_CACHE on ``sys.path``."""
+    return tokenizer is not None and type(tokenizer).__module__.startswith("transformers_modules")
 
 
 @dataclass
@@ -681,12 +689,19 @@ class WorkerDispatch:
         self._ensure_on_gpu(model, need_optimizer=True, need_model=True)
         self.ensure_active_adapter(model, model_id)
 
+        save_tokenizer_on_driver = _is_dynamic_remote_code_tokenizer(tokenizer)
         deadline.ray_get(
             self._actor_groups[model].async_run_ray_method(
-                "pass_through", "save_checkpoint", ckpt_dir=ckpt_dir, tokenizer=tokenizer
+                "pass_through",
+                "save_checkpoint",
+                ckpt_dir=ckpt_dir,
+                tokenizer=None if save_tokenizer_on_driver else tokenizer,
             ),
             "save_checkpoint",
         )
+        if save_tokenizer_on_driver:
+            with io.local_work_dir(os.path.join(ckpt_dir, "huggingface")) as work_dir:
+                tokenizer.save_pretrained(work_dir)
 
     def finalize_pending_saves(self, model: str) -> None:
         """Block until any in-flight async checkpoint write for ``model`` completes."""
@@ -729,10 +744,19 @@ class WorkerDispatch:
         """Save model in HuggingFace format."""
         self._ensure_on_gpu(model, need_optimizer=False, need_model=True)
 
+        save_tokenizer_on_driver = _is_dynamic_remote_code_tokenizer(tokenizer)
         deadline.ray_get(
-            self._actor_groups[model].async_run_ray_method("pass_through", "save_hf_model", export_dir, tokenizer),
+            self._actor_groups[model].async_run_ray_method(
+                "pass_through",
+                "save_hf_model",
+                export_dir,
+                None if save_tokenizer_on_driver else tokenizer,
+            ),
             "save_hf_model",
         )
+        if save_tokenizer_on_driver:
+            with io.local_work_dir(export_dir) as work_dir:
+                tokenizer.save_pretrained(work_dir)
 
     def init_model(self, model: str, model_path: str, num_training_steps: Optional[int] = None) -> None:
         """Initialize model from path. Offloads others in colocation group first."""

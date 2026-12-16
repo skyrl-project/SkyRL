@@ -162,3 +162,21 @@ class TestFindAndReservePort:
             for _, sock in sockets:
                 sock.close()
             blocker.close()
+
+    def test_occupied_specific_interface_port_is_skipped(self):
+        """A service listening on a specific IP (e.g. 127.0.0.1) must be skipped
+        even though wildcard bind with SO_REUSEADDR would succeed."""
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        base = blocker.getsockname()[1]
+        try:
+            port, sock = find_and_reserve_port(base)
+            try:
+                assert port != base, f"Reserved port {base} occupied on 127.0.0.1"
+                assert port > base
+            finally:
+                sock.close()
+            assert get_open_port(base) != base
+        finally:
+            blocker.close()
