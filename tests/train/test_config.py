@@ -256,6 +256,20 @@ def test_use_expandable_segments_forced_off_only_on_unsupported_device(monkeypat
     monkeypatch.setattr(device_utils, "_EXPANDABLE_SEGMENTS_UNSUPPORTED", {device_utils.device_type()})
     assert TrainerConfig(use_expandable_segments=True).use_expandable_segments is False
 
+    
+@pytest.mark.parametrize("value", ["0", None])
+def test_runtime_env_forwards_the_libfabric_shm_workaround(monkeypatch, value):
+    """FI_EFA_ENABLE_SHM_TRANSFER=0 (issue 2850) must reach the Ray workers that create a NIXL agent."""
+    monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
+    if value is None:
+        monkeypatch.delenv("FI_EFA_ENABLE_SHM_TRANSFER", raising=False)
+    else:
+        monkeypatch.setenv("FI_EFA_ENABLE_SHM_TRANSFER", value)
+
+    env_vars = prepare_runtime_environment(example_dummy_config())
+
+    assert env_vars.get("FI_EFA_ENABLE_SHM_TRANSFER") == value
+
 
 def test_runtime_env_supports_fsdp_without_megatron_configs(monkeypatch):
     monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
