@@ -86,9 +86,9 @@ def test_teacher_is_the_policy_output_depth_plus_one_tokens_later(cp, real, padd
         for rank in range(cp):
             teacher, positions = ret[rank][depth]
             assert teacher == [p + depth + 1 for p in positions], (rank, depth)
-        # Together the ranks keep every position whose teacher is a real token of the same segment.
+        # Together the ranks keep every position whose target, one token after its teacher, is real and in its segment.
         num_kept = sum(len(ret[rank][depth][1]) for rank in range(cp))
-        assert num_kept == sum(max(0, n - depth - 1) for n in real), depth
+        assert num_kept == sum(max(0, n - depth - 2) for n in real), depth
 
 
 class _TableModel(torch.nn.Module):
