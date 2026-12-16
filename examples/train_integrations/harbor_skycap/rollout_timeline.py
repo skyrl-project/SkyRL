@@ -50,6 +50,8 @@ class Rollout:
     #: Every call's prompt, summed: what the engine had to prefill without a prefix cache.
     prompt_tokens: int
     completion_tokens: int
+    #: When the trajectory opened, in epoch seconds: ``created + setup`` is the first call's start.
+    created: Optional[float]
     wall: Optional[float]
     setup: Optional[float]
     model: float
@@ -81,6 +83,7 @@ def timeline(document: Dict[str, Any]) -> Rollout:
         max_prompt_tokens=max(prompts, default=0),
         prompt_tokens=sum(prompts),
         completion_tokens=sum(int(usage.get("completion_tokens") or 0) for usage in usages),
+        created=created,
         wall=finished - created if created is not None and finished is not None else None,
         setup=calls[0]["t_start"] - created if calls and created is not None else None,
         model=sum(call["t_end"] - call["t_start"] for call in calls),
