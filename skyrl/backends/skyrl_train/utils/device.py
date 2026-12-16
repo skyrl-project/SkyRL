@@ -19,6 +19,10 @@ _VLLM_WORKER_CLS = {
     "xpu": "vllm.v1.worker.xpu_worker.XPUWorker",
 }
 
+# Accelerators whose allocator must disable expandable_segments.
+# TODO: Remove "xpu" from _EXPANDABLE_SEGMENTS_UNSUPPORTED once XCCL supports it.
+_EXPANDABLE_SEGMENTS_UNSUPPORTED = {"xpu"}
+
 
 def device_type() -> str:
     """Return the device type training runs on. Eg: ``"cuda"`` or ``"xpu"``.
@@ -48,3 +52,9 @@ def vllm_worker_cls() -> str:
     """Return vLLM's default worker class for ``device_type()``. Eg: ``"vllm.v1.worker.gpu_worker.Worker"``."""
 
     return _VLLM_WORKER_CLS[device_type()]
+
+
+def expandable_segments_supported() -> bool:
+    """Return whether ``device_type()``'s allocator may use ``expandable_segments``."""
+
+    return device_type() not in _EXPANDABLE_SEGMENTS_UNSUPPORTED
