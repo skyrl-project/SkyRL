@@ -19,7 +19,12 @@
 #   DIFFICULTY                the SWE-bench Verified difficulty label to prepare (default "<15 min fix")
 #   MAX_CONCURRENCY           trials (so sandboxes) in flight at once (default 64). The Daytona org is
 #                             shared: keep it well under what others leave free
-#   SANDBOX_OWNER             required: the `owner` label on every sandbox; `run` is the experiment name
+#   SANDBOX=daytona|ray       where each trial's sandbox runs (default daytona). ray runs it as a gVisor sandbox on
+#                             this run's Ray cluster (skyrl.integration.ray_sandbox): no Daytona key, owner label,
+#                             snapshots or snapshot quota. Every node needs Ray's sandbox tools and the Ray commit
+#                             of RAY_WHEEL (default: Ray master 78e4b1f713); each sandbox reserves RAY_SANDBOX_CPUS
+#                             CPUs (default 0.25) and SANDBOX_MEMORY_MB of the node's memory
+#   SANDBOX_OWNER             required for daytona: the `owner` label on every sandbox; `run` is the experiment name
 #   SANDBOX_IDLE_MINUTES      Daytona stops a sandbox idle this long and then deletes it (default 30)
 #   SANDBOX_CPUS, SANDBOX_MEMORY_MB, SANDBOX_STORAGE_MB   per sandbox (default 1, 4096, 10240)
 #   SNAPSHOTS=1|0             start sandboxes from build_snapshots.py's Daytona snapshots (default 1). Without
@@ -50,7 +55,17 @@ SIBLING=examples/train_integrations/harbor_skycap/swebench_multimodal
 #-----------------------
 # Knobs
 #-----------------------
-: "${SANDBOX_OWNER:?set SANDBOX_OWNER, the owner label every sandbox of this run carries}"
+SANDBOX="${SANDBOX:-daytona}"
+case "$SANDBOX" in
+  daytona) : "${SANDBOX_OWNER:?set SANDBOX_OWNER, the owner label every sandbox of this run carries}" ;;
+  ray) ;;
+  *) echo "SANDBOX must be daytona or ray, got $SANDBOX" >&2; exit 1 ;;
+esac
+RAY_SANDBOX_CPUS="${RAY_SANDBOX_CPUS:-0.25}"
+# SANDBOX=ray: by default the job layers on the Ray master wheel with the sandbox fixes (until Ray 2.61).
+if [[ "$SANDBOX" == ray ]]; then
+  source "$REPO/examples/train_integrations/harbor/ray_sandbox_wheel.sh"
+fi
 MODE="${MODE:-train}"
 DAYTONA_KEY_FILE="${DAYTONA_KEY_FILE:-$HOME/.config/skyrl/daytona.env}"
 WANDB_KEY_FILE="${WANDB_KEY_FILE:-$HOME/default/wandb_key.key}"
@@ -111,12 +126,14 @@ SUBSET_DIR="$RUN_DIR/tasks"
 #-----------------------
 # Credentials
 #-----------------------
-[[ -f "$DAYTONA_KEY_FILE" ]] || { echo "no Daytona credentials at $DAYTONA_KEY_FILE" >&2; exit 1; }
-set -a
-# shellcheck disable=SC1090
-source "$DAYTONA_KEY_FILE"
-set +a
-: "${DAYTONA_API_KEY:?$DAYTONA_KEY_FILE must set DAYTONA_API_KEY}"
+if [[ "$SANDBOX" == daytona ]]; then
+  [[ -f "$DAYTONA_KEY_FILE" ]] || { echo "no Daytona credentials at $DAYTONA_KEY_FILE" >&2; exit 1; }
+  set -a
+  # shellcheck disable=SC1090
+  source "$DAYTONA_KEY_FILE"
+  set +a
+  : "${DAYTONA_API_KEY:?$DAYTONA_KEY_FILE must set DAYTONA_API_KEY}"
+fi
 if [[ -z "${WANDB_API_KEY:-}" && -f "$WANDB_KEY_FILE" ]]; then
   set -a
   # shellcheck disable=SC1090
@@ -172,15 +189,30 @@ AGENT_CONFIG="$RUN_DIR/mini_swe_agent.yaml"
 sed "s/^  step_limit: [0-9]*$/  step_limit: $STEP_LIMIT/" "$SIBLING/mini_swe_agent_textbased.yaml" > "$AGENT_CONFIG"
 grep -q "^  step_limit: $STEP_LIMIT$" "$AGENT_CONFIG" || { echo "could not set step_limit in $AGENT_CONFIG" >&2; exit 1; }
 echo "==> $MODE: $NUM_PROMPTS tasks x $GROUP_SIZE samples, $EPOCHS passes, LR $LR, at most $MAX_CONCURRENCY sandboxes at once"
-echo "==> sandboxes labelled owner=$SANDBOX_OWNER run=$EXPERIMENT, deleted after ${SANDBOX_IDLE_MINUTES}m idle"
-
-if [[ "$SNAPSHOTS" == 1 ]]; then
+if [[ "$SANDBOX" == ray ]]; then
+  echo "==> Ray sandboxes on this run's Ray cluster, each reserving $RAY_SANDBOX_CPUS CPU and $SANDBOX_MEMORY_MB MB"
+  SANDBOX_ARGS=(
+    harbor_trial_config.environment.import_path=skyrl.integration.ray_sandbox.harbor_env:RaySandboxEnvironment
+    harbor_trial_config.environment.kwargs.reserve_cpus="$RAY_SANDBOX_CPUS"
+  )
+elif [[ "$SNAPSHOTS" == 1 ]]; then
+  echo "==> sandboxes labelled owner=$SANDBOX_OWNER run=$EXPERIMENT, deleted after ${SANDBOX_IDLE_MINUTES}m idle"
   # build_snapshots.py --name swebv names each snapshot after the sandbox size and the task; Harbor fills in {name}.
   SNAPSHOT_PREFIX="swebv-c${SANDBOX_CPUS}m$((SANDBOX_MEMORY_MB / 1024))d$((SANDBOX_STORAGE_MB / 1024))-"
   echo "==> sandboxes start from snapshots ${SNAPSHOT_PREFIX}<task> (build them with $SIBLING/build_snapshots.py --name swebv)"
   SANDBOX_ARGS=(harbor_trial_config.environment.kwargs.snapshot_template_name="${SNAPSHOT_PREFIX}{name}")
 else
+  echo "==> sandboxes labelled owner=$SANDBOX_OWNER run=$EXPERIMENT, deleted after ${SANDBOX_IDLE_MINUTES}m idle"
   SANDBOX_ARGS=()
+fi
+if [[ "$SANDBOX" == daytona ]]; then
+  SANDBOX_ARGS+=(
+    harbor_trial_config.environment.kwargs.labels.owner="$SANDBOX_OWNER"
+    harbor_trial_config.environment.kwargs.labels.project=skyrl-swebv
+    harbor_trial_config.environment.kwargs.labels.run="$EXPERIMENT"
+    harbor_trial_config.environment.kwargs.auto_stop_interval_mins="$SANDBOX_IDLE_MINUTES"
+    harbor_trial_config.environment.kwargs.auto_delete_interval_mins=0
+  )
 fi
 case "$PACKING" in
   0) REMOVE_MICROBATCH_PADDING=false ;;
@@ -236,7 +268,17 @@ echo "==> experiment $EXPERIMENT in $RUN_DIR"
 #-----------------------
 # Run
 #-----------------------
-uv run --isolated --extra "$STRATEGY" --extra harbor --extra skycap \
+UV_WITH=()
+if [[ "$SANDBOX" == ray ]]; then
+  # The Ray sandbox environment reads the task Dockerfile's WORKDIR with Harbor's parse_dockerfile_workdir,
+  # which imports dockerfile_parse; the harbor extra does not install it on this branch.
+  UV_WITH+=(--with "dockerfile-parse>=2.0.1")
+fi
+if [[ -n "${RAY_WHEEL:-}" ]]; then
+  # No spaces: Ray's uv hook rejoins the uv run arguments without quoting (ray-project/ray#68156).
+  UV_WITH+=(--with "ray[default]@$RAY_WHEEL")
+fi
+uv run --isolated --extra "$STRATEGY" --extra harbor --extra skycap "${UV_WITH[@]}" \
   -m examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap \
   data.train_data="['$SUBSET_DIR']" \
   trainer.policy.model.path="$MODEL" \
@@ -255,11 +297,6 @@ uv run --isolated --extra "$STRATEGY" --extra harbor --extra skycap \
   harbor_trial_config.agent.override_timeout_sec="$AGENT_TIMEOUT_SEC" \
   harbor_trial_config.agent.kwargs.config_file="$AGENT_CONFIG" \
   harbor_trial_config.agent.kwargs.version="$MINI_SWE_AGENT_VERSION" \
-  harbor_trial_config.environment.kwargs.labels.owner="$SANDBOX_OWNER" \
-  harbor_trial_config.environment.kwargs.labels.project=skyrl-swebv \
-  harbor_trial_config.environment.kwargs.labels.run="$EXPERIMENT" \
-  harbor_trial_config.environment.kwargs.auto_stop_interval_mins="$SANDBOX_IDLE_MINUTES" \
-  harbor_trial_config.environment.kwargs.auto_delete_interval_mins=0 \
   harbor_trial_config.environment.override_cpus="$SANDBOX_CPUS" \
   harbor_trial_config.environment.override_memory_mb="$SANDBOX_MEMORY_MB" \
   harbor_trial_config.environment.override_storage_mb="$SANDBOX_STORAGE_MB" \
@@ -313,4 +350,4 @@ echo "==> done: $EXPERIMENT"
 echo "    skycap records: $RUN_DIR/skycap"
 echo "    Harbor trials:  $RUN_DIR/trials"
 echo "    timeline:       uv run --isolated --extra skycap python examples/train_integrations/harbor_skycap/rollout_timeline.py $RUN_DIR/skycap"
-echo "    leftover sandboxes: labelled owner=$SANDBOX_OWNER run=$EXPERIMENT, deleted after ${SANDBOX_IDLE_MINUTES}m idle"
+[[ "$SANDBOX" != daytona ]] || echo "    leftover sandboxes: labelled owner=$SANDBOX_OWNER run=$EXPERIMENT, deleted after ${SANDBOX_IDLE_MINUTES}m idle"
