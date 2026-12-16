@@ -25,11 +25,25 @@ def test_pad_defaults_to_config_eos_when_tokenizer_has_none(tmp_path):
     LlamaConfig(vocab_size=4, eos_token_id=3).save_pretrained(path)
     tokenizer = get_tokenizer(path)
     assert (tokenizer.pad_token, tokenizer.pad_token_id) == ("<end_turn>", 3)
+    assert (tokenizer.eos_token, tokenizer.eos_token_id) == ("<end_turn>", 3)
+
+
+def test_eos_defaults_to_config_eos_when_tokenizer_has_pad(tmp_path):
+    path = _save_tokenizer(tmp_path, pad_token="b")
+    LlamaConfig(vocab_size=4, eos_token_id=3).save_pretrained(path)
+    tokenizer = get_tokenizer(path)
+    assert (tokenizer.pad_token, tokenizer.pad_token_id) == ("b", 1)
+    assert (tokenizer.eos_token, tokenizer.eos_token_id) == ("<end_turn>", 3)
+
+
+def test_pad_without_eos_anywhere_loads(tmp_path):
+    tokenizer = get_tokenizer(_save_tokenizer(tmp_path, pad_token="b"))
+    assert (tokenizer.pad_token_id, tokenizer.eos_token_id) == (1, None)
 
 
 def test_pad_skips_config_eos_ids_outside_the_vocab(tmp_path):
     path = _save_tokenizer(tmp_path)
-    LlamaConfig(vocab_size=4, eos_token_id=[6, 3]).save_pretrained(path)
+    LlamaConfig(vocab_size=4, eos_token_id=[-1, 6, 3]).save_pretrained(path)
     tokenizer = get_tokenizer(path)
     assert (tokenizer.pad_token, tokenizer.pad_token_id) == ("<end_turn>", 3)
 
@@ -76,6 +90,7 @@ def test_processor_pad_defaults_to_config_eos(tmp_path, processor_from_tokenizer
     LlamaConfig(vocab_size=4, eos_token_id=3).save_pretrained(path)
     processor = tok.get_processor(path)
     assert (processor.tokenizer.pad_token, processor.tokenizer.pad_token_id) == ("<end_turn>", 3)
+    assert processor.tokenizer.eos_token_id == 3
 
 
 def test_processor_pad_skips_config_eos_ids_outside_the_vocab(tmp_path, processor_from_tokenizer):
