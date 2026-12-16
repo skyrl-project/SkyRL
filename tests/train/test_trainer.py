@@ -18,6 +18,10 @@ from skyrl.backends.skyrl_train.training_batch import (
 from skyrl.backends.skyrl_train.utils.loss_normalization import (
     MinibatchLossNormalization,
 )
+from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    AdaptiveKLController,
+    FixedKLController,
+)
 from skyrl.backends.skyrl_train.workers.worker import CriticWorkerBase, PolicyWorkerBase
 from skyrl.backends.skyrl_train.workers.worker_utils import BatchIterator
 from skyrl.train.config import SkyRLTrainConfig
@@ -762,3 +766,142 @@ def test_batch_advantage_normalization_ignores_padding_rows():
     real = data["advantages"][data["response_mask"].bool()]
     expected = (real - real.mean()) / real.std(unbiased=False) / data["loss_mask"].sum()
     torch.testing.assert_close(normalize(data)[data["response_mask"].bool()], expected)
+
+
+def _adaptive_kl_trainer(cfg: SkyRLTrainConfig) -> RayPPOTrainer:
+    trainer = RayPPOTrainer(
+        cfg=cfg,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=DummyDataset(),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    trainer.dispatch = MagicMock()
+    trainer.train_dataloader = MagicMock()
+    trainer.train_dataloader.state_dict.return_value = {}
+    trainer._cleanup_old_checkpoints = MagicMock()
+    return trainer
+
+
+def test_adaptive_reward_kl_coef_survives_checkpoint_resume(dummy_config, tmp_path):
+    """The adaptive reward-KL controller exists before `train()` (so the fully-async trainer, which
+    overrides `train()`, has one too) and its coefficient is restored on resume instead of resetting
+    to `kl_loss_coef`."""
+    dummy_config.trainer.algorithm.use_kl_in_reward = True
+    dummy_config.trainer.algorithm.use_kl_loss = False
+    dummy_config.trainer.algorithm.kl_loss_coef = 0.05
+    dummy_config.trainer.algorithm.kl_ctrl.type = "adaptive"
+    dummy_config.trainer.algorithm.kl_ctrl.kl_target = 0.1
+    dummy_config.trainer.algorithm.kl_ctrl.horizon = 100
+    dummy_config.trainer.ckpt_path = str(tmp_path)
+
+    trainer = _adaptive_kl_trainer(dummy_config)
+    assert isinstance(trainer.reward_kl_controller, AdaptiveKLController)
+    # Observed KL far above target: the coefficient grows every step.
+    for _ in range(5):
+        trainer.reward_kl_controller.update(current=1.0, n_steps=50)
+    adapted_coef = trainer.reward_kl_controller.value
+    assert adapted_coef == approx(0.05 * 1.1**5)
+    trainer.global_step = 5
+    trainer.save_checkpoints()
+
+    dummy_config.trainer.resume_mode = "latest"
+    resumed = _adaptive_kl_trainer(dummy_config)
+    global_step, _ = resumed.load_checkpoints()
+    assert global_step == 5
+    assert resumed.reward_kl_controller.value == approx(adapted_coef)
+
+
+def test_fixed_reward_kl_coef_not_overridden_on_resume(dummy_config, tmp_path):
+    """Resuming with a fixed controller keeps the configured `kl_loss_coef`, even when the checkpoint
+    came from an adaptive run whose coefficient had moved."""
+    dummy_config.trainer.algorithm.use_kl_in_reward = True
+    dummy_config.trainer.algorithm.use_kl_loss = False
+    dummy_config.trainer.algorithm.kl_loss_coef = 0.05
+    dummy_config.trainer.algorithm.kl_ctrl.type = "adaptive"
+    dummy_config.trainer.algorithm.kl_ctrl.horizon = 100
+    dummy_config.trainer.ckpt_path = str(tmp_path)
+
+    trainer = _adaptive_kl_trainer(dummy_config)
+    trainer.reward_kl_controller.update(current=1.0, n_steps=50)
+    assert trainer.reward_kl_controller.value != approx(0.05)
+    trainer.global_step = 1
+    trainer.save_checkpoints()
+
+    dummy_config.trainer.resume_mode = "latest"
+    dummy_config.trainer.algorithm.kl_ctrl.type = "fixed"
+    dummy_config.trainer.algorithm.kl_loss_coef = 0.02
+    resumed = _adaptive_kl_trainer(dummy_config)
+    resumed.load_checkpoints()
+    assert isinstance(resumed.reward_kl_controller, FixedKLController)
+    assert resumed.reward_kl_controller.value == approx(0.02)
+
+
+def _load_skyrl_agent_trainer_module(monkeypatch):
+    """Load SkyRL-Agent's trainer module from its file: the `skyrl_agent` package `__init__` pulls in
+    the agent runtimes, which the trainer module does not need."""
+    import importlib.util
+    from pathlib import Path
+
+    from skyrl.backends.skyrl_train.utils import ppo_utils
+
+    # The module registers a "loop" advantage estimator on import; keep the global registry untouched.
+    monkeypatch.setattr(ppo_utils, "register_advantage_estimator", lambda name: (lambda fn: fn))
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "skyrl-agent"
+        / "skyrl_agent"
+        / "integrations"
+        / "skyrl_train"
+        / "trainer.py"
+    )
+    spec = importlib.util.spec_from_file_location("_skyrl_agent_skyrl_train_trainer", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_skyrl_agent_trainer_keeps_restored_reward_kl_coef(dummy_config, monkeypatch):
+    """`SkyRLAgentPPOTrainer.train()` must not replace the controller that `load_checkpoints()` restored."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from skyrl.train.utils.trainer_utils import ResumeMode
+
+    agent_trainer_module = _load_skyrl_agent_trainer_module(monkeypatch)
+    dummy_config.trainer.algorithm.use_kl_in_reward = True
+    dummy_config.trainer.algorithm.use_kl_loss = False
+    dummy_config.trainer.algorithm.kl_loss_coef = 0.05
+    dummy_config.trainer.algorithm.kl_ctrl.type = "adaptive"
+    dummy_config.trainer.epochs = 0
+    dummy_config.trainer.eval_interval = 0
+    dummy_config.trainer.ckpt_interval = 0
+    dummy_config.trainer.hf_save_interval = 0
+
+    # Bypass __init__ (it rebuilds the dataloaders); set what `train()` reads before its loop.
+    trainer = agent_trainer_module.SkyRLAgentPPOTrainer.__new__(agent_trainer_module.SkyRLAgentPPOTrainer)
+    RayPPOTrainer.__init__(
+        trainer,
+        cfg=dummy_config,
+        tracker=MagicMock(),
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    trainer.colocate_all = False
+    trainer.resume_mode = ResumeMode.LATEST
+    trainer.init_weight_sync_state = MagicMock()
+    trainer.dispatch = MagicMock()
+    trainer.dispatch.save_weights_for_sampler = AsyncMock()
+
+    def _load_checkpoints():
+        trainer.reward_kl_controller.value = 0.42
+        return 3, "global_step_3"
+
+    trainer.load_checkpoints = _load_checkpoints
+    asyncio.run(trainer.train())
+    assert trainer.reward_kl_controller.value == approx(0.42)

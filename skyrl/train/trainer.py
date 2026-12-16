@@ -163,7 +163,11 @@ class RayPPOTrainer:
 
         self.dynamic_sampling_state: Optional[DynamicSamplingState] = None
 
-        self.reward_kl_controller: Optional[Union[FixedKLController, AdaptiveKLController]] = None
+        # Created here rather than in `train()` so subclasses that override `train()` (fully async) get it
+        # too, and so `load_checkpoints()` can restore an adaptive coefficient into it.
+        self.reward_kl_controller: Optional[Union[FixedKLController, AdaptiveKLController]] = (
+            get_kl_controller(cfg.trainer.algorithm) if cfg.trainer.algorithm.use_kl_in_reward else None
+        )
         self.dispatch: WorkerDispatch = None
 
         self._callback_handler = CallbackHandler(callbacks)
@@ -347,10 +351,6 @@ class RayPPOTrainer:
             self._fire("on_eval_end", metrics=eval_metrics)
             self._fire("on_log", logs=eval_metrics)
             self.tracker.log(eval_metrics, step=self.global_step, commit=True)
-
-        # initialize kl controller
-        if self.cfg.trainer.algorithm.use_kl_in_reward:
-            self.reward_kl_controller = get_kl_controller(self.cfg.trainer.algorithm)
 
         # main training loop
         pbar = tqdm(total=self.total_training_steps, initial=self.global_step, desc="Training Batches Processed")
@@ -1753,6 +1753,9 @@ class RayPPOTrainer:
             "global_step": self.global_step,
             "config": asdict(self.cfg),
         }
+        if isinstance(self.reward_kl_controller, AdaptiveKLController):
+            # The adaptive controller's coefficient evolves every step; persist it so resume continues from it.
+            trainer_state["reward_kl_coef"] = self.reward_kl_controller.value
         trainer_state_path = os.path.join(global_step_folder, "trainer_state.pt")
         with io.open_file(trainer_state_path, "wb") as f:
             torch.save(trainer_state, f)
@@ -1859,6 +1862,11 @@ class RayPPOTrainer:
         logger.info("Successfully loaded trainer state")
         if saved_global_step != global_step:
             logger.warning(f"Global step mismatch: path={global_step}, saved={saved_global_step}. Using path value.")
+        # Only an adaptive run saves its coefficient, and only an adaptive controller restores it: a fixed
+        # controller always uses the configured `kl_loss_coef`. Older checkpoints fall back to `kl_loss_coef`.
+        if isinstance(self.reward_kl_controller, AdaptiveKLController) and "reward_kl_coef" in trainer_state:
+            self.reward_kl_controller.value = float(trainer_state["reward_kl_coef"])
+            logger.info(f"Restored reward KL coefficient: {self.reward_kl_controller.value}")
 
         # 2. Load dataloader state if available
         if io.exists(dataloader_state_path):

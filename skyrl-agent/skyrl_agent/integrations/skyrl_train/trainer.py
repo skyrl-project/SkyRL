@@ -37,9 +37,6 @@ from skyrl.train.config import SkyRLTrainConfig
 from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
 from skyrl.train.generators.utils import prepare_generator_input, get_metrics_from_generator_output
 from skyrl.train.utils import Timer
-from skyrl.backends.skyrl_train.utils.ppo_utils import (
-    get_kl_controller,
-)
 from skyrl.train.utils.trainer_utils import (
     validate_generator_output,
     ResumeMode,
@@ -299,10 +296,6 @@ class SkyRLAgentPPOTrainer(RayPPOTrainer):
             with Timer("eval", self.all_timings):
                 eval_metrics = await self.eval()
                 self.tracker.log(eval_metrics, step=self.global_step, commit=True)
-
-        # initialize kl controller
-        if self.cfg.trainer.algorithm.use_kl_in_reward:
-            self.reward_kl_controller = get_kl_controller(self.cfg.trainer.algorithm)
 
         # main training loop
         pbar = tqdm(total=self.total_training_steps, initial=self.global_step, desc="Training Batches Processed")
