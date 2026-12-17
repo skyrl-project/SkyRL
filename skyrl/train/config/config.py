@@ -272,6 +272,29 @@ class MixedPrecisionConfig(BaseConfig):
 
 
 @dataclass
+class FSDPHFExportConfig(BaseConfig):
+    distributed_save: bool = False
+    """Write the FSDP->HF safetensors export from every rank instead of gathering the model on rank 0.
+
+    Each rank gathers the parameters one at a time, keeps about ``1/world_size`` of the bytes, and
+    streams them through a pinned host buffer into its own ``model-XXXXX-of-XXXXX.safetensors`` shard;
+    rank 0 writes the index, config and tokenizer. The tensors written are the same as with
+    ``save_pretrained``. Falls back to rank-0 ``save_pretrained`` for LoRA, tied weights, models whose
+    weights transformers converts on save, ``cpu_offload=True``, and whenever some rank cannot see the
+    export directory (for example a node-local ``export_path`` in a multi-node run). Only affects HF
+    exports from ``hf_save_interval`` or explicit ``save_hf_model`` calls; see
+    https://docs.skyrl.ai/docs/checkpointing-logging/checkpointing."""
+    staging_buffer_mb: int = 1024
+    """Size in MiB of the pinned host buffer each rank stages tensors through when
+    ``distributed_save`` is True. Allocated on the first distributed export and kept for later ones,
+    so the host memory cost is ``staging_buffer_mb`` per training GPU. Must be at least 2."""
+
+    def __post_init__(self) -> None:
+        if self.staging_buffer_mb < 2:
+            raise ValueError(f"staging_buffer_mb must be >= 2, got {self.staging_buffer_mb}")
+
+
+@dataclass
 class FSDPConfig(BaseConfig):
     cpu_offload: bool = False
     """Offload params and optimizer state to CPU during the forward pass.
@@ -294,6 +317,7 @@ class FSDPConfig(BaseConfig):
     mixed_precision: Optional[MixedPrecisionConfig] = None
     # specify wrap policy as a dict with `transformer_layer_cls_to_wrap` key for custom module based wrapping
     wrap_policy: dict = field(default_factory=dict)
+    hf_export_config: FSDPHFExportConfig = field(default_factory=FSDPHFExportConfig)
 
 
 # ---------------------------------------------------------------------------

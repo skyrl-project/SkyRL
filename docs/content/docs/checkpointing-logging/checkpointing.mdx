@@ -153,6 +153,41 @@ In addition to checkpointing, users can optionally save the policy model in Hugg
   - **Purpose**: Dtype of the floating-point weights in the export (policy and critic); `config.json` records the same dtype
   - **Options**: `null`, `"bfloat16"`, `"float16"`, `"float32"`
 
+### Distributed HuggingFace Export (FSDP)
+
+By default the FSDP export gathers the full state dict into rank 0's CPU memory and writes it with
+`save_pretrained`. Training waits for the whole gather and write, and rank 0 needs host memory for
+the full model (fp32 for full fine-tuning). With `distributed_save=true`, every rank gathers the
+parameters one at a time, keeps about `1/world_size` of the bytes, and streams them through a
+reusable pinned host buffer into its own `model-XXXXX-of-XXXXX.safetensors` shard. Rank 0 writes
+`model.safetensors.index.json`, the config, the tokenizer and, for VLMs, the processor. The tensors
+on disk are identical to the default path; only the file layout differs. This applies to the policy
+and critic exports triggered by `hf_save_interval` or by explicit `save_hf_model` calls.
+`hf_export_dtype` applies to both paths: each tensor is cast on the GPU before it is copied to the host.
+
+`trainer.policy.fsdp_config.hf_export_config.distributed_save`
+  - **Default**: `false`
+  - **Purpose**: Write the export from every rank instead of from rank 0. Also available as
+    `trainer.critic.fsdp_config.hf_export_config.distributed_save`.
+
+`trainer.policy.fsdp_config.hf_export_config.staging_buffer_mb`
+  - **Default**: `1024`
+  - **Purpose**: Size of the pinned host buffer each rank stages tensors through. It is allocated
+    on the first distributed export and kept for later ones, so it costs `staging_buffer_mb` of host
+    memory per training GPU for the rest of the run (8 GiB per 8-GPU node with the default). The
+    allocation is logged. Lower it if host memory is tight, for example when colocated inference
+    engines keep their weights in CPU memory while asleep.
+
+SkyRL uses the default rank-0 `save_pretrained` path, and logs why, when the distributed path
+cannot guarantee the same output:
+
+- LoRA policies (the export is written by PEFT).
+- Models with tied parameters, such as `tie_word_embeddings=true`.
+- Models whose weights transformers converts on save, such as fused MoE experts.
+- `fsdp_config.cpu_offload=true`.
+- Some rank cannot see rank 0's export directory, for example a node-local `export_path` in a
+  multi-node run, or a cloud `export_path` (staged in rank 0's local temp dir) in a multi-node run.
+
 ### Distributed HuggingFace Export (Megatron)
 
 By default the Megatron-to-HuggingFace safetensors export is written entirely from rank 0. For
