@@ -547,6 +547,7 @@ def build_router_args(
     decode_urls: Optional[List[str]] = None,
     prefill_bootstrap_ports: Optional[List[int]] = None,
     pd_kv_connector: Optional[str] = None,
+    policy: str = "consistent_hash",
 ):
     """Build ``RouterArgs`` for vllm-router from SkyRL config.
 
@@ -568,6 +569,7 @@ def build_router_args(
             for its engine_id and injects transfer ids per request.
         pd_kv_connector: vllm-router PD transfer flavor: ``"nixl"``
             (pull-based, default) or ``"mooncake"`` (push-based).
+        policy: Routing policy for uniform (non-PD) routing.
 
     Returns:
         A populated ``RouterArgs`` instance.
@@ -587,7 +589,7 @@ def build_router_args(
     kwargs: Dict[str, Any] = dict(
         host=default_bind_host(get_node_ip()),
         port=port,
-        policy="consistent_hash",
+        policy=policy,
     )
 
     if is_pd:

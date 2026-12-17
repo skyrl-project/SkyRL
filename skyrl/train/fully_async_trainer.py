@@ -483,7 +483,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         The default lets the dispatch pause generation, transfer the weights, and resume generation."""
         async with self._weight_sync_deadline():
             with self._phase_gauge.timed_phase("sync_weights", self.all_timings):
-                await self.dispatch.save_weights_for_sampler()
+                await self._sync_weights_with_fault_tolerance()
         # `sync_weights` above is the full bracket: it also pauses and
         # resumes generation, which under vLLM DP costs seconds of
         # coordinator quiesce that is not weight-sync work. The
@@ -584,6 +584,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         # sync weights to inference engines
         async with self._weight_sync_deadline(), Timer("sync_weights_to_inference_engines"):
             await self.dispatch.save_weights_for_sampler()
+
+        if self.server_health_manager is not None:
+            self.server_health_manager.start()
 
         # Per-step GPU utilization to the tracker. The base loop starts, flushes, and stops the
         # monitor itself. The async loop overrides train() and must wire it here.
@@ -848,6 +851,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self._profiler_stop()
             if self._ray_gpu_monitor is not None:
                 self._ray_gpu_monitor.stop()
+            if self.server_health_manager is not None:
+                self.server_health_manager.stop()
 
         pbar.close()
 

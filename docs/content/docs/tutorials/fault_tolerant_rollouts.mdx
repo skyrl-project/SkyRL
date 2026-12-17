@@ -1,0 +1,66 @@
+---
+title: "Fault-Tolerant Rollouts"
+---
+
+<Callout type="warn">
+Fault-tolerant rollouts need a vLLM build that serves `/health_generate` ([vllm#60505](https://github.com/vllm-project/vllm/pull/60505)). Training fails at startup if the inference servers do not serve it.
+</Callout>
+
+With fault-tolerant rollouts, a failed or hung inference server no longer stops training. SkyRL takes the failed server out of rotation, keeps generating on the remaining servers, starts a replacement, and only routes traffic to the replacement after it has received the current weights.
+
+Supported setups: SkyRL-managed vLLM servers behind the router, non-colocated (`trainer.placement.colocate_all=false`), without prefill/decode disaggregation. The synchronous and fully async trainers are supported.
+
+## Enabling it
+
+```bash
+uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_base \
+  trainer.placement.colocate_all=false \
+  trainer.fault_tolerance.enabled=true \
+  trainer.fault_tolerance.enable_inference_ft=true \
+  ...
+```
+
+## How it works
+
+A server group is one inference engine: its `data_parallel_size` vLLM servers step together, so a failure of any of them replaces the whole group. Each group gets its own placement group, so it can be torn down and recreated on its own.
+
+1. **Monitoring.** A background thread polls every server's `/health_generate` every `server_poll_interval_s`. vLLM answers 200 when the engine can run the model, and 503 with a reason otherwise.
+2. **Failover.** When a group fails, it is removed from the router right away. Requests that hit the failed server get a 5xx or lose their connection, and the client retries them through the router for up to `server_error_retry_window_s`. The router policy is `sticky_least_loaded`, so sessions on healthy servers keep their server (and its prefix cache) when servers are removed or added.
+3. **Replacement.** The failed group is shut down and an identical group is started on a fresh placement group, so Ray can place it on a healthy node.
+4. **Rejoining.** Before the next weight sync, the training workers are told the new server set, so the replacement receives that sync. Only after the sync is the replacement added to the router, so it never serves stale weights.
+
+### Health signals
+
+| `/health_generate` | Meaning | Action |
+| :---- | :---- | :---- |
+| 200 | Ready | None |
+| `sleeping` | Paused or asleep, e.g. for a weight sync | None |
+| `probe_timeout` | The engine did not answer within `health_generate_timeout_s`: a hung forward or collective, or one long step | Replace after `unhealthy_threshold` consecutive polls. Expected during a weight sync, when the engine is busy in the weight update. |
+| `stalled` | A busy engine made no progress for `stall_timeout_s`, e.g. requests waiting but zero tokens scheduled | Replace |
+| `probe_failed`, `engine_dead`, unreachable | The engine cannot run the model or is gone | Replace |
+
+`stalled` needs a vLLM build with busy-stall detection; other builds ignore `stall_timeout_s`.
+
+## Configuration
+
+All under `trainer.fault_tolerance`:
+
+| Key | Default | Meaning |
+| :---- | :---- | :---- |
+| `server_poll_interval_s` | 10 | Seconds between health polls. |
+| `health_generate_timeout_s` | 20 | How long vLLM waits for each engine rank before answering `probe_timeout`. |
+| `stall_timeout_s` | 60 | How long a busy engine rank may go without progress before vLLM answers `stalled`; `0` disables. |
+| `health_check_timeout_s` | 45 | HTTP timeout of one probe; must exceed `health_generate_timeout_s`. |
+| `unhealthy_threshold` | 2 | Consecutive probe timeouts before a group is replaced. |
+| `server_error_retry_window_s` | 600 | How long a request keeps retrying 5xx and connection errors after its first failure. |
+| `timeout_to_restore_servers_in_s` | 1800 | Timeout for one attempt at starting a replacement. |
+| `max_failures_to_handle` | 3 | Group failures, including failed replacement attempts, before the run fails. |
+
+Detecting a hang takes about `unhealthy_threshold * (server_poll_interval_s + health_generate_timeout_s)`; keep `server_error_retry_window_s` above that.
+
+## Limitations
+
+- **Failures during a weight sync are not handled.** The trainer is blocked in the sync until `trainer.weight_sync_timeout_s`, and then the run fails. If it is unset, each weight sync during training is bounded by 600 s, except the sync in which a replacement joins (it may catch up on many weight versions first). A server that fails during generation is handled at the next sync.
+- **Requests waiting on something outside the engine** (for example a long structured-output grammar compile) for longer than `stall_timeout_s` count as a stall. Raise or disable `stall_timeout_s` for such workloads.
+- **Weight sync backends.** Backends that keep state across syncs need their own `update_servers`; the delta backend has one. The others are torn down and re-initialized for the new server set, which is safe for stateless transports such as NCCL.
+- **Recovery time** is dominated by model load: a few minutes per replacement. Throughput while degraded is proportional to the remaining servers.

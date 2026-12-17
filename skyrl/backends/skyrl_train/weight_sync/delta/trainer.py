@@ -107,16 +107,30 @@ class DeltaTrainerWeightTransferEngine(SkyrlTrainerCapabilities, TrainerWeightTr
         if engine.is_sender:
             # No data-plane rendezvous; this builds each worker's local
             # checkpoint store and records the load format.
-            engine.client.init_weight_transfer_engine(
-                {
-                    "base_model_path": init_info.base_model_path,
-                    "local_checkpoint_dir": init_info.local_checkpoint_dir,
-                    "cloud_download_workers": init_info.cloud_download_workers,
-                    "checkpoint_load_format": init_info.checkpoint_load_format,
-                    "multi_thread_safetensors_max_workers": init_info.multi_thread_safetensors_max_workers,
-                }
-            )
+            engine.client.init_weight_transfer_engine(engine._receiver_init_payload())
         return engine
+
+    def update_servers(self, server_urls: list[str]) -> None:
+        """Sync to ``server_urls`` from now on, keeping the publisher (fault-tolerant rollouts).
+
+        Rebuilding the engine instead would restart the publisher at version 0 from a fresh
+        base snapshot, while surviving servers' local checkpoints are ahead. Receivers catch
+        up from their local checkpoint version by replaying deltas from ``sync_dir``, so a
+        replacement only needs the receiver init, which is idempotent on survivors.
+        """
+        self.client.set_server_urls(server_urls)
+        if self.is_sender:
+            self.client.init_weight_transfer_engine(self._receiver_init_payload())
+
+    def _receiver_init_payload(self) -> dict:
+        init_info = self._init_info
+        return {
+            "base_model_path": init_info.base_model_path,
+            "local_checkpoint_dir": init_info.local_checkpoint_dir,
+            "cloud_download_workers": init_info.cloud_download_workers,
+            "checkpoint_load_format": init_info.checkpoint_load_format,
+            "multi_thread_safetensors_max_workers": init_info.multi_thread_safetensors_max_workers,
+        }
 
     def skyrl_set_reset_prefix_cache(self, reset: bool) -> None:
         """Whether this round should reset the prefix cache inside the pause."""
