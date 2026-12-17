@@ -16,6 +16,7 @@ from skyrl.train.fully_async_trainer import (
     GeneratedOutputGroup,
     _AsyncDataloader,
     _AsyncStalenessManager,
+    _trajectory_ids,
 )
 from skyrl.train.utils.async_utils import BackgroundFailure
 
@@ -247,6 +248,16 @@ def _group(rewards, loss_masks, uid="u"):
     )
 
 
+def test_trajectory_ids_are_none_unless_every_group_has_them():
+    def group(ids):
+        return GeneratedOutputGroup(generator_output={"trajectory_ids": ids}, uid="u", global_step_when_scheduled=0)
+
+    assert _trajectory_ids([group(["a", "b"]), group(["c"])]) == ["a", "b", "c"]
+    # SkyRLGymGenerator sets None unless step-wise; other generators leave the field out.
+    assert _trajectory_ids([group(["a"]), group(None)]) is None
+    assert _trajectory_ids([group(["a"]), _group([1.0], [[1]])]) is None
+
+
 def test_should_keep_group():
     keep = FullyAsyncRayPPOTrainer._should_keep_group
 
@@ -365,7 +376,7 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"]])
 
     async def _collect(*_args, **_kwargs):
-        return [SimpleNamespace(uid=uid) for uid in next(step_groups)], [], False
+        return [SimpleNamespace(uid=uid, generator_output={}) for uid in next(step_groups)], [], False
 
     async def _train(*_args, **_kwargs):
         order.append("train")
