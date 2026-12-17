@@ -2126,6 +2126,13 @@ class TrainerConfig(BaseConfig):
 
         validate_hf_export_dtype(self.hf_export_dtype)
 
+        if self.use_expandable_segments:
+            from skyrl.backends.skyrl_train.utils.device import (
+                expandable_segments_supported,
+            )
+
+            self.use_expandable_segments = expandable_segments_supported()
+
         if self.logprobs_chunk_size is not None and (
             not isinstance(self.logprobs_chunk_size, int) or self.logprobs_chunk_size <= 0
         ):

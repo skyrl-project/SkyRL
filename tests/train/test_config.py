@@ -12,6 +12,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from skyrl.backends.skyrl_train.distributed.megatron import quantization_utils
+from skyrl.backends.skyrl_train.utils import device as device_utils
 from skyrl.train.config.config import (
     BaseConfig,
     DeltaWeightSyncConfig,
@@ -244,6 +245,16 @@ def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     env_vars = prepare_runtime_environment(example_dummy_config())
 
     assert env_vars["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] == "1"
+
+
+def test_use_expandable_segments_forced_off_only_on_unsupported_device(monkeypatch):
+    # No device is unsupported: the setting is kept.
+    monkeypatch.setattr(device_utils, "_EXPANDABLE_SEGMENTS_UNSUPPORTED", set())
+    assert TrainerConfig(use_expandable_segments=True).use_expandable_segments is True
+
+    # The current device is unsupported: the setting is forced off.
+    monkeypatch.setattr(device_utils, "_EXPANDABLE_SEGMENTS_UNSUPPORTED", {device_utils.device_type()})
+    assert TrainerConfig(use_expandable_segments=True).use_expandable_segments is False
 
 
 @pytest.mark.parametrize("value", ["0", None])
