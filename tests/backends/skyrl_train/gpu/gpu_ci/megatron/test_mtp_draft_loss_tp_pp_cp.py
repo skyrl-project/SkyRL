@@ -389,6 +389,8 @@ def _training_step_rank(world_size: int, rank: int, init_method: str, *, attenti
 @pytest.fixture(scope="module", params=ATTENTION_BACKENDS, ids=lambda backend: backend.name)
 def training_step(request, module_scoped_ray_init_fixture):
     """``compare_training_step_vs_native`` on 8 ranks of one node, per attention backend; one result per rank."""
+    if torch.cuda.device_count() < WORLD_SIZE:
+        pytest.skip(f"needs {WORLD_SIZE} GPUs on one node; only {torch.cuda.device_count()} present")
     backend = request.param
     results = run_on_one_node(functools.partial(_training_step_rank, attention_backend=backend), WORLD_SIZE)
     ref = results[0]["reference"]
