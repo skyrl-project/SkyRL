@@ -1,12 +1,13 @@
-"""SkyRL's real training step for the hard-label MTP draft loss at TP=2 x PP=2 x CP=2 == ``process_mtp_loss``.
+"""SkyRL's real training step for the hard-label MTP draft loss under TP, PP and CP == ``process_mtp_loss``.
 
 ``test_mtp_hard_label_loss_vs_native.py`` checks the hard-label loss op by op at TP=1/2 (its docstring explains why
 the two masks line up). Here ``MegatronModelWrapper.forward_backward_mini_batch`` itself runs, under Megatron's
 pipeline schedule and DDP, on the packed layout CP needs. So the parts that only matter across ranks run for real: the
 last stage laying out the token ids its MTP block re-embeds (``build_rank_microbatch``), the fused LM head's hand-off
-of the heads' sequence-parallel hidden states, and the CP-aware targets (``target_shift``). Layouts on 8 GPUs (DP
-fills the rest): TP=2 x PP=2 x CP=2, plus PP=2 and CP=2 alone to localize a failure, and PP=4 with virtual pipeline
-stages (VPP=2: the MTP block is in the last chunk of the last rank). Both MTP output paths (materialized logits,
+of the heads' sequence-parallel hidden states, and the CP-aware targets (``target_shift``). Layouts on 4 GPUs (DP
+fills the rest): TP=2 x PP=2, TP=2 x CP=2 and PP=2 x CP=2, plus PP=2 and CP=2 alone to localize a failure, and PP=4
+with virtual pipeline stages (VPP=2: the MTP block is in the last chunk of the last rank). A node with 8 GPUs also
+runs TP=2 x PP=2 x CP=2. Both MTP output paths (materialized logits,
 Triton fused LM head), each with and without logprob chunking. The batch runs as one microbatch, and split as the
 policy worker splits it with ``micro_train_batch_size_per_gpu=1``: one sample per microbatch, then the all-masked
 padding microbatches token-based batching appends to even out DP ranks. All of it on TE's fused attention backend
@@ -24,7 +25,7 @@ the reference MTP gradient saved in their place, to each layout, so every rank c
 TE has no fp32 attention under CP, so the core attention runs in fp16 on both sides; everything else is fp32. The
 policy loss gets zero advantages, so its gradient is exactly zero and the draft loss is the only gradient source.
 
-Run (needs 8 GPUs on one node)::
+Run (needs 4 GPUs on one node; 8 for the TP=2 x PP=2 x CP=2 layout)::
     uv run --isolated --extra dev --extra megatron pytest -s -vvv \
       tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_mtp_draft_loss_tp_pp_cp.py
 """
@@ -91,12 +92,15 @@ from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_mtp_hard_label_loss_vs_
     teardown_megatron,
 )
 
-WORLD_SIZE = 8
+# Ranks, one GPU each. Read on the driver only: a rank's process sees one GPU, so it takes the world size and the
+# cases as arguments.
+WORLD_SIZE = 8 if torch.cuda.device_count() >= 8 else 4
 NUM_LAYERS = 8  # one trunk layer per model chunk at PP=4 x VPP=2
 # (TP, PP, CP, VPP). VPP runs at PP=4: at PP=2 a rank's previous and next stage are the same rank, and megatron-core's
 # shape exchange (p2p_communication._communicate_shapes) then pairs a forward shape with a backward one, so the
 # interleaved schedule fails whenever packed microbatches differ in length, MTP or not.
-PARALLEL_LAYOUTS = ((2, 2, 2, 1), (1, 2, 1, 1), (1, 1, 2, 1), (1, 4, 1, 2))
+ALL_LAYOUTS = ((2, 2, 2, 1), (2, 2, 1, 1), (2, 1, 2, 1), (1, 2, 2, 1), (1, 2, 1, 1), (1, 1, 2, 1), (1, 4, 1, 2))
+PARALLEL_LAYOUTS = tuple(layout for layout in ALL_LAYOUTS if layout[0] * layout[1] * layout[2] <= WORLD_SIZE)
 # Rows of _make_rl_batch in each microbatch, and how many padding microbatches follow them (8 microbatches in all:
 # the interleaved schedule wants a multiple of PP).
 SPLITS = {"one_microbatch": ([[0, 1, 2, 3]], 0), "per_sample": ([[0], [1], [2], [3]], 4)}
@@ -284,10 +288,10 @@ def _train_step(
     return r, mtp_grads
 
 
-def compare_training_step_vs_native(ckpt_dir: str, attention_backend, cases=CASES) -> dict:
+def compare_training_step_vs_native(ckpt_dir: str, attention_backend, cases) -> dict:
     """Score one RL batch with SkyRL's training step for each (layout, split) against the TP=PP=CP=1 reference.
 
-    Collective over the world (8 ranks for the layouts above). ``ckpt_dir`` is an empty directory every rank sees.
+    Collective over the world (``WORLD_SIZE`` ranks). ``ckpt_dir`` is an empty directory every rank sees.
     """
     device = torch.device("cuda")
     batch = _make_rl_batch(device)
@@ -363,7 +367,7 @@ def compare_training_step_vs_native(ckpt_dir: str, attention_backend, cases=CASE
     return out
 
 
-def _training_step_rank(world_size: int, rank: int, init_method: str, *, attention_backend) -> dict:
+def _training_step_rank(world_size: int, rank: int, init_method: str, *, attention_backend, cases) -> dict:
     torch.cuda.set_device(0)
     torch.distributed.init_process_group("nccl", init_method=init_method, world_size=world_size, rank=rank)
     # This process only: fp16 core attention. As the worker sets it, flash_attn=True exports NVTE_FUSED_ATTN=0; the
@@ -377,7 +381,7 @@ def _training_step_rank(world_size: int, rank: int, init_method: str, *, attenti
     ckpt_dir = [tempfile.mkdtemp() if rank == 0 else None]  # the ranks share one node
     torch.distributed.broadcast_object_list(ckpt_dir)
     try:
-        out = compare_training_step_vs_native(ckpt_dir[0], attention_backend)
+        out = compare_training_step_vs_native(ckpt_dir[0], attention_backend, cases)
         torch.distributed.barrier()
     finally:  # no collective on the error path: the error reaches run_on_one_node, which kills the blocked peers
         if rank == 0:
@@ -388,11 +392,12 @@ def _training_step_rank(world_size: int, rank: int, init_method: str, *, attenti
 
 @pytest.fixture(scope="module", params=ATTENTION_BACKENDS, ids=lambda backend: backend.name)
 def training_step(request, module_scoped_ray_init_fixture):
-    """``compare_training_step_vs_native`` on 8 ranks of one node, per attention backend; one result per rank."""
+    """``compare_training_step_vs_native`` on every rank of one node, per attention backend; one result per rank."""
     if torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip(f"needs {WORLD_SIZE} GPUs on one node; only {torch.cuda.device_count()} present")
     backend = request.param
-    results = run_on_one_node(functools.partial(_training_step_rank, attention_backend=backend), WORLD_SIZE)
+    rank_fn = functools.partial(_training_step_rank, attention_backend=backend, cases=CASES)
+    results = run_on_one_node(rank_fn, WORLD_SIZE)
     ref = results[0]["reference"]
     print(f"\n===== {backend.name} reference (TP=PP=CP=1): loss {ref['loss']}, {ref['num_tokens']} tokens =====")
     for case, r in ref["tp1"]["skyrl"].items():
@@ -416,7 +421,7 @@ def training_step(request, module_scoped_ray_init_fixture):
 def test_mtp_hard_label_training_step_matches_process_mtp_loss(training_step, layout, split, head, chunk):
     ref = training_step[0]["reference"]
     runs = [(rank, res[layout]) for rank, res in enumerate(training_step)]
-    # The MTP layer lives on the last stage, one TP x CP x DP group: 8 / PP ranks.
+    # The MTP layer lives on the last stage, one TP x CP x DP group: WORLD_SIZE / PP ranks.
     assert sum(run["owns_mtp"] for _, run in runs) == WORLD_SIZE // layout[1]
     # Without CP the forward is bitwise the reference's; the fp16 attention backward moves the worst MTP gradient
     # entry by up to ~1.8e-4. CP splits that attention across ranks: per-token CE moves by up to ~7.5e-4, the loss
