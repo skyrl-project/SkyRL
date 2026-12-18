@@ -716,7 +716,9 @@ class WorkerDispatch:
         model_id: Optional[str] = None,
     ) -> None:
         """Load checkpoint for model."""
-        self._ensure_on_gpu(model, need_optimizer=load_optimizer_states, need_model=True)
+        # A weights-only load still writes the optimizer: Megatron refreshes its main params from
+        # the loaded weights.
+        self._ensure_on_gpu(model, need_optimizer=True, need_model=True)
         self.ensure_active_adapter(model, model_id)
 
         deadline.ray_get(
