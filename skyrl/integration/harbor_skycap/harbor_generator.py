@@ -194,8 +194,20 @@ class HarborSkycapGenerator(GeneratorInterface):
             mininterval=5,
         )
 
+        task_indices: dict[str, int] = {}
+        for tid in trajectory_ids:
+            task_indices.setdefault(str(tid.instance_id), len(task_indices))
+
         async def worker(index: int, prompt: ConversationType, trajectory_id: TrajectoryID) -> None:
-            outcomes[index] = await self._trial(prompt, trajectory_id, cache_salt, step, phase, attempts[index])
+            outcomes[index] = await self._trial(
+                prompt,
+                trajectory_id,
+                cache_salt,
+                step,
+                phase,
+                attempts[index],
+                task_idx=task_indices[str(trajectory_id.instance_id)],
+            )
             progress.update(1)
 
         try:
@@ -236,6 +248,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         step: Optional[int],
         phase: str,
         attempts: TrialAttempts,
+            task_idx: int | None = None,
     ) -> TrialOutcome:
         """One rollout, retried on unknown errors. Never raises: one failure must not cancel the batch.
 
@@ -248,7 +261,7 @@ class HarborSkycapGenerator(GeneratorInterface):
             prefix = f"Trajectory {trajectory_id} attempt {attempt + 1}/{MAX_NUM_RETRIES_PER_TRIAL}"
             attempts.start()
             try:
-                outcome = await self._attempt(prompt, trajectory_id, cache_salt, step, phase, attempt, attempts)
+                outcome = await self._attempt(prompt, trajectory_id, cache_salt, step, phase, attempt, attempts, task_idx=task_idx)
             except PathRuleError as error:
                 logger.error(f"{prefix}: path rule {self.train_paths!r} failed, not retrying: {error}")
                 attempts.fail(error)
@@ -278,11 +291,13 @@ class HarborSkycapGenerator(GeneratorInterface):
         phase: str,
         attempt: int,
         attempts: TrialAttempts,
+        task_idx: int | None = None,
     ) -> TrialOutcome:
         """One attempt on its own trajectory, so a retry never shares a graph with the attempt it replaces."""
         meta = {
             "task": str(prompt),
             "instance_id": str(trajectory_id.instance_id),
+            "task_idx": task_idx,
             "repetition_id": trajectory_id.repetition_id,
             "step": step,
             "attempt": attempt,
