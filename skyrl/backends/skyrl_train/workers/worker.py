@@ -1225,7 +1225,7 @@ class PolicyWorkerBase(Worker):
                 attention_mask=attention_mask,
                 temperature=self.cfg.algorithm.temperature,
                 return_output=True,
-                compute_entropy=True,
+                compute_entropy=bool(self.cfg.algorithm.use_entropy_loss),
                 entropy_requires_grad=self.cfg.algorithm.use_entropy_loss,
                 pixel_values=experience.pixel_values,
                 image_grid_thw=experience.image_grid_thw,
@@ -1316,10 +1316,12 @@ class PolicyWorkerBase(Worker):
             # entropy loss
             with torch.set_grad_enabled(self.cfg.algorithm.use_entropy_loss):
                 # batch_size, seqlen
-                entropy_BS = output["entropy"]
-                entropy_BS = entropy_BS[:, -num_actions - 1 : -1]
-                entropy = masked_mean(entropy_BS, loss_mask)
-                entropy = loss_normalization.token_mean_contribution(entropy, loss_mask)
+                if "entropy" in output and output["entropy"] is not None:
+                    entropy_BS = output["entropy"][:, -num_actions - 1 : -1]
+                    entropy = masked_mean(entropy_BS, loss_mask)
+                    entropy = loss_normalization.token_mean_contribution(entropy, loss_mask)
+                else:
+                    entropy = torch.tensor(0.0, device=sequences.device)
 
             if self.cfg.algorithm.use_entropy_loss:
                 entropy_loss_term = entropy * self.cfg.algorithm.entropy_loss_coef
