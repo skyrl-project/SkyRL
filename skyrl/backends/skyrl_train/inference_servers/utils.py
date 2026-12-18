@@ -337,6 +337,10 @@ def build_vllm_cli_args(cfg: SkyRLTrainConfig) -> Namespace:
     # Sleep mode is required for colocated (offload/backload each step) and also when
     # non-colocated weight sync opts into offloading the KV cache around the sync.
     args.enable_sleep_mode = cfg.trainer.placement.colocate_all or ie_cfg.offload_kv_for_weight_sync
+    if args.enable_sleep_mode:
+        # vLLM's extensible KV cache (default since 0.34) lives outside the CuMem pool that
+        # NewInferenceWorkerWrap.skyrl_sleep_for_weight_sync sleeps, which would then free no KV memory.
+        args.enable_extensible_kv_cache = False
     args.enable_return_routed_experts = ie_cfg.enable_return_routed_experts
     args.weight_transfer_config = WeightTransferConfig(
         backend=get_vllm_receive_backend(ie_cfg.weight_sync_backend, cfg.trainer.placement.colocate_all),

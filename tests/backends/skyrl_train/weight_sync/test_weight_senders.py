@@ -486,7 +486,7 @@ def test_packed_buffer_floor_honours_the_source_minimum():
 
 @pytest.mark.parametrize("backend", ["nccl", "ipc"])
 def test_trainer_init_does_not_compute_the_source_metadata(monkeypatch, backend):
-    """vLLM 0.33's NCCL/IPC ``trainer_init`` reads ``source.metadata``. For a Megatron source that
+    """vLLM's NCCL/IPC ``trainer_init`` (since 0.33) reads ``source.metadata``. For a Megatron source that
     is a full export, which at init can run against an offloaded model; it must wait for the first
     send, and must not be cached empty."""
     from functools import cached_property

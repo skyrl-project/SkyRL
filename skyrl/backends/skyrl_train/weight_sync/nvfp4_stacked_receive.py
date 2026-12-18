@@ -14,7 +14,8 @@ path. A layer with no expert module on this worker (a layer of another pipeline 
 the model's own loader applies its stage checks.
 
 Pinned to vLLM's layerwise reload internals (``vllm/model_executor/model_loader/reload/``; written for 0.32,
-re-checked unchanged in 0.33). If they cannot be imported, every layer takes the fallback.
+re-checked for 0.35). If they cannot be imported, every layer takes the fallback. SkyRL pins
+``VLLM_RELOAD_MODE=layerwise``: under direct reload every layer would take the fallback.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ from __future__ import annotations
 import logging
 import os
 import time
-from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -224,46 +224,20 @@ class Nvfp4StackedReceiver:
 
 
 def process_layer_with_direct_copy(module: torch.nn.Module, info: Any, load: Callable[[], None]) -> None:
-    """vLLM's (0.32/0.33) ``layerwise._layerwise_process`` with its buffered-loader replay replaced by ``load()``.
+    """vLLM's ``layerwise._layerwise_process`` with its buffered-loader replay replaced by ``load()``.
 
-    Kept line for line with upstream (materialize; reset the online-quant flag; unwrap the layerwise loaders;
-    *load*; ``process_weights_after_loading`` under the same timing context; ``update_param_tp_status``; copy into
-    the kernel tensors; reset) so the layer ends in exactly the state the per-expert path leaves it in.
+    Kept line for line with upstream (materialize; unwrap the layerwise loaders; *load*; then vLLM's own
+    ``_process_loaded_layer``) so the layer ends in exactly the state the per-expert path leaves it in.
     """
-    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
     from vllm.model_executor.model_loader.reload import layerwise
     from vllm.model_executor.model_loader.reload.meta import materialize_layer
     from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
 
     materialize_layer(module, info)
-    if hasattr(module, "_already_called_process_weights_after_loading"):
-        delattr(module, "_already_called_process_weights_after_loading")
     for param in get_layer_tensors(module).values():
         param.weight_loader = layerwise._get_original_loader(param)
 
     load()
 
-    quant_method = getattr(module, "quant_method", None)
-    if isinstance(quant_method, QuantizeMethodBase):
-        from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
-        from vllm.model_executor.layers.quantization.online.moe_base import (
-            OnlineMoEMethodBase,
-        )
-        from vllm.model_executor.model_loader.utils import (
-            online_quantization_timing_context,
-        )
-
-        timing_context = (
-            online_quantization_timing_context(module, quant_method)
-            if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
-            else nullcontext()
-        )
-        with timing_context:
-            quant_method.process_weights_after_loading(module)
-        if hasattr(module, "update_param_tp_status"):
-            module.update_param_tp_status()
-
-    if info.kernel_tensors is not None:
-        layerwise._copy_and_restore_kernel_tensors(module, info)
-    info.reset()
+    layerwise._process_loaded_layer(module, info)
     layerwise.LOADING_LAYERS.discard(module)

@@ -305,7 +305,7 @@ needed. SkyRL still carries:
   `final_logit_softcapping` (`model_utils._capped_chunk_logits`) for any model that sets it,
   because it bypasses the model's output layer (`BeamOutputLayer`, Megatron-Bridge's
   `Gemma4OutputLayer`). Such models use the torch fused backend; the Triton one has no softcap.
-- On the vLLM side, `../vllm/patch_beam_lora.py` serves Beam with LoRA (vLLM 0.33's class has no `SupportsLoRA`);
+- On the vLLM side, `../vllm/patch_beam_lora.py` serves Beam with LoRA (vLLM 0.35's class has no `SupportsLoRA`);
   its docstring has the removal plan.
 - **Verify:** the `beam-tiny_*` rows of `gpu_ci/megatron/test_megatron_{,lora_}models.py`,
   `tests/backends/skyrl_train/patches/transformers/` and

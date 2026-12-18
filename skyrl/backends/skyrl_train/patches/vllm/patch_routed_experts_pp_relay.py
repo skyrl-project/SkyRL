@@ -196,20 +196,18 @@ def _patch_capturer() -> None:
 
 def _patch_connector() -> None:
     """Only TP rank 0 of the last PP stage owns the AuxOutput data plane (store, host buffer).
-    Earlier stages never produce output; drop the store they would otherwise keep."""
+    Earlier stages never produce output, so they skip creating it."""
     import vllm.distributed.parallel_state as parallel_state
     from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
-    original_init = AuxOutputWorkerConnector.__init__
+    original = AuxOutputWorkerConnector.initialize_output_storage
 
-    @functools.wraps(original_init)
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        if not parallel_state.get_pp_group().is_last_rank and self._store is not None:
-            self.close()
-            self._buffer = None
+    @functools.wraps(original)
+    def initialize_output_storage(self, *args, **kwargs):
+        if parallel_state.get_pp_group().is_last_rank:
+            original(self, *args, **kwargs)
 
-    AuxOutputWorkerConnector.__init__ = __init__
+    AuxOutputWorkerConnector.initialize_output_storage = initialize_output_storage
 
 
 def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) -> None:

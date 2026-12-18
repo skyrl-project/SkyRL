@@ -158,6 +158,20 @@ def _sample_support_from_flat_logprobs(
     return sampled_logprobs, CompactSampleSupport.from_masked_rows(candidate_ids, present, member_logprobs)
 
 
+def set_vllm_server_env() -> None:
+    """Env every SkyRL vLLM server process needs; vLLM forwards it to its Ray workers."""
+    # Dev-mode endpoints: sleep/wake, /init_weight_transfer_engine, /collective_rpc, /get_world_size.
+    os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+    # Runtime LoRA loading/unloading via the /v1/load_lora_adapter endpoint.
+    os.environ["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
+    # TODO (aaron): once native ipc stops needing this, remove. Also needed to send a function over
+    # collective_rpc (draft_model.attach_draft_model).
+    os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+    # vLLM 0.35 reloads weight updates directly by default. SkyRL's receive paths (FP8 / NVFP4 /
+    # batched-MoE loaders) are built on layerwise reload, which was the only mode before 0.34.
+    os.environ.setdefault("VLLM_RELOAD_MODE", "layerwise")
+
+
 class VLLMServerActor(ServerActorProtocol):
     """
     Ray actor that runs a vLLM OpenAI-compatible API server.
@@ -261,13 +275,7 @@ class VLLMServerActor(ServerActorProtocol):
         self._enable_ray_prometheus_stats = enable_ray_prometheus_stats
         self._metrics_role = metrics_role
 
-        # Ensure vLLM sleep endpoints are enabled by using dev mode
-        os.environ["VLLM_SERVER_DEV_MODE"] = "1"
-        # Enable runtime LoRA loading/unloading via /v1/load_lora_adapter endpoint
-        os.environ["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
-        # TODO (aaron): once native ipc stops needing this, remove. Also needed to send a function over
-        # collective_rpc (draft_model.attach_draft_model).
-        os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+        set_vllm_server_env()
 
         # Configure the distributed executor backend
         self._cli_args.distributed_executor_backend = distributed_executor_backend
@@ -864,13 +872,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     concerns (placement-group bundle indices, DP master rendezvous) do not apply
     here; pass standard vLLM flags to control parallelism and placement.
     """
-    # Match VLLMServerActor.__init__: enable vLLM dev-mode endpoints
-    # (sleep/wake, /init_weight_transfer_engine, /collective_rpc,
-    # /get_world_size), SkyRL /fetch_weights, runtime LoRA load/unload, and
-    # CUDA-IPC weight transfer.
-    os.environ["VLLM_SERVER_DEV_MODE"] = "1"
-    os.environ["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
-    os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+    set_vllm_server_env()
 
     cli_args = _build_standalone_cli_args(argv)
     if not cli_args.host:

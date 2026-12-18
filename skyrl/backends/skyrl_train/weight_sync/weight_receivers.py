@@ -78,7 +78,7 @@ class SkyrlCheckpointLoadMixin:
 
         model = self.model
         # Stacked NVFP4 expert layers (``expert_nvfp4_stacked_sync``) may span receive batches and, under
-        # vLLM 0.33's packed IPC, separate ``receive_weights`` calls (one per packed chunk). So the receiver
+        # vLLM's packed IPC, separate ``receive_weights`` calls (one per packed chunk). So the receiver
         # lives for the whole update round: it holds a partial layer until it is complete, and
         # ``finish_weight_update`` checks that nothing is left over. Its fallback is the per-expert path.
         stacked = getattr(self, "_skyrl_nvfp4_stacked", None)
@@ -269,9 +269,10 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
 
     def start_weight_update(self) -> None:
         if self.skyrl_lora_armed():
-            # No layerwise reload: an adapter update never writes to the base
-            # model's parameters, so there is nothing to reload.
+            # No reload: an adapter update never writes to the base model's
+            # parameters, so there is nothing to reload.
             self.skyrl_begin_lora_update()
+            self.skyrl_open_receive_transport()
             return
         skyrl_before_weight_update()
         # A round that failed part-way must not leak its partial stacked NVFP4 layers into this one.
@@ -295,6 +296,13 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
             last = getattr(self, "_last_update_info", None)
             if last is not None:
                 last.clear()
+
+    def skyrl_open_receive_transport(self) -> None:
+        """Open what vLLM's ``start_weight_update`` opens for the transfer itself.
+
+        For an adapter round, which skips vLLM's ``start_weight_update`` (and its
+        reload). No-op for transports with nothing to open.
+        """
 
     def skyrl_release_receive_buffers(self) -> None:
         """Release receive buffers the vLLM engine holds until the end of a round.
@@ -345,11 +353,24 @@ def _build_skyrl_ipc_engine() -> type:
     class SkyrlIPCWeightTransferEngine(SkyrlReceiveLifecycleMixin, IPCWeightTransferEngine):
         """vLLM's CUDA IPC receive engine plus SkyRL receive targets."""
 
+        def skyrl_open_receive_transport(self) -> None:
+            # A packed transfer is received through a consumer that vLLM's
+            # ``start_weight_update`` creates and ``receive_weights`` asserts on.
+            if self.packed:
+                from vllm.distributed.weight_transfer.packed_tensor import (
+                    PackedIpcConsumer,
+                )
+
+                gpu_uuid, device_index = self._local_gpu()
+                self._packed_consumer = PackedIpcConsumer(device_index, gpu_uuid)
+
         def skyrl_release_receive_buffers(self) -> None:
-            # The importer holds this worker's mapping of the trainer's packed
+            # The consumer holds this worker's mapping of the trainer's packed
             # IPC buffer. Closing it once per export releases the producer-side
             # refcount, so the trainer's ``ipc_collect`` can free the buffer.
-            self._packed_importer.close()
+            consumer, self._packed_consumer = self._packed_consumer, None
+            if consumer is not None:
+                consumer.close()  # raises if the transfer was cut short
 
     return SkyrlIPCWeightTransferEngine
 

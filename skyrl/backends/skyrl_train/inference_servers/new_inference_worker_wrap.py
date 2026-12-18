@@ -63,7 +63,7 @@ ensure_ray_rdt_libfabric()
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 # Must run inside EVERY vLLM worker process: post-sync hooks in the receive
 # engines need the process-local model runner, but vLLM only gives engines the
@@ -128,10 +128,9 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_compile_cache_device_path imp
 
 apply_compile_cache_device_path_patch()
 
-# GLM-5.3-Flash LoRA: the pinned vLLM has no packed_modules_mapping for the model's fused
-# projections, and its merged-LoRA loader ignores the replicated_shard_ids that KDA's
-# in_proj_qkvbfg_a declares. Installed here for the same reason as the patch above: this
-# module is loaded in every worker process before model init.
+# MLA LoRA (GLM-5.3-Flash): apply the kv_b_proj adapter on the MHA prefill path, which the pinned
+# vLLM skips. Installed here for the same reason as the patch above: this module is loaded in every
+# worker process before model init.
 from skyrl.backends.skyrl_train.patches.vllm.patch_glm5next_lora_packing import (  # noqa: E402
     apply_glm5next_lora_packing_patch,
 )
@@ -181,22 +180,6 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_routed_experts_pp_relay impor
 )
 
 apply_pp_relay_worker_patch()
-
-# DeepSeek-V4 under layerwise reload (weight sync): run the model-level finalize once per reload, as
-# vllm-project/vllm#64357 (open) does upstream. TODO: remove once the pinned vLLM includes it.
-from skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v4_reload import (  # noqa: E402
-    apply_deepseek_v4_reload_patch,
-)
-
-apply_deepseek_v4_reload_patch()
-
-# A PP stage with no layers of some KV cache group gets cache tensors for layers it does not own (DeepSeek-V4.1 at PP=2).
-# TODO: remove once the pinned vLLM includes vllm-project/vllm#60234 (on main, not in 0.33.0).
-from skyrl.backends.skyrl_train.patches.vllm.patch_pp_kv_cache_projection import (  # noqa: E402
-    apply_pp_kv_cache_projection_patch,
-)
-
-apply_pp_kv_cache_projection_patch()
 
 
 VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS = f"{__name__}.NewInferenceWorkerWrap"

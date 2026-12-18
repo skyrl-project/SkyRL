@@ -23,7 +23,7 @@ SkyRL's `megatron` extra. SkyRL adds two pieces on top:
 
 - transformers ships `BeamConfig` from 5.22, past SkyRL's pin, so SkyRL registers its own copy
   (`skyrl/backends/skyrl_train/patches/transformers/configuration_beam.py`).
-- vLLM 0.33's `BeamForCausalLM` does not support LoRA. SkyRL registers a LoRA-capable subclass under the same
+- vLLM 0.35's `BeamForCausalLM` does not support LoRA. SkyRL registers a LoRA-capable subclass under the same
   architecture (`skyrl/backends/skyrl_train/patches/vllm/patch_beam_lora.py`, a `vllm.general_plugins` entry point),
   which the LoRA recipes need to serve the adapter unmerged.
 

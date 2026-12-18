@@ -1,8 +1,8 @@
 """``vllm.general_plugins`` entry point: serve Beam (``BeamForCausalLM``) with LoRA.
 
-vLLM 0.33.0's ``vllm.models.beam`` model does not declare ``SupportsLoRA`` ("LoRA support is deferred to a
+vLLM 0.35.0's ``vllm.models.beam`` model does not declare ``SupportsLoRA`` ("LoRA support is deferred to a
 follow-up change"), so ``--enable-lora`` is rejected at config time. Everything else LoRA needs is already in
-vLLM 0.33.0, as it was in the vLLM build SkyRL served Beam with before (``vllm 0.1.0+beam2``, whose Beam
+vLLM 0.35.0, as it was in the vLLM build SkyRL served Beam with before (``vllm 0.1.0+beam2``, whose Beam
 LoRA support this module reproduces):
 
 - ``packed_modules_mapping``: ``q/k/v/output_gate_proj`` pack into ``qkv_gate_proj`` (4 slices, wrapped by

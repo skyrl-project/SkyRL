@@ -69,18 +69,18 @@ class DeltaWeightTransferEngine(WeightTransferEngine[DeltaTransferInitInfo, Delt
         self._cloud_download_workers = 4
 
     def start_weight_update(self) -> None:
-        """Initialize layerwise reloading for the incoming checkpoint weights."""
-        from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
+        """Begin reloading the incoming checkpoint weights."""
+        from vllm.model_executor.model_loader.reload import start_reload
 
         with torch.device(self.device):
-            initialize_layerwise_reload(self.model)
+            start_reload(self.model)
 
     def finish_weight_update(self) -> None:
-        """Finalize layerwise reloading after the checkpoint has been loaded."""
-        from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
+        """Finish reloading after the checkpoint has been loaded."""
+        from vllm.model_executor.model_loader.reload import finish_reload
 
         with torch.device(self.device):
-            finalize_layerwise_reload(self.model, self.model_config)
+            finish_reload(self.model, self.model_config, self.device)
         empty_cuda_cache_rocm()
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
@@ -150,12 +150,7 @@ class DeltaWeightTransferEngine(WeightTransferEngine[DeltaTransferInitInfo, Delt
             multi_thread_safetensors_max_workers=self._multi_thread_safetensors_max_workers,
         )
 
-        # MTP architectures raise on incomplete layer coverage.
-        from vllm.model_executor.model_loader.mtp_validation import (
-            disable_mtp_completeness_check,
-        )
-
-        with torch.device(self.device), disable_mtp_completeness_check():
+        with torch.device(self.device):
             self.model.load_weights(tensors)
 
         load_s = time.perf_counter() - t1

@@ -128,8 +128,9 @@ def test_ple_packed_matches_hf_per_sequence():
     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
 
 
-def test_bridge_provider_accepts_qwen_sparse_attention(tmp_path):
-    """transformers loads ``full_attention`` as ``qwen_sparse_attention``; the bridge still maps the pattern."""
+def test_bridge_provider_accepts_indexed_attention(tmp_path):
+    """transformers loads ``full_attention`` as ``indexed_attention`` (``qwen_sparse_attention`` before 5.18);
+    the bridge still maps the pattern."""
     from megatron.bridge import AutoBridge
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
 

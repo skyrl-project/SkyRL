@@ -16,7 +16,7 @@ packed submodules and skips the vision tower / projector.
 Applied at import time of ``new_inference_worker_wrap`` (the SkyRL worker
 extension), which every vLLM worker process imports before loading the model,
 and through the ``vllm.general_plugins`` entry point (``vllm_general_plugin``)
-for vLLM 0.33's config-time LoRA check in every other process. Remove both
+for vLLM's config-time LoRA check in every other process. Remove both
 once vLLM adds ``SupportsLoRA`` to the class upstream (the patch then no-ops).
 """
 
@@ -26,7 +26,6 @@ from __future__ import annotations
 def apply_kimi_k25_lora_patch() -> None:
     """Declare ``KimiK25ForConditionalGeneration`` LoRA-capable. Idempotent."""
     try:
-        from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM
         from vllm.model_executor.models.kimi_k25 import KimiK25ForConditionalGeneration
         from vllm.model_executor.models.module_mapping import MultiModelKeys
     except ImportError:
@@ -42,11 +41,10 @@ def apply_kimi_k25_lora_patch() -> None:
     # requires every protocol member to exist (not just the three documented
     # attributes). Values mirror the inner DeepSeek decoder's declarations.
     cls.supports_lora = True
-    # Share the inner decoder's mapping *object*: DeepseekV2ForCausalLM.__init__
-    # adds "fused_qkv_a_proj" to its class-level dict at model build time (for
-    # q_lora_rank models like Kimi K2.x), and the LoRA manager reads the mapping
-    # off the outer model -- sharing keeps the two views consistent.
-    cls.packed_modules_mapping = DeepseekV2ForCausalLM.packed_modules_mapping
+    # Empty, so vLLM's ``get_packed_modules_mapping`` infers the mapping from the
+    # ``language_model`` child: DeepseekV2ForCausalLM.__init__ adds "fused_qkv_a_proj"
+    # (q_lora_rank models like Kimi K2.x) to a per-instance copy of its mapping.
+    cls.packed_modules_mapping = {}
     cls.embedding_modules = {}
     cls.lora_skip_prefixes = []
     # DeepSeek decoders export per-expert LoRA keys (experts.<idx>.<proj>), not
@@ -89,7 +87,7 @@ def __getattr__(name: str):
 def vllm_general_plugin() -> None:
     """``vllm.general_plugins`` entry point: register the patched class under the same architecture.
 
-    From vLLM 0.33, ``VllmConfig`` rejects ``--enable-lora`` unless the registry's model info says the class
+    Since vLLM 0.33, ``VllmConfig`` rejects ``--enable-lora`` unless the registry's model info says the class
     supports LoRA. That model info is inspected in a subprocess and cached on disk keyed by the hash of the
     class's module file, so patching vLLM's class from the worker extension is too late, and patching it in
     the plugin would leave a stale ``supports_lora=False`` cache entry valid. Pointing the architecture at

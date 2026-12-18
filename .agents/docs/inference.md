@@ -64,6 +64,7 @@ All under `generator.inference_engine.*`:
 - `enable_prefix_caching` (bool, default true)
 - `enable_chunked_prefill` (bool, default true)
 - `distributed_executor_backend` ("ray" or "mp")
+- `enable_extensible_kv_cache` (vLLM's default since 0.34): forced off whenever SkyRL enables sleep mode (`colocate_all` or `offload_kv_for_weight_sync`), because that cache lives outside the CuMem pool SkyRL's weight-sync sleep releases. A value in `engine_init_kwargs` still wins.
 - `engine_init_kwargs` (dict, pass-through to vLLM EngineArgs). `logprobs_mode` is always `processed_logprobs` (logprobs of the sampling distribution, after temperature and top-k/top-p); other values are rejected, here and in `prefill_init_kwargs` / `decode_init_kwargs`.
 
 ## Placement

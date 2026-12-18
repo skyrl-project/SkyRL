@@ -103,7 +103,7 @@ def _run_round(engine, update_info=None):
 
 
 class _FakeNcclCachingVllmEngine(_FakeVllmEngine):
-    """vLLM 0.33's NCCL receiver caches each round's update info keyed by ``self.model``.
+    """vLLM's NCCL receiver caches each round's update info keyed by ``self.model`` (and ``src``).
 
     It sits below SkyRL's mixin in the MRO, as the real vLLM engine does, so it sees the
     per-round proxy the mixin installs rather than the base model.
@@ -255,37 +255,46 @@ class TestUnarmedRound:
 
 @pytest.mark.vllm
 def test_ipc_engine_lora_round_releases_packed_buffer_mapping(monkeypatch):
-    """The real CUDA IPC receive engine drops its packed-buffer mapping at the
-    end of an adapter round, as vLLM's own ``finish_weight_update`` does.
+    """A packed adapter round opens vLLM's IPC consumer and drops its buffer mapping at the end.
 
-    The trainer frees its packed IPC staging buffer only once this mapping is
-    released. ``rebuild_cuda_tensor`` is replaced with a CPU tensor so the
-    importer's mapping can be tracked without a GPU.
+    An adapter round skips vLLM's ``start_weight_update``, which is what opens the consumer that
+    ``receive_weights`` asserts on. The trainer frees its packed IPC staging buffer only once the
+    mapping is released. ``rebuild_cuda_tensor`` is replaced with a CPU tensor so the mapping can be
+    tracked without a GPU.
     """
     pytest.importorskip("vllm", reason="the receive engine subclasses vLLM's IPC engine")
-    import torch.multiprocessing.reductions as reductions
+    import vllm.distributed.weight_transfer.packed_tensor as packed_tensor
 
     from skyrl.backends.skyrl_train.weight_sync.weight_receivers import (
         get_skyrl_ipc_engine,
     )
 
-    # ``PackedBufferImporter.rebuild`` imports ``rebuild_cuda_tensor`` from this
-    # module at call time, so patching the module attribute reaches it.
-    rebuilt = [torch.zeros(8, dtype=torch.uint8)]
+    rebuilt = [torch.zeros(16, dtype=torch.uint8)]
     mapping_ref = weakref.ref(rebuilt[0])
-    monkeypatch.setattr(reductions, "rebuild_cuda_tensor", lambda *args: rebuilt.pop())
+    monkeypatch.setattr(packed_tensor, "local_rebuild_args", lambda *args: ())
+    monkeypatch.setattr(packed_tensor, "rebuild_cuda_tensor", lambda *args: rebuilt.pop())
 
     vllm_config = SimpleNamespace(parallel_config=None, model_config=None, lora_config=object())
     engine = get_skyrl_ipc_engine()(None, vllm_config, torch.device("cpu"), _FakeModel([]))
+    monkeypatch.setattr(engine, "_local_gpu", lambda: ("GPU-0", 0))
+    engine.packed = True
     engine.skyrl_set_lora_receive_target(build_lora_receive_target("t", {}, {}))
     engine.start_weight_update()
-    # What ``packed_ipc_consumer`` does with each chunk of a packed transfer.
-    engine._packed_importer.rebuild(["handle"])
+    # What ``receive_weights`` does with the first chunk of a packed transfer.
+    engine._packed_consumer.receive(
+        ipc_handle={"GPU-0": ("handle",)},
+        names=["w"],
+        shapes=[[4]],
+        dtype_names=["uint8"],
+        chunk_capacity=16,
+        last=True,
+    )
     engine._skyrl_lora_staged["a"] = torch.ones(1)
     assert mapping_ref() is not None
 
     engine.finish_weight_update()
 
+    assert engine._packed_consumer is None
     assert mapping_ref() is None
 
 
@@ -329,7 +338,7 @@ def test_fp8_hooks_bracket_only_full_weight_updates(monkeypatch, lora_armed):
 
 
 class _ChunkedEngine(_Engine):
-    """vLLM 0.33's packed IPC: one update round arrives as several ``receive_weights`` calls."""
+    """vLLM's packed IPC: one update round arrives as several ``receive_weights`` calls."""
 
     def __init__(self, chunks):
         super().__init__(chunks[0], lora_enabled=False)

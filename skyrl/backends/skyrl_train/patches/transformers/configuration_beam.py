@@ -1,7 +1,7 @@
 """Beam (``model_type="beam"``) configuration for the trainer side.
 
 transformers ships ``BeamConfig`` from 5.22.0 (``transformers.models.beam``), but SkyRL pins
-``transformers<=5.16.1`` (vLLM 0.33's cap). This vendors that config: same fields and defaults
+``transformers<=5.20.2`` (Megatron-Bridge's cap). This vendors that config: same fields and defaults
 as transformers 5.22's ``BeamConfig``, written as an ``__init__``-style ``PretrainedConfig`` so it
 loads on the pinned transformers.
 

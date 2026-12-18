@@ -13,20 +13,23 @@ OOMed colocated full-weight syncs of GLM-5.3 on B200.
 
 This materializes the layer on its first incoming weight during a reload and runs the
 original loader straight into it (narrowing to the local shard), so each incoming
-tensor can be freed as soon as it is copied. Completion and post-processing are the
-same as ``_layerwise_process``. Deferred attention layers and first-time loads (no
-kernel tensors yet, e.g. online quantization at startup) keep vLLM's path.
+tensor can be freed as soon as it is copied. Completion and post-processing are vLLM's
+(``_process_loaded_layer``). Deferred layers and first-time loads (no kernel tensors yet,
+e.g. online quantization at startup) keep vLLM's path.
 
 Remove once vLLM's layerwise reload stops buffering unsharded incoming tensors.
 """
 
 import inspect
+import weakref
 from functools import wraps
 
 from loguru import logger
 
 _PATCHED = False
-_LOADED_NAMES = "_skyrl_eager_loaded_names"
+# Per-layer names loaded in the current reload pass. ``LayerReloadingInfo`` is a slots dataclass,
+# so this cannot live on it.
+_LOADED_NAMES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
 def apply_layerwise_reload_eager_patch() -> bool:
@@ -40,7 +43,6 @@ def apply_layerwise_reload_eager_patch() -> bool:
         return False
 
     from vllm.model_executor.layers.attention import is_deferred_attention_layer
-    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
     from vllm.model_executor.model_loader.reload.meta import (
         get_numel_loaded,
         materialize_layer,
@@ -54,19 +56,11 @@ def apply_layerwise_reload_eager_patch() -> bool:
 
     def _finish(layer, info, loaded_names):
         # `_layerwise_process` minus materialization and replay: the data is already in place.
-        if hasattr(layer, "_already_called_process_weights_after_loading"):
-            delattr(layer, "_already_called_process_weights_after_loading")
         for tensor in get_layer_tensors(layer).values():
             tensor.weight_loader = layerwise._get_original_loader(tensor)
-        quant_method = getattr(layer, "quant_method", None)
-        if isinstance(quant_method, QuantizeMethodBase):
-            quant_method.process_weights_after_loading(layer)
-            if hasattr(layer, "update_param_tp_status"):
-                layer.update_param_tp_status()
         # `_copy_and_restore_kernel_tensors` only reads the names in `loaded_weights`.
         info.loaded_weights = [(name, None) for name in loaded_names]
-        layerwise._copy_and_restore_kernel_tensors(layer, info)
-        info.reset()
+        layerwise._process_loaded_layer(layer, info)
 
     def make_online_process_loader(layer, param_name):
         buffered_loader = original_make_loader(layer, param_name)
@@ -76,21 +70,20 @@ def apply_layerwise_reload_eager_patch() -> bool:
 
         @wraps(original_loader, assigned=("__doc__", "__annotations__"))
         def online_process_loader(*args, **kwargs):
-            if info.kernel_tensors is None or is_deferred_attention_layer(layer):
+            if info.kernel_tensors is None or info.defer_processing or is_deferred_attention_layer(layer):
                 return buffered_loader(*args, **kwargs)
             if not info.can_load():
                 return None  # excessive loading after the layer was processed, as upstream
 
             info.load_numel_total = get_layer_size(layer)
             layerwise._wrap_parameters_weight_loader(layer)
-            # `info.reset()` re-runs the dataclass __init__ and would leave a custom attribute
-            # behind, so key per-pass state off the pass itself: the first load of a pass
-            # starts a fresh name set, and meta tensors are what still needs materializing.
-            if info.load_numel == 0 or not hasattr(info, _LOADED_NAMES):
-                setattr(info, _LOADED_NAMES, set())
+            # Key per-pass state off the pass itself: the first load of a pass starts a fresh
+            # name set, and meta tensors are what still needs materializing.
+            if info.load_numel == 0 or layer not in _LOADED_NAMES:
+                _LOADED_NAMES[layer] = set()
             if any(t.is_meta for t in get_layer_tensors(layer).values()):
                 materialize_layer(layer, info)
-            loaded_names = getattr(info, _LOADED_NAMES)
+            loaded_names = _LOADED_NAMES[layer]
 
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()

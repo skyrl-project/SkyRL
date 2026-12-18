@@ -78,11 +78,12 @@ class Qwen4ExpBridge(MegatronModelBridge):
         text = hf_config.text_config
         provider = super().provider_bridge(hf_pretrained)
 
-        # transformers renames the dense-indexed attention layers to ``qwen_sparse_attention`` on
-        # load; megatron-bridge's Qwen3.5 helpers only know ``full_attention``.
+        # transformers renames the dense-indexed attention layers on load (``qwen_sparse_attention``,
+        # ``indexed_attention`` from 5.18); megatron-bridge's Qwen3.5 helpers only know ``full_attention``.
         qwen35_text = copy.copy(text)
         qwen35_text.layer_types = [
-            "full_attention" if t == "qwen_sparse_attention" else t for t in (text.layer_types or [])
+            "full_attention" if t in ("qwen_sparse_attention", "indexed_attention") else t
+            for t in (text.layer_types or [])
         ]
         for name, value in {
             **_qwen35_common_config_kwargs(qwen35_text),

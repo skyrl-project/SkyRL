@@ -1,5 +1,6 @@
 """Tests for build_vllm_cli_args on GPU-less hosts."""
 
+import os
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -189,6 +190,62 @@ def test_build_vllm_cli_args_rejects_invalid_settings(overrides, message, monkey
 
     with pytest.raises(ValueError, match=message):
         build_vllm_cli_args(SkyRLTrainConfig.from_cli_overrides(overrides))
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    "overrides, sleep_mode",
+    [
+        (["trainer.placement.colocate_all=true"], True),
+        (["trainer.placement.colocate_all=false", "generator.inference_engine.offload_kv_for_weight_sync=true"], True),
+        (["trainer.placement.colocate_all=false"], False),
+    ],
+)
+def test_extensible_kv_cache_off_with_sleep_mode(overrides, sleep_mode):
+    """SkyRL's weight-sync sleep drives the CuMem pool, which does not hold vLLM's extensible KV cache."""
+    args = build_vllm_cli_args(SkyRLTrainConfig.from_cli_overrides(overrides))
+
+    assert args.enable_sleep_mode is sleep_mode
+    # None: vLLM's own default (on where supported).
+    assert args.enable_extensible_kv_cache is (False if sleep_mode else None)
+
+
+@pytest.mark.vllm
+def test_extensible_kv_cache_user_setting_wins():
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "trainer.placement.colocate_all=true",
+            "generator.inference_engine.engine_init_kwargs.enable_extensible_kv_cache=true",
+        ]
+    )
+
+    assert build_vllm_cli_args(cfg).enable_extensible_kv_cache is True
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("user_value", [None, "direct"])
+def test_server_env_pins_layerwise_reload_unless_set(monkeypatch, user_value):
+    """vLLM 0.35 reloads weight updates directly by default; SkyRL's receive paths need layerwise."""
+    from skyrl.backends.skyrl_train.inference_servers.vllm_server_actor import (
+        set_vllm_server_env,
+    )
+
+    for key in (
+        "VLLM_RELOAD_MODE",
+        "VLLM_SERVER_DEV_MODE",
+        "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+        "VLLM_ALLOW_INSECURE_SERIALIZATION",
+    ):
+        # setenv first so monkeypatch restores the key (removes what the test sets) on teardown.
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+    if user_value is not None:
+        monkeypatch.setenv("VLLM_RELOAD_MODE", user_value)
+
+    set_vllm_server_env()
+
+    assert os.environ["VLLM_RELOAD_MODE"] == (user_value or "layerwise")
+    assert os.environ["VLLM_SERVER_DEV_MODE"] == "1"
 
 
 @pytest.mark.vllm

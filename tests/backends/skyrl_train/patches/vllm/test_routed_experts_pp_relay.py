@@ -222,3 +222,18 @@ def test_general_plugin_installs_config_patch_in_a_fresh_vllm_process(relay, env
         env[relay.PP_RELAY_ENV] = env_value
     out = subprocess.run([sys.executable, "-c", _PLUGIN_PROBE], env=env, capture_output=True, text=True, timeout=300)
     assert expected in out.stdout, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("is_last_rank", [False, True])
+def test_output_storage_only_on_last_pp_stage(relay, monkeypatch, is_last_rank):
+    """Only the last PP stage creates the AuxOutput data plane (vLLM creates it on TP rank 0)."""
+    import vllm.distributed.aux_output_connector.worker as aux_worker
+    import vllm.distributed.parallel_state as ps
+
+    tp_checks = []
+    monkeypatch.setattr(ps, "get_pp_group", lambda: SimpleNamespace(is_last_rank=is_last_rank))
+    # Not TP rank 0, so vLLM's own initialize_output_storage returns before building anything.
+    monkeypatch.setattr(aux_worker, "get_tp_group", lambda: tp_checks.append(1) or SimpleNamespace(is_first_rank=False))
+    connector = object.__new__(aux_worker.AuxOutputWorkerConnector)
+    aux_worker.AuxOutputWorkerConnector.initialize_output_storage(connector, None)
+    assert tp_checks == ([1] if is_last_rank else [])

@@ -77,6 +77,11 @@ the receive side to load compact FP8 wire tensors and stage LoRA adapter updates
 side to declare the capability attributes above and run the draft session -- and
 `register_engine` raises on an already-registered name.
 
+**Reload mode.** vLLM 0.35 reloads weight updates directly into the live model by default
+(`VLLM_RELOAD_MODE=auto`). SkyRL's receive paths (the FP8 load proxy, batched-MoE FP8 and stacked
+NVFP4 loaders, the eager-layerwise patch) are built on layerwise reload, so
+`vllm_server_actor.set_vllm_server_env` pins `VLLM_RELOAD_MODE=layerwise` unless it is already set.
+
 ## Transfer backends
 
 - **Broadcast** (`nccl`): NCCL collective, packed. Used for **non-colocated** setups. Training and inference are on different GPUs; weights cross the wire over a dedicated process group.
@@ -105,13 +110,13 @@ Since vLLM 0.33, `metadata` must be a `functools.cached_property` (`WeightSource
 rejects anything else at class definition) and iteration is `iter_full()`. A source whose
 metadata changes between rounds (the LoRA adapter) drops the cached value itself.
 
-vLLM 0.33's NCCL and IPC `trainer_init` read `source.metadata` for ownership checks. For a
+Since vLLM 0.33, the NCCL and IPC `trainer_init` read `source.metadata` for ownership checks. For a
 Megatron source that would be a full dry export at init, possibly against an offloaded
 model, so `build_trainer_engine` seeds the cached value empty for that call: metadata is
 first computed at the first send. The checks are vacuous for SkyRL (every rank owns every
 parameter). `sharded_rdt` reads real metadata at init, to plan the pulls.
 
-vLLM 0.33's NCCL engine also skips the names when a round's metadata equals the last one's,
+Since vLLM 0.33, the NCCL engine also skips the names when a round's metadata equals the last one's,
 and the worker then looks the old update info up by `self.model`. SkyRL's receivers swap
 `self.model` for a per-round proxy, so that lookup would miss and the broadcast would hang:
 `SkyrlNCCLTrainerWeightTransferEngine.send_weights` resets `_sent_meta` so the names always
@@ -294,9 +299,10 @@ rank 0               POST /collective_rpc skyrl_set_lora_receive_target
                        {kind: lora, lora_name, adapter_config, aliases}   arms exactly ONE round
 all ranks            engine.send_weights()                       the ordinary NCCL / IPC round trip
 worker               start:  no layerwise reload (the base model is untouched)
+                             skyrl_open_receive_transport (IPC: open the packed-buffer consumer)
                      receive: staging proxy over self.model -> private GPU clone per tensor
                      finish: expand_lora_aliases -> stage_in_memory_adapter(name, tensors, config)
-                             then skyrl_release_receive_buffers (IPC: close the packed-buffer importer)
+                             then skyrl_release_receive_buffers (IPC: close the packed-buffer consumer)
 rank 0               POST /skyrl/v1/load_lora_adapter {lora_name, in_memory: true}
 API server           add_lora(LoRARequest(lora_path="skyrl-memory://<name>", load_inplace=True))
 worker (patched)     WorkerLoRAManager._load_adapter -> from_lora_tensors(device=GPU) from the stage
@@ -307,10 +313,12 @@ worker (patched)     WorkerLoRAManager._load_adapter -> from_lora_tensors(device
 Arming lasts exactly one round — `finish_weight_update` disarms — so a missing or failed
 arm can never apply an adapter stream to the base model, or the reverse.
 
-An armed round skips vLLM's `finish_weight_update`, which on the IPC engine also closes
-the `PackedBufferImporter`: the worker's mapping of the trainer's packed staging buffer.
-The trainer frees that buffer (`ipc_collect`) only after the mapping is released, so
-the LoRA finish calls `skyrl_release_receive_buffers` instead, even when staging fails.
+An armed round skips vLLM's `start_weight_update` and `finish_weight_update`, which on the
+IPC engine also open and close the `PackedIpcConsumer`: the worker's mapping of the trainer's
+packed staging buffer, which `receive_weights` requires. So the LoRA start calls
+`skyrl_open_receive_transport`, and the LoRA finish calls `skyrl_release_receive_buffers`,
+even when staging fails. The trainer frees that buffer (`ipc_collect`) only after the
+mapping is released.
 
 The vLLM side is a runtime patch, `patches/vllm/patch_lora_in_memory.py`, applied by the
 worker-extension import like the other vLLM patches: stock vLLM can only load an
@@ -425,9 +433,9 @@ re-read even for an empty delta. The pause/resume bracket and the prefix-cache r
 engine, not the four-method client protocol: this is the only backend that reloads a whole
 checkpoint in place, so it is the only one that needs generation stopped.
 
-The engine owns its layerwise-reload lifecycle like every other one
-(`start_weight_update` → `initialize_layerwise_reload`, `finish_weight_update` →
-`finalize_layerwise_reload`), which is what runs `process_weights_after_loading`. Under
+The engine owns its reload lifecycle like every other one (`start_weight_update` →
+`start_reload`, `finish_weight_update` → `finish_reload`, layerwise under the pinned
+`VLLM_RELOAD_MODE`), which is what runs `process_weights_after_loading`. Under
 speculative decoding the trainer re-applies the same published version in a draft session;
 the drafter's `load_weights` keeps the MTP names from the full checkpoint stream.
 
@@ -619,8 +627,7 @@ vLLM's native routes, driven by the trainer engine through `SkyrlWeightSyncClien
 2. `/start_weight_update` → `engine.start_weight_update()` → `initialize_layerwise_reload`
    (moves layers to meta device, wraps loaders).
 3. `/update_weights` → `engine.update_weights(...)`, once or many times. The actual
-   receive; wrapped in `disable_mtp_completeness_check()` because MTP architectures raise
-   on incomplete layer coverage.
+   receive.
 4. `/finish_weight_update` → `engine.finish_weight_update()` → `finalize_layerwise_reload`
    (quantization repacking, attention weight postprocessing), then
    `model_runner.reset_lora_state()` on the worker.
@@ -671,7 +678,7 @@ Non-colocated normally keeps the engine fully awake and does `pause_generation �
 
 The fully-async path is driven entirely from SkyRL — no vLLM patch. It deliberately avoids the `/sleep`+`/wake_up` HTTP endpoints (which route through `EngineCore.sleep`, force-clearing the prefix cache and preempting every running request at level ≥ 1). Instead it drives the per-worker `CuMemAllocator` directly via two `NewInferenceWorkerWrap` methods invoked over `/collective_rpc`:
 
-- `skyrl_sleep_for_weight_sync(offload_kv, offload_weights=False)` — `allocator.sleep(offload_tags=("runtime", "cudagraph", "kv_cache") if offload_kv else ("runtime", "cudagraph"))`, plus `"weights"` when `offload_weights`: by default **discards** the weights pool (the broadcast overwrites every parameter on wake) and either offloads the KV cache to CPU or discards it. `offload_weights=True` offloads the weights pool to CPU instead; the colocated frozen path (below) sets it for a LoRA adapter sync, which does not send the base model again. The client always sends `offload_weights` explicitly. The `runtime` (KV-init state) and `cudagraph` pools, new in vLLM 0.32.0, are always offloaded like upstream `CuMemBackend.suspend` does: any wake remaps them, so discarding them crashes the next forward with an illegal memory access. Model buffers live in the weights pool and are NOT covered by the parameter broadcast (e.g. non-persistent rotary `inv_freq`), so they are saved to CPU here and restored on wake — mirroring `GPUWorker.sleep(level=2)`. All GPU memory is freed regardless. The scheduler is untouched, so KEEP-paused requests stay frozen with valid block tables.
+- `skyrl_sleep_for_weight_sync(offload_kv, offload_weights=False)` — `allocator.sleep(offload_tags=("runtime", "cudagraph", "kv_cache") if offload_kv else ("runtime", "cudagraph"))`, plus `"weights"` when `offload_weights`: by default **discards** the weights pool (the broadcast overwrites every parameter on wake) and either offloads the KV cache to CPU or discards it. `offload_weights=True` offloads the weights pool to CPU instead; the colocated frozen path (below) sets it for a LoRA adapter sync, which does not send the base model again. The client always sends `offload_weights` explicitly. The `runtime` (KV-init state) and `cudagraph` pools, new in vLLM 0.32.0, are always offloaded like upstream `CuMemBackend.suspend` does: any wake remaps them, so discarding them crashes the next forward with an illegal memory access. Model buffers live in the weights pool and are NOT covered by the parameter broadcast (e.g. non-persistent rotary `inv_freq`), so they are saved to CPU here and restored on wake — mirroring `GPUWorker.sleep(level=2)`. All GPU memory is freed regardless. The scheduler is untouched, so KEEP-paused requests stay frozen with valid block tables. This relies on the KV cache living in the `kv_cache` pool: vLLM's extensible KV cache (default since 0.34) lives outside it, so `build_vllm_cli_args` sets `enable_extensible_kv_cache=False` whenever it enables sleep mode.
 - `skyrl_wake_for_weight_sync(tags)` — `torch.cuda.empty_cache()` (release the broadcast's transient buffers so cumem can remap the KV pool) then `allocator.wake_up(tags)`, which remaps to the **same virtual addresses** and copies CPU→GPU so block tables remain valid. On the `weights` wake it restores the saved buffers; on the `kv_cache` wake it re-inits fp8 KV scales. Does not resume the scheduler (the client does that via `/resume`).
 
 Validated in `validate_inference_engine_cfg`. vLLM-version coupled (mirrors `GPUWorker.sleep`/`wake_up` and the `CuMemAllocator` API) — re-verify on vLLM bumps via the GPU weight-sync test.
