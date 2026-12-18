@@ -9,7 +9,7 @@ import re
 from datetime import datetime
 import signal
 
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from unittest.mock import patch, mock_open
 from types import ModuleType
 from enum import Enum
@@ -149,21 +149,13 @@ def make_function(code: str) -> str:
 
 
 def call_method(method, inputs):
-
     if isinstance(inputs, list):
         inputs = "\n".join(inputs)
 
-    inputs_line_iterator = iter(inputs.split("\n"))
+    mock_stdin = TextIOWrapper(BytesIO(inputs.encode("utf-8")), encoding="utf-8")
 
-    # sys.setrecursionlimit(10000)
-
-    # @patch('builtins.input', side_effect=inputs.split("\n"))
     @patch("builtins.open", mock_open(read_data=inputs))
-    @patch("sys.stdin", StringIO(inputs))
-    @patch("sys.stdin.readline", lambda *args: next(inputs_line_iterator))
-    @patch("sys.stdin.readlines", lambda *args: inputs.split("\n"))
-    @patch("sys.stdin.read", lambda *args: inputs)
-    # @patch('sys.stdout.write', print)
+    @patch("sys.stdin", mock_stdin)
     def _inner_call_method(_method):
         try:
             return _method()
@@ -172,7 +164,10 @@ def call_method(method, inputs):
         finally:
             pass
 
-    return _inner_call_method(method)
+    try:
+        return _inner_call_method(method)
+    finally:
+        mock_stdin.close()
 
 
 def get_function(compiled_sol, fn_name: str):  # type: ignore
