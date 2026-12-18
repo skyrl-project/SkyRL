@@ -35,7 +35,7 @@ from skyrl.backends.skyrl_train.kernels.nvfp4_quant import (
     BLOCK_SCALE_FOUR_OVER_SIX,
     flashinfer_nvfp4_env,
 )
-from skyrl.backends.skyrl_train.utils.device import device_module
+from skyrl.backends.skyrl_train.utils.device import device_module, device_type
 from skyrl.backends.skyrl_train.utils.io.io import is_cloud_path
 from skyrl.backends.skyrl_train.weight_sync.fp8 import (
     AUTO_FP8,
@@ -1183,6 +1183,7 @@ def ray_noset_visible_devices(env_vars=os.environ):
     # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/neuron.py#L108-L109
     # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/tpu.py#L171-L172
     # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/intel_gpu.py#L97-L98
+    # https://github.com/ray-project/ray/blob/ray-2.60.1/python/ray/_private/accelerators/intel_gpu.py#L104-L105
     NOSET_VISIBLE_DEVICES_ENV_VARS_LIST = [
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
         "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES",
@@ -1191,7 +1192,8 @@ def ray_noset_visible_devices(env_vars=os.environ):
         "RAY_EXPERIMENTAL_NOSET_HABANA_VISIBLE_MODULES",
         "RAY_EXPERIMENTAL_NOSET_NEURON_RT_VISIBLE_CORES",
         "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS",
-        "RAY_EXPERIMENTAL_NOSET_ONEAPI_DEVICE_SELECTOR",
+        "RAY_EXPERIMENTAL_NOSET_ONEAPI_DEVICE_SELECTOR",  # Intel GPU, deprecated (Ray <= 2.57)
+        "RAY_EXPERIMENTAL_NOSET_ZE_AFFINITY_MASK",  # Intel GPU (Ray 2.58+)
     ]
     return any(env_vars.get(env_var) for env_var in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST)
 
@@ -1241,6 +1243,12 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     # that previously ran successfully, so keeping this to maintain backwards compatibility.
     if cfg.generator.inference_engine.weight_sync_backend == "nccl":
         env_vars["NCCL_CUMEM_ENABLE"] = "0"
+
+    if device_type() == "xpu":
+        # On XPU, stop Ray from setting ZE_AFFINITY_MASK=<card id> on each worker. The worker's XPU driver
+        # is already initialized by then, so all cards stay visible, but vLLM reads the mask and uses xpu:0,
+        # putting every worker on card 0. Without the mask, vLLM uses xpu:<rank>.
+        env_vars["RAY_EXPERIMENTAL_NOSET_ZE_AFFINITY_MASK"] = "1"
 
     if cfg.trainer.strategy == "megatron":
         # this is needed for megatron-core >= 0.15.0, which requires devices to be visible while importing megatron.core
