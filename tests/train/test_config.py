@@ -260,6 +260,22 @@ def test_runtime_env_forwards_the_libfabric_shm_workaround(monkeypatch, value):
     assert env_vars.get("FI_EFA_ENABLE_SHM_TRANSFER") == value
 
 
+@pytest.mark.parametrize("value, expected", [(None, "0"), ("1", "1"), ("0", "0")])
+def test_runtime_env_nccl_cumem_defaults_off_and_keeps_an_explicit_value(monkeypatch, value, expected):
+    """nccl weight sync sets NCCL_CUMEM_ENABLE=0 unless the driver sets it (1 keeps MNNVL on NVL72 systems)."""
+    monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
+    if value is None:
+        monkeypatch.delenv("NCCL_CUMEM_ENABLE", raising=False)
+    else:
+        monkeypatch.setenv("NCCL_CUMEM_ENABLE", value)
+    cfg = example_dummy_config()
+    cfg.generator.inference_engine.weight_sync_backend = "nccl"
+
+    env_vars = prepare_runtime_environment(cfg)
+
+    assert env_vars["NCCL_CUMEM_ENABLE"] == expected
+
+
 def test_runtime_env_supports_fsdp_without_megatron_configs(monkeypatch):
     monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
     monkeypatch.delenv("NVTE_FP8_BLOCK_AMAX_EPSILON", raising=False)
