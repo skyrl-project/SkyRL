@@ -5,7 +5,7 @@ import shutil
 from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -90,10 +90,12 @@ from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trainer_utils import (
     GLOBAL_STEP_PREFIX,
+    LATEST_CKPT_FILE,
     DynamicSamplingState,
     ResumeMode,
     build_dataloader,
     cleanup_old_checkpoints,
+    cleanup_stale_checkpoints,
     extract_step_from_path,
     finalize_minibatch_rollout_logprob_diff_std,
     run_on_each_node,
@@ -1786,7 +1788,7 @@ class RayPPOTrainer:
     def _mark_latest_checkpoint(self, step: int) -> None:
         """Point ``latest_ckpt_global_step.txt`` at a fully written checkpoint and prune older ones."""
         # Atomic tracking - write this last after all saves succeed
-        latest_checkpoint_file = os.path.join(self.cfg.trainer.ckpt_path, "latest_ckpt_global_step.txt")
+        latest_checkpoint_file = os.path.join(self.cfg.trainer.ckpt_path, LATEST_CKPT_FILE)
         with io.open_file(latest_checkpoint_file, "w") as f:
             f.write(str(step))
 
@@ -1795,20 +1797,19 @@ class RayPPOTrainer:
 
         # Clean up old checkpoints after successful save
         with Timer("cleanup_old_checkpoints", self.all_timings):
-            self._cleanup_old_checkpoints()
+            self._run_on_all_nodes_and_driver(
+                cleanup_old_checkpoints,
+                self.cfg.trainer.ckpt_path,
+                self.cfg.trainer.max_ckpts_to_keep,
+                step,
+            )
 
-    def _cleanup_old_checkpoints(self):
+    def _run_on_all_nodes_and_driver(self, fn: Callable, *args) -> None:
         if not self._node_ids:
             self._node_ids = self.dispatch.get_node_ids()
-        run_on_each_node(
-            self._node_ids,
-            cleanup_old_checkpoints,
-            self.cfg.trainer.ckpt_path,
-            self.cfg.trainer.max_ckpts_to_keep,
-        )
-        # run on driver as well
-        # NOTE (sumanthrh): the function will get called twice on the node with driver process, but it's ok because it's idempotent
-        cleanup_old_checkpoints(self.cfg.trainer.ckpt_path, self.cfg.trainer.max_ckpts_to_keep)
+        run_on_each_node(self._node_ids, fn, *args)
+        # NOTE (sumanthrh): runs twice on the driver node, which is safe because cleanup is idempotent.
+        fn(*args)
 
     def load_checkpoints(self) -> Tuple[int, str]:
         """
@@ -1828,7 +1829,7 @@ class RayPPOTrainer:
             return 0, None
         # first, let's get resume_path
         elif self.resume_mode == ResumeMode.LATEST:
-            latest_checkpoint_file = os.path.join(self.cfg.trainer.ckpt_path, "latest_ckpt_global_step.txt")
+            latest_checkpoint_file = os.path.join(self.cfg.trainer.ckpt_path, LATEST_CKPT_FILE)
             if not io.exists(latest_checkpoint_file):
                 logger.info("No checkpoint found, starting training from scratch")
                 return 0, None
@@ -1858,6 +1859,9 @@ class RayPPOTrainer:
         # Validate that the path exists
         if not io.exists(str(checkpoint_path)):
             raise FileNotFoundError(f"Checkpoint path not found: {checkpoint_path}")
+
+        if self.resume_mode == ResumeMode.LATEST:
+            self._run_on_all_nodes_and_driver(cleanup_stale_checkpoints, self.cfg.trainer.ckpt_path, ckpt_iteration)
 
         logger.info(f"Loading checkpoint from: {checkpoint_path}")
 

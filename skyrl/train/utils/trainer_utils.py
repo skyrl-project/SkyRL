@@ -35,6 +35,7 @@ from skyrl.train.utils import deadline
 BasicType = Union[int, float, str, bool, type(None)]
 
 GLOBAL_STEP_PREFIX = "global_step_"
+LATEST_CKPT_FILE = "latest_ckpt_global_step.txt"
 
 
 def finalize_minibatch_rollout_logprob_diff_std(metrics: Dict[str, float]) -> None:
@@ -125,7 +126,10 @@ def run_on_each_node(node_ids: List[str], fn: Callable, *args, **kwargs):
 def extract_step_from_path(path: str) -> int:
     basename = os.path.basename(path)
     if basename.startswith(GLOBAL_STEP_PREFIX):
-        return int(basename.split(GLOBAL_STEP_PREFIX)[1])
+        try:
+            return int(basename[len(GLOBAL_STEP_PREFIX) :])
+        except ValueError:
+            return -1
     return -1
 
 
@@ -159,40 +163,64 @@ def list_checkpoint_dirs(checkpoint_base_path: str) -> list[str]:
         return []
 
 
-def cleanup_old_checkpoints(checkpoint_base_path: str, max_checkpoints: int) -> None:
-    """
-    Clean up old checkpoints, keeping only the most recent `max_checkpoints` checkpoints.
+def _read_latest_checkpoint_step(checkpoint_base_path: str) -> Optional[int]:
+    latest_file = os.path.join(checkpoint_base_path, LATEST_CKPT_FILE)
+    if not io.exists(latest_file):
+        return None
+    try:
+        with io.open_file(latest_file, "r") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning(f"Failed to read latest checkpoint step from {latest_file}: {e}")
+        return None
 
-    Args:
-        checkpoint_base_path: Base path where checkpoints are stored
-        max_checkpoints: Maximum number of checkpoints to keep
+
+def cleanup_stale_checkpoints(checkpoint_base_path: str, latest_step: int) -> None:
+    """Remove ``global_step_N`` directories with ``N > latest_step``."""
+    for dir_name in list_checkpoint_dirs(checkpoint_base_path):
+        step_num = extract_step_from_path(dir_name)
+        if step_num < 0 or step_num <= latest_step:
+            continue
+        full_path = os.path.join(checkpoint_base_path, dir_name)
+        try:
+            io.remove(full_path)
+            logger.info(f"Removed stale checkpoint: {dir_name} (newer than step {latest_step}) at {full_path}")
+        except Exception as e:
+            logger.warning(f"Failed to remove stale checkpoint {full_path}: {e}")
+
+
+def cleanup_old_checkpoints(checkpoint_base_path: str, max_checkpoints: int, latest_step: Optional[int] = None) -> None:
+    """Keep the most recent ``max_checkpoints`` directories at or before ``latest_step``.
+
+    When ``latest_step`` is omitted, reads it from ``latest_ckpt_global_step.txt`` if present.
+    Directories newer than ``latest_step`` are left untouched and do not count against
+    ``max_checkpoints``; the directory at ``latest_step`` is never removed (even when
+    ``max_checkpoints == 0``).
     """
     if max_checkpoints < 0:
         return
 
     checkpoint_dirs = list_checkpoint_dirs(checkpoint_base_path)
-
-    if len(checkpoint_dirs) <= max_checkpoints:
+    if not checkpoint_dirs:
         return
 
-    # Sort by step number (extract number from global_step_N)
-    def extract_step(dirname):
-        try:
-            return int(dirname.split("global_step_")[1])
-        except (IndexError, ValueError):
-            return 0
+    if latest_step is None:
+        latest_step = _read_latest_checkpoint_step(checkpoint_base_path)
 
-    checkpoint_dirs.sort(key=extract_step)
+    step_dirs = sorted((step, d) for d in checkpoint_dirs if (step := extract_step_from_path(d)) >= 0)
+    eligible = [(step, d) for step, d in step_dirs if latest_step is None or step <= latest_step]
+    if len(eligible) <= max_checkpoints:
+        return
 
-    # Remove oldest checkpoints
-    dirs_to_remove = checkpoint_dirs[:-max_checkpoints] if max_checkpoints > 0 else checkpoint_dirs
+    dirs_to_remove = eligible[:-max_checkpoints] if max_checkpoints > 0 else eligible
+    if latest_step is not None:
+        dirs_to_remove = [(step, d) for step, d in dirs_to_remove if step != latest_step]
 
-    for dir_name in dirs_to_remove:
+    for _, dir_name in dirs_to_remove:
         full_path = os.path.join(checkpoint_base_path, dir_name)
         try:
             io.remove(full_path)
-            step_num = extract_step(dir_name)
-            logger.info(f"Cleaned up old checkpoint: global_step_{step_num} at {full_path}")
+            logger.info(f"Cleaned up old checkpoint: {dir_name} at {full_path}")
         except Exception as e:
             logger.warning(f"Failed to remove old checkpoint {full_path}: {e}")
 
