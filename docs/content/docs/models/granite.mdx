@@ -1,0 +1,68 @@
+---
+title: "Granite"
+---
+
+Supported with the Megatron backend. Granite 4.x dense models (`GraniteForCausalLM`) are Llama-shaped (RMSNorm, SwiGLU, GQA, RoPE)
+plus four scalar factors on the embedding, attention logits, residual branches and output logits.
+LoRA has not been tested.
+
+| Model | Full FT | LoRA | Min. hardware | Script |
+|---|---|---|---|---|
+| [granite-4.2-3b](https://huggingface.co/ibm-granite/granite-4.2-3b) | ✅ | | 1x2 MI355X | [`examples/train/granite/`](https://github.com/NovaSky-AI/SkyRL/tree/main/examples/train/granite) |
+| [granite-4.1-3b](https://huggingface.co/ibm-granite/granite-4.1-3b) | ✅ (round-trip test only) | | | Same scripts with `MODEL_NAME=ibm-granite/granite-4.1-3b` |
+| [granite-4.1-3b-base](https://huggingface.co/ibm-granite/granite-4.1-3b-base) | ✅ | | 1x4 MI355X | DAPO script, after adding a prompt template (see below) |
+
+So far this has only been run on AMD MI355X GPUs, with the ROCm image from [#2751](https://github.com/NovaSky-AI/SkyRL/pull/2751).
+
+## Running
+
+```bash
+# GSM8K (GRPO)
+uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
+bash examples/train/granite/run_gsm8k_granite4p2_3b.sh
+
+# SFT (Alpaca, or packed Tulu 3 with DATASET=tulu3)
+bash examples/train/granite/run_sft_granite4p2_3b_megatron.sh
+
+# DAPO on DAPO-Math-17k, evaluated on AIME 2024
+bash examples/train/algorithms/dapo/prepare_dapo_data.sh
+bash examples/train/granite/run_dapo_granite4p2_3b.sh
+```
+
+On AMD GPUs, run inside the ROCm image with its own Python by setting `SKYRL_PYTHON=python`. `uv run --isolated` would resolve CUDA wheels.
+
+### Base checkpoints
+
+`granite-4.1-3b-base` ships no chat template and was never trained on Granite's chat role tokens. Prompted in the instruct models' chat format
+it continues with unrelated text. Make a local copy with a plain-text template (each message's text followed by a blank line) and train that:
+
+```bash
+python examples/train/granite/add_chat_template.py --model ibm-granite/granite-4.1-3b-base \
+    --output-dir $HOME/models/granite-4.1-3b-base-plain
+MODEL_NAME=$HOME/models/granite-4.1-3b-base-plain bash examples/train/granite/run_dapo_granite4p2_3b.sh
+```
+
+## Results
+
+All runs are full fine-tuning on MI355X.
+
+- **GSM8K**, granite-4.2-3b, 20 steps of 512 prompts x 5 samples on 2 GPUs: held-out pass@1 0.745 -> 0.934.
+- **SFT**, granite-4.2-3b, 300 steps on 2 GPUs: Alpaca eval loss 2.29 -> 1.06 at ~0.6 s/step. Tulu 3 with sequence packing: 1.65 -> 1.54.
+- **DAPO**, 100 steps of 48 prompts x 8 samples on 4 GPUs, 8192-token responses, AIME 2024 with 16 samples per problem:
+
+| Model | Train reward | AIME mean positive reward | AIME pass@16 | Avg. eval tokens | Step time |
+|---|---|---|---|---|---|
+| granite-4.2-3b | -1.04 -> 0.27 | 0.227 -> 0.504 | 0.37 -> 0.80 | 7,672 -> 4,334 | ~160s |
+| granite-4.1-3b-base (plain-text prompts) | -1.05 -> -0.44 | 0.015 -> 0.119 | 0.20 -> 0.37 | 3,703 -> 2,725 | ~115s |
+
+Train reward is the mean of the first and last 10 steps. It includes the DAPO overlong penalty, so it can go below -1.
+AIME 2024 has 30 problems, so pass@16 moves in steps of 0.033 and is noisy from one eval to the next.
+
+## Notes
+
+- `attention_multiplier` maps to Megatron's `softmax_scale`, and `residual_multiplier` to the layer's bias-dropout-add. `embedding_multiplier`
+  and `logits_scaling` are forward hooks on the embedding and the final layer norm. granite-4.2-3b only uses the attention factor; the 4.1 models use all four.
+- Rollout vs trainer logprobs (`minibatch_rollout_logprobs_abs_diff_mean`) differ by ~0.02 on GSM8K with one policy update per step, vs ~0.01
+  for Qwen3.5-2B on the same recipe. Granite samples more high-entropy tokens and has larger logits, so bf16 rounding costs more. Megatron is no
+  further from an fp32 `transformers` forward than `transformers` in bf16 is. On DAPO the gap is 0.005-0.02 and follows the policy entropy.
+- With several policy updates per step (the GSM8K script does 4), the metric also counts real policy movement and reads 0.03-0.05.
