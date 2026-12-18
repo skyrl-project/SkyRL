@@ -419,10 +419,14 @@ def test_mtp_hard_label_training_step_matches_process_mtp_loss(training_step, la
     runs = [(rank, res[layout]) for rank, res in enumerate(training_step)]
     # The MTP layer lives on the last stage, one TP x CP x DP group: WORLD_SIZE / PP ranks.
     assert sum(run["owns_mtp"] for _, run in runs) == WORLD_SIZE // layout[1]
-    # Without CP the forward is bitwise the reference's; the fp16 attention backward moves the worst MTP gradient
-    # entry by up to ~1.8e-4. CP splits that attention across ranks: per-token CE moves by up to ~7.5e-4, the loss
-    # by ~4.5e-5 and the worst gradient entry by ~1.1e-3.
-    loss_tol, ce_tol, grad_tol = (2e-4, 3e-3, 5e-3) if layout[2] > 1 else (1e-5, 1e-5, 1e-3)
+    # At TP = CP = 1 with the batch as one microbatch, the forward is bitwise the reference's; the fp16 attention
+    # backward moves the worst MTP gradient entry by up to ~1.8e-4. Anything else changes what the fp16 attention
+    # computes or the fp32 values it rounds. CP splits the attention across ranks: per-token CE moves by up to
+    # ~7.5e-4, the loss by ~4.5e-5 and the worst gradient entry by ~1.1e-3. One sample per microbatch runs it on
+    # another batch shape: per-token CE moved by 5.6e-4 and the worst gradient entry by 8.4e-4 on H100. TP reorders
+    # the fp32 sums that feed it.
+    exact_forward = layout[0] == 1 and layout[2] == 1 and split == "one_microbatch"
+    loss_tol, ce_tol, grad_tol = (1e-5, 1e-5, 1e-3) if exact_forward else (2e-4, 3e-3, 5e-3)
     for rank, run in runs:
         r = run["cases"][f"{split}/{head}/chunk{chunk}"]
         # The mtp_loss metric every stage reports (broadcast from the last stage), reduced as the worker does.
@@ -455,7 +459,8 @@ def test_mtp_distribution_training_step_is_a_mini_batch_token_mean(training_step
         run = res["distribution"]
         assert run["owns_mtp"], (rank, run)
         assert run["per_sample"]["loss_abs_diff"] < 1e-5, (rank, run)
-        assert run["per_sample"]["mtp_grad_max_rel_diff"] < 1e-3, (rank, run)
+        # The fp16 attention runs on another batch shape per split: the worst entry moved by 2.8e-3 on H100.
+        assert run["per_sample"]["mtp_grad_max_rel_diff"] < 1e-2, (rank, run)
         for case in ("whole", "per_sample"):
             assert run[case]["norms"]["mtp"] > 0, (rank, case, run)
             for group in ("trunk", "embedding", "output_layer"):
