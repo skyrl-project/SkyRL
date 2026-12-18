@@ -812,3 +812,21 @@ def test_save_checkpoints_marks_latest_only_once_write_is_durable(
         assert latest_at_finalize[-1] == "1"
         assert read_latest() == "2"
         assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_2", "global_step_3"]
+
+
+def test_policy_throughput_metrics():
+    """trainer/tokens_per_second_per_gpu counts the attention mask over the update time and policy GPUs; the sync,
+    fully-async, partial-rollout and one-step-off trainers all log it through this method."""
+    trainer = RayPPOTrainer.__new__(RayPPOTrainer)
+    trainer._num_training_gpus = 4
+    mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]])
+    batch = TrainingInputBatch({"sequences": torch.zeros_like(mask), "attention_mask": mask})
+
+    trainer.all_timings = {"train_critic_and_policy": 0.5}
+    assert trainer.policy_throughput_metrics(batch) == {"trainer/tokens_per_second_per_gpu": 7 / (0.5 * 4)}
+
+    # No update timing (or a zero one): nothing to report rather than a division by zero.
+    trainer.all_timings = {}
+    assert trainer.policy_throughput_metrics(batch) == {}
+    trainer.all_timings = {"train_critic_and_policy": 0.0}
+    assert trainer.policy_throughput_metrics(batch) == {}

@@ -190,6 +190,16 @@ class RayPPOTrainer:
                 prefix="trainer",
             )
 
+    def policy_throughput_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """Returns ``trainer/tokens_per_second_per_gpu`` for the step just run: the batch's tokens
+        (prompt + response, from the attention mask) over the ``train_critic_and_policy`` time and the
+        policy GPUs. Empty if that timing or the mask is missing."""
+        train_time = self.all_timings.get("train_critic_and_policy", 0.0)
+        if train_time <= 0 or training_input.get("attention_mask") is None:
+            return {}
+        total_tokens = int(training_input["attention_mask"].sum().item())
+        return {"trainer/tokens_per_second_per_gpu": total_tokens / (train_time * self._num_training_gpus)}
+
     def policy_mfu_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
         """Returns FLOPs/MFU metrics for the policy training of the step just run.
 
@@ -550,13 +560,7 @@ class RayPPOTrainer:
 
                     # 11. set logs
                     logger.info(status)
-                    # Throughput metrics
-                    train_time = self.all_timings.get("train_critic_and_policy", 0.0)
-                    if train_time > 0 and training_input.get("attention_mask") is not None:
-                        total_tokens = int(training_input["attention_mask"].sum().item())
-                        self.all_metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (
-                            train_time * self._num_training_gpus
-                        )
+                    self.all_metrics.update(self.policy_throughput_metrics(training_input))
                     self.all_metrics.update(self.policy_mfu_metrics(training_input))
                     # log epoch info
                     self.all_metrics.update(
