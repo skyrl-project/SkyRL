@@ -447,6 +447,85 @@ async def test_a_timeout_before_the_first_model_call_is_still_a_timeout(skycap, 
     assert metrics["generate/skycap/num_error_trajectories"] == 0
 
 
+def rows_of(out, trajectory_id: TrajectoryID) -> list[int]:
+    return [i for i, t in enumerate(out["trajectory_ids"]) if t == trajectory_id]
+
+
+# "timeout" got a model call out before it timed out; "stuck" timed out before its first, so nothing trains.
+@pytest.mark.parametrize("script, trains", [("timeout", True), ("stuck", False)])
+@pytest.mark.asyncio
+async def test_with_train_timeouts_a_timeout_scores_0_and_its_instance_trains(
+    skycap, trials, generator, script, trains
+) -> None:
+    # 1 of 2 timed out, above the default fraction: without train_timeouts the whole instance would be masked.
+    ids = [TrajectoryID("mixed", 0), TrajectoryID("mixed", 1)]
+    out = await generator(train_timeouts=True).generate(
+        {"prompts": [script, "linear"], "trajectory_ids": ids, "batch_metadata": None}, disable_tqdm=True
+    )
+    validate_generator_output(2, out, step_wise=True)
+
+    timed_out = rows_of(out, ids[0])
+    assert all(out["rewards"][i] == 0.0 and out["stop_reasons"][i] == "agent_timeout" for i in timed_out)
+    assert any(any(out["loss_masks"][i]) for i in timed_out) == trains
+    assert all(out["rewards"][i] == 1.0 and any(out["loss_masks"][i]) for i in rows_of(out, ids[1]))
+    metrics = out["rollout_metrics"]
+    assert metrics["generate/skycap/num_timeout_trajectories"] == 1
+    assert metrics["generate/skycap/num_masked_instances"] == 0
+    assert metrics["generate/skycap/num_traj_masked_individually"] == 0
+    assert metrics["generate/harbor/num_retried_attempts"] == 0
+
+
+@pytest.mark.parametrize("train_timeouts", [False, True])
+@pytest.mark.asyncio
+async def test_a_verifier_timeout_masks_its_instance_unless_timeouts_train(
+    skycap, trials, generator, train_timeouts
+) -> None:
+    out = await generator(train_timeouts=train_timeouts, check_first_batch=False).generate(
+        batch("verifier_timeout"), disable_tqdm=True
+    )
+
+    stop_reason = "verifier_timeout" if train_timeouts else "error"
+    assert out["rewards"] == [0.0] and out["stop_reasons"] == [stop_reason]
+    assert any(out["loss_masks"][0]) == train_timeouts
+    # Retried as an error; trained at once as a timeout.
+    assert len(trials.configs) == (1 if train_timeouts else harbor_generator.MAX_NUM_RETRIES_PER_TRIAL)
+    assert out["rollout_metrics"]["generate/skycap/num_verifier_timeout_trajectories"] == int(train_timeouts)
+
+
+@pytest.mark.parametrize(
+    "script, require_submission, reward, unsubmitted",
+    [
+        ("submitted", True, 1.0, 0),
+        ("unsubmitted", True, 0.0, 1),
+        ("unsubmitted", False, 1.0, 0),
+        # The last step's report counts.
+        ("multistep_submitted", True, 1.0, 0),
+        ("multistep_unsubmitted", True, 0.0, 1),
+        # An agent that failed before reporting didn't submit; Harbor graded it anyway. A multi-step trial records
+        # the failure on its step.
+        ("crashed", True, 0.0, 1),
+        ("multistep_timed_out", True, 0.0, 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_require_submission_scores_0_a_trial_its_agent_never_submitted(
+    skycap, trials, generator, script, require_submission, reward, unsubmitted
+) -> None:
+    # The verifier passes every one of these trials.
+    out = await generator(require_submission=require_submission).generate(batch(script), disable_tqdm=True)
+
+    assert out["rewards"] == [reward] and out["stop_reasons"] == ["complete"] and any(out["loss_masks"][0])
+    assert out["rollout_metrics"]["generate/skycap/num_unsubmitted_trajectories"] == unsubmitted
+
+
+@pytest.mark.asyncio
+async def test_require_submission_stops_the_run_when_the_agent_reports_nothing(skycap, trials, generator) -> None:
+    with pytest.raises(harbor_generator.SubmissionNotReportedError, match="generator.require_submission"):
+        await generator(require_submission=True).generate(batch("linear"), disable_tqdm=True)
+    # A configuration error: not retried.
+    assert len(trials.configs) == 1
+
+
 @pytest.mark.asyncio
 async def test_an_agent_that_exits_on_skycaps_context_length_error_is_a_context_length_trial(
     skycap, trials, generator
@@ -587,6 +666,20 @@ async def test_with_r3_a_trial_without_routes_is_retried_then_masked(generator, 
     assert out["rollout_metrics"]["generate/skycap/num_missing_route_trajectories"] == 1
     # Nothing trained, so nothing to replay.
     assert out["rollout_expert_indices"] is None
+
+
+@pytest.mark.asyncio
+async def test_with_r3_a_trained_timeout_without_routes_trains_nothing_and_is_not_retried(
+    generator, router, trials
+) -> None:
+    router.routes = False
+    out = await generator(inference_engine=R3, train_timeouts=True, check_first_batch=False).generate(
+        batch("timeout"), disable_tqdm=True
+    )
+
+    assert out["loss_masks"] == [[0]] and out["stop_reasons"] == ["agent_timeout"] and out["rewards"] == [0.0]
+    assert len(trials.configs) == 1
+    assert out["rollout_metrics"]["generate/skycap/num_missing_route_trajectories"] == 1
 
 
 def test_the_generator_refuses_configs_it_cannot_serve() -> None:

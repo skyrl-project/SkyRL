@@ -1,7 +1,8 @@
 """Which failed Harbor trials to mask before training, shared by the ``harbor`` and ``harbor_skycap`` generators.
 
 Each generator classifies its trials by stop reason (``complete``, ``context_length``, ``agent_timeout`` or
-``error``) and builds its own rows; ``mask_failed_trials`` decides which trials become masked placeholder rows.
+``error``; ``harbor_skycap`` also ``verifier_timeout``, which trains) and builds its own rows;
+``mask_failed_trials`` decides which trials become masked placeholder rows.
 """
 
 from collections import defaultdict
@@ -14,6 +15,7 @@ TIMEOUT_MASK_INSTANCE_FRACTION = 0.25
 def mask_failed_trials(
     trials: Sequence[Tuple[str, str]],
     timeout_mask_instance_fraction: float = TIMEOUT_MASK_INSTANCE_FRACTION,
+    train_timeouts: bool = False,
 ) -> Tuple[List[bool], Dict[str, int]]:
     """Which trials to mask, from each trial's ``(instance_id, stop_reason)``, and the counts for metrics.
 
@@ -24,6 +26,9 @@ def mask_failed_trials(
     only the timed-out trials are masked and the rest of the instance trains; those estimators still count a trial
     masked alone as reward 0. The fraction bounds that: masking k of n trials alone lowers the group's mean by k/n
     of the trained trials' mean.
+
+    With ``train_timeouts``, an ``agent_timeout`` trial masks nothing: it trains with its own reward (0), and
+    ``timeout_mask_instance_fraction`` no longer applies. ``num_timeout_trajectories`` still counts it.
     """
     trials_of: Dict[str, List[int]] = defaultdict(list)
     for index, (instance_id, _) in enumerate(trials):
@@ -40,15 +45,17 @@ def mask_failed_trials(
     for indices in trials_of.values():
         timeouts = [i for i in indices if trials[i][1] == "agent_timeout"]
         # A division, not ``fraction * len(indices)``: 7 / 25 == 0.28 but 0.28 * 25 > 7 in floating point.
-        too_many = bool(timeouts) and len(timeouts) / len(indices) >= timeout_mask_instance_fraction
+        too_many = (
+            not train_timeouts and bool(timeouts) and len(timeouts) / len(indices) >= timeout_mask_instance_fraction
+        )
         if any(trials[i][1] == "error" for i in indices) or too_many:
             counts["num_masked_instances"] += 1
             to_mask = indices
         else:
-            to_mask = timeouts
+            to_mask = [] if train_timeouts else timeouts
             if timeouts:
                 counts["num_instance_with_timeouts_unmasked"] += 1
-                counts["num_traj_masked_individually"] += len(timeouts)
+                counts["num_traj_masked_individually"] += len(to_mask)
         for i in to_mask:
             masked[i] = True
     return masked, counts
