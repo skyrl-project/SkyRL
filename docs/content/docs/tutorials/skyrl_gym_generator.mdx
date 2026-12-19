@@ -146,18 +146,17 @@ In codepath 1, the agent loop does the following:
 To correctly tokenize the observations in step 4, we follow the fixed-base approach described in
 [this blog](https://jybsuper.github.io/posts/multiturn_tokenization/#the-breakthrough-fixed-base-approach).
 
-Specifically, we instantiate a `base_conversation` that we never change ("fixed base"):
+Specifically, we instantiate a `base_conversation` that we never change ("fixed base"). It ends with
+an assistant turn, like the history an observation is appended to, so templates that require
+alternating roles (e.g. Gemma, Mistral) can render it:
 
 ```python
 self.base_conversation = [
-  {"role": "system", "content": "You are a helpful assistant."},
   {"role": "user", "content": "I am a user."},
+  {"role": "assistant", "content": "I am an assistant."},
 ]
-self.base_conversation_token_ids = tokenizer.apply_chat_template(
-  self.base_conversation,
-  add_generation_prompt=False,
-  return_dict=False,
-  tokenize=True,
+self.base_conversation_token_ids = get_observation_base_token_ids(
+  tokenizer, self.base_conversation, chat_template_kwargs
 )
 
 ```
@@ -177,34 +176,24 @@ loss_mask += [0] * len(observation_ids)
 
 ```
 
-One tricky part is that, for some models, there are tokens after the last EOS token for a turn of
-message. For instance, in Qwen2.5 and Qwen3, the `base_conversation_token_ids` are equivalent to:
+One tricky part is where `base_conversation_token_ids` ends. The LLM engine stops generating at the
+token that ends the assistant's turn, so the template's tokens after it must be part of
+`observation_ids`. For instance, in Qwen2.5 and Qwen3, the rendered base conversation is:
 
 ```python
-<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n
 <|im_start|>user\nI am a user.<|im_end|>\n
+<|im_start|>assistant\nI am an assistant.<|im_end|>\n
 
 ```
 
-Note that there is a `\n` in the assistant's message before the next user's message starts.
-If we do token-in-token-out, there is no way for the LLM engine to generate `\n` since the
-EOS token is `<|im_end|>`. Therefore, we need to add the `\n` back when creating `observation_ids`.
-In order to do this, we cut the `\n` out in `base_conversation_token_ids`:
-
-```python
-if self.tokenizer.eos_token_id in self.base_conversation_token_ids:
-    last_eos_token_index = (
-        len(self.base_conversation_token_ids)
-        - 1
-        - self.base_conversation_token_ids[::-1].index(self.tokenizer.eos_token_id)
-    )
-    self.base_conversation_token_ids = self.base_conversation_token_ids[: last_eos_token_index + 1]
-
-```
-
-This way, `observation_ids` will be `\n<|im_start|>user\nObservation here<|im_end|>\n` (note the
-very first `\n` that makes up the former assistant's `\n`). The `\n` at the **final** assistant
-turn will still be missing, but this is fine.
+There is no way for the LLM engine to generate the `\n` after `<|im_end|>`, so
+`base_conversation_token_ids` stops at `<|im_end|>`, and `observation_ids` will be
+`\n<|im_start|>user\nObservation here<|im_end|>\n` (note the very first `\n` that makes up the
+former assistant's `\n`). `get_observation_base_token_ids` finds the end-of-turn token as the control
+token that directly follows the assistant's content in the rendered template, because it is not always
+`tokenizer.eos_token`: Gemma ends turns with `<end_of_turn>` / `<turn|>` (its EOS token is `<eos>`), and
+Phi-3/3.5/4-mini end turns with `<|end|>` (its EOS token `<|endoftext|>` is only rendered after the last
+message). The `\n` at the **final** assistant turn will still be missing, but this is fine.
 You can see `tests/cpu/generators/test_skyrl_gym_generator_chat_templating.py` for more details.
 
 ## References

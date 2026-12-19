@@ -46,6 +46,7 @@ from skyrl.train.generators.utils import (
     build_vllm_cache_salt,
     get_custom_chat_template,
     get_generation_prompt_ids,
+    get_observation_base_token_ids,
     get_rollout_metrics,
 )
 from skyrl_gym.envs.base_text_env import BaseTextEnvStepOutput
@@ -202,26 +203,19 @@ class SkyRLGymGenerator(GeneratorInterface):
         # base_conversation is used when `use_conversation_multi_turn==True and custom_chat_template==None` to
         # correctly format and tokenize observations into `observation_ids`.
         # Follows https://jybsuper.github.io/posts/multiturn_tokenization/#the-breakthrough-fixed-base-approach
+        # The base ends with an assistant turn, like the history an observation is appended to, so that
+        # templates requiring alternating roles (Gemma, Mistral) can render `[*base_conversation, *new_obs]`.
+        # No system message: some templates (Mistral) move it into the last user turn, i.e. the observation.
         self.base_conversation = [
-            {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "I am a user."},
+            {"role": "assistant", "content": "I am an assistant."},
         ]
-        self.base_conversation_token_ids = tokenizer.apply_chat_template(
-            self.base_conversation,
-            add_generation_prompt=False,
-            tokenize=True,
-            return_dict=False,
-            **self.generator_cfg.chat_template_kwargs,
-        )
-        # We remove tokens after the last EOS token so that it can be captured in `observation_ids`.
+        # Ends with the assistant's end-of-turn token: the model generates it, so tokens the template
+        # renders after it (e.g. Qwen's `\n`) are captured in `observation_ids`.
         # For details, see https://docs.skyrl.ai/docs/tutorials/skyrl_gym_generator#multi-turn-tokenization-and-ti-to
-        if self.tokenizer.eos_token_id in self.base_conversation_token_ids:
-            last_eos_token_index = (
-                len(self.base_conversation_token_ids)
-                - 1
-                - self.base_conversation_token_ids[::-1].index(self.tokenizer.eos_token_id)
-            )
-            self.base_conversation_token_ids = self.base_conversation_token_ids[: last_eos_token_index + 1]
+        self.base_conversation_token_ids = get_observation_base_token_ids(
+            tokenizer, self.base_conversation, self.generator_cfg.chat_template_kwargs
+        )
 
     def _validate_cfg(self, generator_cfg: GeneratorConfig):
         if len(generator_cfg.chat_template_kwargs) and generator_cfg.batched:
