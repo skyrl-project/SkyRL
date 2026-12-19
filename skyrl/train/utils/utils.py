@@ -589,6 +589,56 @@ def validate_optimizer_offload_to_disk_cfg(cfg: SkyRLTrainConfig):
         raise ValueError("optimizer_offload_to_disk requires a local trainer.ckpt_path.")
 
 
+def _validate_qwen4_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
+    """Check the settings that ``transformer_config_kwargs.qwen4_bit_exact`` needs to match the engines bit for bit.
+
+    The trainer's sparse-attention op attends over an NVFP4 KV cache and an FP8 indexer cache, so the engines must
+    use the same formats. With a BF16 KV cache, vLLM's sparse attention runs different kernels for decode and
+    prefill, and no trainer can match both.
+    """
+    mc = cfg.trainer.policy.megatron_config
+    if not (mc.transformer_config_kwargs or {}).get("qwen4_bit_exact", False):
+        return
+    name = "trainer.policy.megatron_config.transformer_config_kwargs.qwen4_bit_exact"
+    if cfg.trainer.strategy != "megatron":
+        raise ValueError(f"{name} needs trainer.strategy=megatron")
+    if not cfg.trainer.remove_microbatch_padding:
+        raise ValueError(f"{name} needs trainer.remove_microbatch_padding=true (packed sequences)")
+    if not cfg.trainer.fused_lm_head_logprob or cfg.trainer.fused_lm_head_logprob_backend != "vllm_bit_exact":
+        raise ValueError(
+            f"{name} needs trainer.fused_lm_head_logprob=true and trainer.fused_lm_head_logprob_backend=vllm_bit_exact"
+        )
+    engine_kwargs = cfg.generator.inference_engine.engine_init_kwargs or {}
+    kv_dtype = engine_kwargs.get("kv_cache_dtype", "auto")
+    indexer_dtype = (engine_kwargs.get("attention_config") or {}).get("indexer_kv_dtype")
+    if kv_dtype != "nvfp4" or indexer_dtype != "fp8":
+        raise ValueError(
+            f"{name} needs generator.inference_engine.engine_init_kwargs.kv_cache_dtype=nvfp4 and "
+            f"engine_init_kwargs.attention_config.indexer_kv_dtype=fp8, got {kv_dtype!r} and {indexer_dtype!r}"
+        )
+    # The bit-exact layers follow the sync mode: merged weights for a merged sync, vLLM's per-request LoRA path
+    # (with the engines' max_lora_rank) for an adapter-only sync.
+    lora_cfg = cfg.trainer.policy.model.lora
+    if lora_cfg.rank > 0:
+        mc.transformer_config_kwargs["qwen4_bit_exact_merge_lora"] = bool(mc.lora_config.merge_lora)
+        mc.transformer_config_kwargs["qwen4_bit_exact_max_lora_rank"] = int(lora_cfg.max_lora_rank or lora_cfg.rank)
+    # SkyRL sends min_tokens=1 by default. vLLM then masks the stop tokens for the first generated token, and the
+    # logprob it reports for that token is over the masked distribution, which the trainer does not reproduce.
+    min_tokens = (cfg.generator.sampling_params.additional_kwargs or {}).get("min_tokens")
+    if min_tokens != 0:
+        raise ValueError(f"{name} needs generator.sampling_params.additional_kwargs.min_tokens=0, got {min_tokens!r}")
+    if os.environ.get("VLLM_BATCH_INVARIANT") != "1":
+        raise ValueError(f"{name} needs VLLM_BATCH_INVARIANT=1 in the launching environment")
+    # The patched engine keeps one GDN chunk buffer per request slot, outside the KV cache budget that vLLM profiles.
+    max_num_seqs = cfg.generator.inference_engine.max_num_seqs
+    if max_num_seqs > 512:
+        logger.warning(
+            f"{name}: generator.inference_engine.max_num_seqs={max_num_seqs} reserves one GDN chunk buffer per "
+            "request slot (about 96 MiB each on Qwen4-35B-A3B), and the engine can run out of GPU memory at "
+            "startup. Set max_num_seqs to the number of concurrent requests per engine."
+        )
+
+
 def validate_cfg(cfg: SkyRLTrainConfig):
     if cfg.trainer.strategy == "fsdp2":
         import warnings
@@ -625,6 +675,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
     _validate_draft_weight_sync_cfg(cfg)
     _validate_expert_nvfp4_cfg(cfg)
     _apply_kv_cache_qat_cfg(cfg)
+    _validate_qwen4_bit_exact_cfg(cfg)
 
     from skyrl.backends.skyrl_train.utils.ppo_utils import (
         AdvantageEstimatorRegistry,
@@ -1395,6 +1446,9 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
         "SKYRL_DSA_HEAD_FULL",
         "SKYRL_DSA_HEAD_FULL_FAST_PERMUTE",
         "SKYRL_DSA_HEAD_FULL_ZIGZAG",
+        # vLLM batch-invariant mode, read at import by the engines and by the trainer's bit-exact ops
+        # (kernels/bit_exact). Both sides must agree.
+        "VLLM_BATCH_INVARIANT",
         # vLLM all-reduce backend switches; multi-node TP engines need FlashInfer / symm-mem off.
         "VLLM_ALLREDUCE_USE_FLASHINFER",
         "VLLM_ALLREDUCE_USE_SYMM_MEM",
