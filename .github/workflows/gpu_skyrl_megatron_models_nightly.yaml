@@ -1,0 +1,68 @@
+name: Megatron-Model-GPU-Nightly
+
+# Megatron model-parity rows too costly for push/label CI (the `megatron_models_nightly` marker), e.g. the RoPE-override
+# rows behind most of model_bridges._VERIFIED_ROPE_OVERRIDES. One job per hardware shape.
+on:
+  schedule:
+    - cron: '35 8 * * *'   # Every day at 08:35 UTC, after the 08:05 E2E runs
+  workflow_dispatch:
+
+permissions:
+  checks: write   # for status checks to appear
+  contents: read
+
+jobs:
+
+  skyrl_gpu_tests_megatron_models_nightly:
+    # Forks inherit these workflows but not the secrets they need -- only run upstream.
+    if: github.repository == 'skyrl-project/SkyRL'
+    strategy:
+      fail-fast: false
+      # One at a time: the H100 shard shares the cluster the H100-GPU-CI suites run on.
+      max-parallel: 1
+      matrix:
+        include:
+          - shard: l4
+            spec: ci/anyscale_gpu_ci_skyrl_megatron_models_nightly.yaml
+            timeout_s: 3600
+          - shard: h100
+            spec: ci/anyscale_gpu_ci_skyrl_megatron_models_nightly_h100.yaml
+            timeout_s: 2700
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          activate-environment: true
+      - name: Install basic dependencies
+        run: uv pip install anyscale==0.26.103 typer==0.9.0
+      - name: Install envsubst
+        run: sudo apt-get update && sudo apt-get install -y gettext-base
+      - name: GPU tests (${{ matrix.shard }})
+        env:
+          ANYSCALE_CLI_TOKEN: ${{ secrets.ANYSCALE_CLI_TOKEN }}
+          ANYSCALE_HOST: https://console.anyscale.com
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          envsubst < "${{ matrix.spec }}" > ci/anyscale_nightly_envsubst.yaml
+          JOB_NAME="skyrl-gpu-ci-megatron-models-nightly-${{ matrix.shard }}-${GITHUB_SHA:0:7}-${{ github.run_id }}-${{ github.run_attempt }}"
+          bash ci/submit_anyscale_job.sh ci/anyscale_nightly_envsubst.yaml "$JOB_NAME" "${{ matrix.timeout_s }}"
+          rm -f ci/anyscale_nightly_envsubst.yaml
+      # Cancelling the run stops the runner, not the cluster. GitHub still runs
+      # `if: cancelled()` steps, so this is where an orphaned GPU job gets reaped.
+      - name: Terminate Anyscale jobs on cancellation
+        if: cancelled()
+        env:
+          ANYSCALE_CLI_TOKEN: ${{ secrets.ANYSCALE_CLI_TOKEN }}
+          ANYSCALE_HOST: https://console.anyscale.com
+        run: bash ci/terminate_anyscale_jobs.sh
