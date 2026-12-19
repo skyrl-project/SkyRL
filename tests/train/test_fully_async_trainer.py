@@ -365,7 +365,7 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"]])
 
     async def _collect(*_args, **_kwargs):
-        return [SimpleNamespace(uid=uid) for uid in next(step_groups)], [], False
+        return [SimpleNamespace(uid=uid, generator_output={}) for uid in next(step_groups)], [], False
 
     async def _train(*_args, **_kwargs):
         order.append("train")
@@ -403,3 +403,70 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     # Each step logs the groups still generating at its weight sync.
     logged = [c.args[0] for c in trainer.tracker.log.call_args_list]
     assert sum("async/groups_in_flight_at_weight_sync" in payload for payload in logged) == 2
+
+
+# ---------------------------------------------------------------------------
+# Trajectory IDs for on_step_end
+# ---------------------------------------------------------------------------
+
+
+def test_the_batch_trajectory_ids_line_up_with_the_merged_rows(monkeypatch):
+    """With ``merge_stepwise_output``, postprocessing turns each trajectory's turns into one row: the IDs handed to
+    ``on_step_end`` are taken after it, one per row of the batch the policy trains on."""
+    from unittest.mock import MagicMock
+
+    from skyrl.train.generators.base import TrajectoryID
+    from tests.train.test_rl_callbacks import (
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    cfg = _build_test_cfg()
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+    cfg.generator.step_wise_trajectories = True
+    cfg.generator.merge_stepwise_output = True
+    trainer = FullyAsyncRayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=MagicMock(),
+        train_dataset=DummyDataset(size=4),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+
+    def two_turns(uid, reward):
+        # Turn 2's prompt extends turn 1's prompt and response, so the two merge into one row.
+        tid = TrajectoryID(uid, 0)
+        return GeneratedOutputGroup(
+            generator_output={
+                "prompt_token_ids": [[10], [10, 20, 30]],
+                "response_ids": [[20], [40]],
+                "rewards": [[0.0], [reward]],
+                "loss_masks": [[1], [1]],
+                "stop_reasons": ["continue", "eos"],
+                "rollout_logprobs": [[-0.5], [-0.3]],
+                "rollout_metrics": {},
+                "trajectory_ids": [tid, tid],
+                "is_last_step": [False, True],
+            },
+            uid=uid,
+            global_step_when_scheduled=trainer.global_step,
+        )
+
+    trained = {}
+
+    def convert_to_training_input(generator_output, uids):
+        trained["rows"] = len(generator_output["response_ids"])
+        return _stub_training_input()
+
+    monkeypatch.setattr(trainer, "convert_to_training_input", convert_to_training_input)
+    trainer.convert_generation_group_mini_batch_to_training_input([two_turns("uid-0", 1.0), two_turns("uid-1", 0.0)])
+
+    assert trained["rows"] == 2
+    assert trainer._batch_trajectory_ids == [TrajectoryID("uid-0", 0), TrajectoryID("uid-1", 0)]
