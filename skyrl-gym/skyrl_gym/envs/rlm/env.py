@@ -347,8 +347,14 @@ class BaseRLMEnv(BaseTextEnv):
         done = self.turns >= self.max_turns
         code = _find_code_block(action)
 
-        # Branch 1: model didn't produce a repl block.
+        # Branch 1: model didn't produce a repl block. A bare FINAL(...) or
+        # FINAL_VAR(...) response still ends the episode.
         if code is None:
+            final_answer = _find_final_answer(action, self.repl)
+            if final_answer is not None:
+                self._final_answer = final_answer
+                self._reward = self._get_reward(final_answer)
+                return self._make_step_output([], done=True)
             obs_text = "[No ```repl``` code block found. Wrap your code in ```repl\\n...\\n``` blocks.]"
             return self._make_step_output([{"role": "user", "content": obs_text}], done=done)
 

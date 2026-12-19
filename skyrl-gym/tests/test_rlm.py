@@ -280,3 +280,36 @@ class TestRLMEnvWithLMCallback:
         step_out = env.step(action)
         obs_text = " ".join(o["content"] for o in step_out["observations"])
         assert "NameError" in obs_text or "name 'llm_query' is not defined" in obs_text
+
+    def test_final_without_repl_block_ends_episode(self):
+        """A response that is only FINAL(...) ends the episode and is scored."""
+        env = self._make_env()
+        env.init([{"role": "user", "content": "What is the capital of France?"}])
+
+        step_out = env.step("FINAL(Paris)")
+        assert step_out["done"] is True
+        assert step_out["reward"] == 1.0
+        assert env._final_answer == "Paris"
+
+    def test_final_var_in_separate_response_ends_episode(self):
+        """FINAL_VAR in its own response, after the variable was set, ends the episode."""
+        env = self._make_env()
+        env.init([{"role": "user", "content": "What is the capital of France?"}])
+
+        step_out = env.step("```repl\nanswer = 'Paris'\n```")
+        assert step_out["done"] is False
+
+        step_out = env.step("FINAL_VAR(answer)")
+        assert step_out["done"] is True
+        assert step_out["reward"] == 1.0
+        assert env._final_answer == "Paris"
+
+    def test_no_repl_block_and_no_final_continues(self):
+        env = self._make_env()
+        env.init([{"role": "user", "content": "What is the capital of France?"}])
+
+        step_out = env.step("I think the answer is Paris.")
+        assert step_out["done"] is False
+        assert step_out["reward"] == 0.0
+        obs_text = " ".join(o["content"] for o in step_out["observations"])
+        assert "No ```repl``` code block found" in obs_text
