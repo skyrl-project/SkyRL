@@ -82,6 +82,29 @@ def test_policy_loss_dual_clip():
     assert actual_loss.item() == pytest.approx(12.5, abs=1e-4)
 
 
+@pytest.mark.parametrize("policy_loss_type", ["regular", "dual_clip"])
+def test_policy_loss_clip_ratio_by_side(policy_loss_type):
+    """clip_high_ratio / clip_low_ratio split clip_ratio by which side of the trust region binds."""
+    # ratios [1.5, 0.5, 0.5, 1.5]: only the first (A > 0, r > 1 + eps_high) and third (A < 0, r < 1 - eps_low) clip.
+    advantages = torch.tensor([[1.0, 1.0, -1.0, -1.0]])
+    old_log_probs = torch.zeros(1, 4)
+    log_probs = torch.log(torch.tensor([[1.5, 0.5, 0.5, 1.5]]))
+    config = AlgorithmConfig(
+        eps_clip_low=0.2,
+        eps_clip_high=0.28,
+        clip_ratio_c=10.0,
+        policy_loss_type=policy_loss_type,
+        max_seq_len=4,
+        off_policy_correction=NULL_OFF_POLICY_CORR,
+    )
+
+    _, loss_metrics = PolicyLossRegistry.get(policy_loss_type)(log_probs, old_log_probs, advantages, config)
+
+    assert loss_metrics["clip_high_ratio"] == pytest.approx(0.25)
+    assert loss_metrics["clip_low_ratio"] == pytest.approx(0.25)
+    assert loss_metrics["clip_ratio"] == pytest.approx(0.5)
+
+
 def test_policy_loss_cispo():
     """Tests CISPO in PolicyLoss function."""
 
