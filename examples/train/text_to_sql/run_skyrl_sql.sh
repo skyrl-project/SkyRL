@@ -3,6 +3,7 @@ set -x
 # Colocated GRPO training+generation for Qwen2.5-Coder-7B-Instruct on SkyRL-SQL-653 data.
 # Uses 1 node with 8 GPUs.
 # hf download NovaSky-AI/SkyRL-SQL-653-data-newfmt --local-dir $HOME/data/sql --repo-type dataset
+# Prepare train_nonempty.parquet as described in examples/train/text_to_sql/sql.md.
 # export WANDB_API_KEY=<your_key_here>
 # bash examples/train/text_to_sql/run_skyrl_sql.sh
 
@@ -10,6 +11,7 @@ set -x
 DATA_DIR="$HOME/data/sql"
 DB_PATH="$HOME/data/sql/db_files/data"
 CKPT_PATH="$HOME/ckpts/skyrl_sql_7B_ckpt"
+TRAIN_DATA="${TRAIN_DATA:-$DATA_DIR/train_nonempty.parquet}"
 
 NUM_GPUS=8
 NUM_INFERENCE_ENGINES=2
@@ -20,7 +22,7 @@ TRAIN_BATCH_SIZE=256
 
 uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_base \
   trainer.algorithm.advantage_estimator="grpo" \
-  data.train_data="['$DATA_DIR/train.parquet']" \
+  data.train_data="['$TRAIN_DATA']" \
   data.val_data="['$DATA_DIR/validation.parquet']" \
   trainer.policy.model.path="Qwen/Qwen2.5-Coder-7B-Instruct" \
   trainer.epochs=30 \
