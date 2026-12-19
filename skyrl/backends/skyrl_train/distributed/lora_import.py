@@ -52,6 +52,8 @@ class LoraPiece:
     lora_b: torch.Tensor
     """``(out_features, rank)``."""
     scale: float
+    trainable_b_mask: Optional[torch.Tensor] = None
+    """Entries of B that represent parameters in the source adapter."""
 
     @property
     def rank(self) -> int:
@@ -306,6 +308,7 @@ class StackedLora:
 
     lora_a: torch.Tensor
     lora_bs: List[torch.Tensor]
+    trainable_b_masks: List[torch.Tensor]
     rank: int
     shared_a: bool
 
@@ -340,6 +343,7 @@ def stack_lora_pieces(pieces: Sequence[LoraPiece], target_scale: float, pad_to_m
 
     lora_a = torch.zeros(padded, in_features, dtype=torch.float32)
     lora_bs: List[torch.Tensor] = []
+    trainable_b_masks: List[torch.Tensor] = []
     offset = 0
     for piece in pieces:
         factor = piece.scale / target_scale
@@ -352,7 +356,12 @@ def stack_lora_pieces(pieces: Sequence[LoraPiece], target_scale: float, pad_to_m
         lora_b = torch.zeros(int(piece.lora_b.shape[0]), padded, dtype=torch.float32)
         lora_b[:, start:end] = piece.lora_b.float() * factor
         lora_bs.append(lora_b)
-    return StackedLora(lora_a=lora_a, lora_bs=lora_bs, rank=padded, shared_a=shared_a)
+        mask = torch.zeros_like(lora_b)
+        mask[:, start:end] = 1 if piece.trainable_b_mask is None else piece.trainable_b_mask.float()
+        trainable_b_masks.append(mask)
+    return StackedLora(
+        lora_a=lora_a, lora_bs=lora_bs, trainable_b_masks=trainable_b_masks, rank=padded, shared_a=shared_a
+    )
 
 
 def _integral(value: float) -> Any:
@@ -406,6 +415,7 @@ def fold_tinker_gdn_aliases(adapter: PeftLoraAdapter) -> PeftLoraAdapter:
             lora_a=stacked.lora_a.to(ordered[0].lora_a.dtype),
             lora_b=torch.cat(stacked.lora_bs, dim=0).to(ordered[0].lora_b.dtype),
             scale=ordered[0].scale,
+            trainable_b_mask=torch.cat(stacked.trainable_b_masks, dim=0),
         )
         folded_ranks.add((stacked.rank, ordered[0].scale))
 
@@ -494,3 +504,17 @@ def check_adapter_matches_config(adapter: PeftLoraAdapter, rank: int, alpha: flo
 
 def with_pieces(adapter: PeftLoraAdapter, pieces: Dict[str, LoraPiece]) -> PeftLoraAdapter:
     return replace(adapter, pieces=pieces)
+
+
+@torch.no_grad()
+def mask_imported_lora_b_gradients(model: Iterable[torch.nn.Module]) -> None:
+    """Keep fused B gradients within the source adapters' trainable blocks."""
+    for chunk in model:
+        for param in chunk.parameters():
+            mask = getattr(param, "skyrl_lora_b_grad_mask", None)
+            if mask is not None:
+                grad = getattr(param, "main_grad", None)
+                if grad is None:
+                    grad = param.grad
+                if grad is not None:
+                    grad.mul_(mask.to(grad.device))
