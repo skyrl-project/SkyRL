@@ -212,11 +212,23 @@ class RenderersRenderer:
 
         def build() -> tuple[Any, Any]:
             loaded = load_tokenizer(tokenizer)
-            renderer = create_renderer(
-                loaded,
-                AutoRendererConfig(thinking_retention=thinking_retention),
-                chat_template_kwargs=chat_template_kwargs,
-            )
+            try:
+                renderer = create_renderer(
+                    loaded,
+                    AutoRendererConfig(thinking_retention=thinking_retention),
+                    chat_template_kwargs=chat_template_kwargs,
+                )
+            except ValueError as error:
+                # Some typed renderers (Inkling 2) fix their own retention and reject an explicit policy.
+                # Accept them when the policy they fix is the one asked for.
+                if "thinking_retention" not in str(error):
+                    raise
+                renderer = create_renderer(loaded, AutoRendererConfig(), chat_template_kwargs=chat_template_kwargs)
+                effective = getattr(renderer, "effective_thinking_retention", None)
+                if effective != thinking_retention:
+                    raise ValueError(
+                        f"{tokenizer}'s renderer keeps thinking {effective!r}, not {thinking_retention!r}"
+                    ) from error
             if processor_kwargs:
                 if not is_multimodal(renderer):
                     raise ValueError(f"processor_kwargs are for a multimodal model; {tokenizer} renders text only")
