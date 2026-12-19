@@ -15,6 +15,7 @@ try:
     from skyrl.backends.skyrl_train.distributed.megatron.optimizer_offload_to_disk import (
         _deferred_build_model_and_main_param_groups,
         _lock_rank_dir,
+        _StateFile,
         _transfer_all,
         _unlock_rank_dir,
         check_state_dir,
@@ -93,3 +94,42 @@ def test_state_dir_on_memory_filesystem_is_refused(tmp_path):
 
     mounts.write_text(f"tmpfs /dev/shm tmpfs rw 0 0\n/dev/md0 {root} xfs rw 0 0\n")
     check_state_dir(str(state_dir), mounts=str(mounts))
+
+
+def test_state_file_evicts_page_cache_on_read_and_write(tmp_path, monkeypatch):
+    import torch
+
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: orig_empty(*a, **kw))
+
+    calls = []
+    if hasattr(os, "fdatasync"):
+        monkeypatch.setattr(os, "fdatasync", lambda fd: calls.append(("fdatasync", fd)))
+    else:
+        monkeypatch.setattr(os, "fsync", lambda fd: calls.append(("fsync", fd)))
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda fd, offset, length, advice: calls.append(("fadvise", fd, offset, length, advice)),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    state_file = _StateFile(str(tmp_path / "state.bin"), nbytes=64, staging_bytes=16)
+    try:
+        src = torch.arange(8, dtype=torch.float32)
+        written = state_file.write(16, src)
+        assert written == 32
+
+        dst = torch.empty_like(src)
+        state_file.read(16, dst)
+        assert torch.equal(dst, src)
+
+        sync_op = "fdatasync" if hasattr(os, "fdatasync") else "fsync"
+        assert calls == [
+            (sync_op, state_file.fd),
+            ("fadvise", state_file.fd, 16, 32, 4),
+            ("fadvise", state_file.fd, 16, 32, 4),
+        ]
+    finally:
+        state_file.close()
