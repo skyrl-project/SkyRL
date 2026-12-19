@@ -1210,7 +1210,7 @@ def importance_sampling_loss(
     if loss_mask is not None:
         loss = (elementwise_loss * loss_mask).sum()
         # Track mean importance ratio for monitoring
-        mean_ratio = (prob_ratio * loss_mask).sum() / loss_mask.sum()
+        mean_ratio = (prob_ratio * loss_mask).sum() / loss_mask.sum().clamp_min(1)
     else:
         loss = elementwise_loss.sum()
         mean_ratio = prob_ratio.mean()

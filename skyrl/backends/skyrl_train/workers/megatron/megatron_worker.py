@@ -1968,6 +1968,16 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             )
         torch.distributed.barrier()
 
+    async def save_hf_adapter(self, export_dir: str) -> None:
+        """Write the live LoRA adapter as PEFT files to ``export_dir`` (gathers adapter tensors only).
+
+        Unlike ``save_hf_model``, which exports the full model with LoRA merged, this is the
+        artifact an external sampler merges into its own base.
+        """
+        if not self._is_lora:
+            raise ValueError("save_hf_adapter requires a LoRA policy")
+        await self._save_lora_adapters_and_sync(export_dir, None)
+
     async def _save_lora_adapters_and_sync(
         self, lora_sync_path, inference_engine_client, lora_name: str = SKYRL_LORA_ADAPTER_NAME
     ):
@@ -2074,7 +2084,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         # All nodes' files must be in place before the engines re-read them.
         torch.distributed.barrier()
 
-        if rank == 0:
+        # inference_engine_client is None for save_hf_adapter: export only, no engine to notify.
+        if rank == 0 and inference_engine_client is not None:
             # Send LoRA disk loading request to inference engine.
             from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
                 RemoteInferenceClient,
