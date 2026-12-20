@@ -192,6 +192,22 @@ async def _read_json_body(resp: aiohttp.ClientResponse) -> Any:
         raise
 
 
+
+
+def episode_affine_engine_index(task_idx: int | str, replica_idx: int, num_engines: int) -> int:
+    """Episode-affine balanced engine assignment: `(task_idx + replica_idx) % num_engines`."""
+    if num_engines <= 1:
+        return 0
+    if not isinstance(task_idx, int):
+        import zlib
+
+        try:
+            task_idx = int(task_idx)
+        except ValueError:
+            task_idx = zlib.crc32(str(task_idx).encode("utf-8"))
+    return (task_idx + int(replica_idx)) % num_engines
+
+
 def _extract_session_id_and_body(
     request_payload: Dict[str, Any],
 ) -> Tuple[Optional[str], Dict[str, Any]]:
