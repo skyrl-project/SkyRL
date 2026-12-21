@@ -89,13 +89,37 @@ not mirror it.
   (Apache-2.0). That branch reports `0 / 682,536` rollout/trainer logprob bit mismatches on 8x GB200.
 - The branch's base is not a public vLLM revision, so the changes are ported to the pinned
   `v0.36.0rc0` (`86057816a9`). The port is one commit on that tag.
-- Two changes on top of the port. The GDN chunk buffer pool has one buffer per request slot
-  (`max_num_seqs`); see "Concurrency". Speculative decode rows and ordinary decode rows have separate
-  decode plan buffers: with one shared set, a step that holds both kinds gives every GDN layer after
-  the first the plan of the wrong rows. The second change has no GPU run yet.
+- Changes on top of the port:
+  - The GDN chunk buffer pool has one buffer per request slot (`max_num_seqs`); see "Concurrency".
+  - Speculative decode rows and ordinary decode rows have separate decode plan buffers: with one shared
+    set, a step that holds both kinds gives every GDN layer after the first the plan of the wrong rows.
+    This change has no GPU run yet.
+  - The QSA indexer scores decode rows with the prefill kernel; see "QSA indexer decode logits".
 - The patched tree is the branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm
-  (`61a498a`). The patch file here is `git diff v0.36.0rc0` of that branch. Change the branch first,
+  (`53326ed`). The patch file here is `git diff v0.36.0rc0` of that branch. Change the branch first,
   then regenerate the patch file.
+
+## QSA indexer decode logits
+
+`qwen4_exp/nvidia/ops/qsa_indexer.py` computes the indexer logits with two Triton kernels:
+`_qsa_mqa_paged_uniform_kernel` for decode rows and `_qsa_mqa_paged_prefill_kernel` for prefill rows. The two
+kernels tile the q.k dot products differently. Their FP32 logits differ by 1 to 2 ulp on about 0.3% of entries.
+The top-k (`bi_qsa_topk`) is the same for both. When a differing entry sits on an exact tie at the top-512
+boundary, decode selects a different block than prefill for the same token, and the difference carries to every
+later token of the sequence. The trainer computes the prefill bits.
+
+Measured on the full model before the change, 8x B200, DAPO-Math LoRA training (2026-12-21):
+
+- 8 of 15,616 rollout sequences in 61 steps had bit mismatches. Every such sequence had a response of more
+  than 3,000 tokens, and the first mismatch was 2,870 to 6,694 tokens into the sequence.
+- In 3 sequences replayed with fixed weights, a decode replay with forced tokens reproduced the rollout at batch
+  size 1 and 64, and a prefill of the same tokens matched the trainer.
+- In each, the first differing module was a QSA indexer (layers 15, 31, 19), at a position where the prefill
+  logits had an exact tie at the top-k boundary.
+
+Under `VLLM_BATCH_INVARIANT=1`, `qsa_select_paged_decode` now computes its logits with the prefill kernel, one
+query row per request. A token then gets the same logits and the same selection whether it is decoded or
+prefilled.
 
 ## Concurrency
 
