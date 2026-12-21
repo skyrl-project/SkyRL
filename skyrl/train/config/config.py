@@ -1486,17 +1486,13 @@ class FaultToleranceConfig(BaseConfig):
     """Seconds vLLM waits for each engine rank before answering ``probe_timeout``.
 
     Sent as ``/health_generate``'s ``timeout_s``."""
-    stall_timeout_s: float = 60.0
-    """Seconds a busy engine rank may go without progress before vLLM answers ``stalled``; 0 disables the check.
-
-    Sent as ``/health_generate``'s ``stall_timeout_s``. vLLM versions without busy-stall detection ignore it."""
     health_check_timeout_s: float = 45.0
     """HTTP timeout for one ``/health_generate`` probe. Must exceed ``health_generate_timeout_s``."""
     unhealthy_threshold: int = 2
     """Consecutive probe timeouts before a server group is replaced.
 
     Counts our own HTTP timeouts and vLLM's ``probe_timeout`` outside a weight sync. Conclusive failures (engine
-    dead, stalled, probe failed, connection refused) replace the group on the first poll."""
+    dead, probe failed, connection refused) replace the group on the first poll."""
     server_error_retry_window_s: float = 600.0
     """Seconds a request keeps retrying 5xx responses and connection errors after its first failure.
 

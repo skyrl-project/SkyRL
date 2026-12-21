@@ -46,9 +46,6 @@ from tests.backends.skyrl_train.gpu.gpu_ci.inference_servers.test_inference_serv
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
-if not hasattr(pytest.importorskip("vllm.entrypoints.serve.instrumentator.health"), "health_generate"):
-    pytest.skip("the installed vLLM does not serve /health_generate", allow_module_level=True)
-
 
 def router_workers(router_url: str) -> set:
     resp = httpx.get(f"{router_url}/list_workers", timeout=10.0)

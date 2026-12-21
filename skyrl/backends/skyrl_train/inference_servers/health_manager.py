@@ -65,8 +65,7 @@ PROBE_TIMEOUT_REASON = "timeout"
 # unparsable answer. A refused connection is ``unreachable`` instead.
 PROBE_ERROR_REASON = "probe_error"
 # Inconclusive failures, debounced over ``unhealthy_threshold`` polls. Every other
-# failure is conclusive or already debounced inside vLLM (``stalled`` needs
-# ``stall_timeout_s`` without progress).
+# failure is conclusive.
 DEBOUNCED_REASONS = frozenset({PROBE_TIMEOUT_REASON, PROBE_ERROR_REASON, VLLM_PROBE_TIMEOUT_REASON})
 # Bounds the teardown of a failed group, whose actors may be dead or stuck.
 GROUP_SHUTDOWN_TIMEOUT_S = 60.0
@@ -162,10 +161,7 @@ class ServerHealthManager:
                 "the time vLLM may take to answer a /health_generate probe."
             )
         self._http = httpx.Client(timeout=ft_cfg.health_check_timeout_s)
-        self._probe_params = {
-            "timeout_s": ft_cfg.health_generate_timeout_s,
-            "stall_timeout_s": ft_cfg.stall_timeout_s,
-        }
+        self._probe_params = {"timeout_s": ft_cfg.health_generate_timeout_s}
         self._num_failures = 0
         self._fatal_error: Optional[BaseException] = None
         # Set when a group leaves or (re)joins, so the next pre_weight_sync updates the
@@ -217,7 +213,7 @@ class ServerHealthManager:
                 if status == 404:
                     raise RuntimeError(
                         f"Inference server {url} has no {HEALTH_ENDPOINT} endpoint; fault-tolerant "
-                        "rollouts need a vLLM build that serves it."
+                        "rollouts need vLLM 0.35.0 or newer."
                     )
 
     def run(self) -> None:

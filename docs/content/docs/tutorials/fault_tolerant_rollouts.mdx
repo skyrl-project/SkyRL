@@ -3,7 +3,7 @@ title: "Fault-Tolerant Rollouts"
 ---
 
 <Callout type="warn">
-Fault-tolerant rollouts need a vLLM build that serves `/health_generate` ([vllm#60505](https://github.com/vllm-project/vllm/pull/60505)). Training fails at startup if the inference servers do not serve it.
+Fault-tolerant rollouts need vLLM 0.35.0 or newer, which serves `/health_generate`. Training fails at startup if the inference servers do not serve it.
 </Callout>
 
 With fault-tolerant rollouts, a failed or hung inference server no longer stops training. SkyRL takes the failed server out of rotation, keeps generating on the remaining servers, starts a replacement, and only routes traffic to the replacement after it has received the current weights.
@@ -36,10 +36,7 @@ A server group is one inference engine: its `data_parallel_size` vLLM servers st
 | 200 | Ready | None |
 | `sleeping` | Paused or asleep, e.g. for a weight sync | None |
 | `probe_timeout` | The engine did not answer within `health_generate_timeout_s`: a hung forward or collective, or one long step | Replace after `unhealthy_threshold` consecutive polls. Expected during a weight sync, when the engine is busy in the weight update. |
-| `stalled` | A busy engine made no progress for `stall_timeout_s`, e.g. requests waiting but zero tokens scheduled | Replace |
 | `probe_failed`, `engine_dead`, unreachable | The engine cannot run the model or is gone | Replace |
-
-`stalled` needs a vLLM build with busy-stall detection; other builds ignore `stall_timeout_s`.
 
 ## Configuration
 
@@ -49,7 +46,6 @@ All under `trainer.fault_tolerance`:
 | :---- | :---- | :---- |
 | `server_poll_interval_s` | 10 | Seconds between health polls. |
 | `health_generate_timeout_s` | 20 | How long vLLM waits for each engine rank before answering `probe_timeout`. |
-| `stall_timeout_s` | 60 | How long a busy engine rank may go without progress before vLLM answers `stalled`; `0` disables. |
 | `health_check_timeout_s` | 45 | HTTP timeout of one probe; must exceed `health_generate_timeout_s`. |
 | `unhealthy_threshold` | 2 | Consecutive probe timeouts before a group is replaced. |
 | `server_error_retry_window_s` | 600 | How long a request keeps retrying 5xx and connection errors after its first failure. |
@@ -61,6 +57,6 @@ Detecting a hang takes about `unhealthy_threshold * (server_poll_interval_s + he
 ## Limitations
 
 - **Failures during a weight sync are not handled.** The trainer is blocked in the sync until `trainer.weight_sync_timeout_s`, and then the run fails. If it is unset, each weight sync during training is bounded by 600 s, except the sync in which a replacement joins (it may catch up on many weight versions first). A server that fails during generation is handled at the next sync.
-- **Requests waiting on something outside the engine** (for example a long structured-output grammar compile) for longer than `stall_timeout_s` count as a stall. Raise or disable `stall_timeout_s` for such workloads.
+- **Stalls in a busy engine are not detected.** vLLM answers `/health_generate` for an engine that is busy generating without probing it, so an engine whose loop keeps running but makes no progress (for example, requests waiting while zero tokens are scheduled) is not replaced. A hung forward pass or collective blocks the loop and is detected as `probe_timeout`.
 - **Weight sync backends.** Backends that keep state across syncs need their own `update_servers`; the delta backend has one. The others are torn down and re-initialized for the new server set, which is safe for stateless transports such as NCCL.
 - **Recovery time** is dominated by model load: a few minutes per replacement. Throughput while degraded is proportional to the remaining servers.

@@ -31,14 +31,13 @@ HEALTHY = HealthResult(ServerHealth.HEALTHY, "ready")
     [
         (200, {}, False, ServerHealth.HEALTHY),
         (None, {}, False, ServerHealth.UNHEALTHY),
-        (503, {"reason": "stalled"}, False, ServerHealth.UNHEALTHY),
         (503, {"reason": "probe_failed"}, False, ServerHealth.UNHEALTHY),
         (503, {"reason": "engine_dead"}, False, ServerHealth.UNHEALTHY),
         (503, {"reason": "sleeping"}, False, ServerHealth.HEALTHY),
         (503, {"reason": "probe_timeout"}, False, ServerHealth.UNHEALTHY),
         # The EngineCore is busy in the weight update and cannot answer the probe.
         (503, {"reason": "probe_timeout"}, True, ServerHealth.HEALTHY),
-        (503, {"reason": "stalled"}, True, ServerHealth.UNHEALTHY),
+        (503, {"reason": "engine_dead"}, True, ServerHealth.UNHEALTHY),
         (503, {}, False, ServerHealth.UNHEALTHY),
     ],
 )
@@ -113,7 +112,7 @@ def wait_restores(manager):
 async def test_failed_group_is_replaced_and_rejoins_at_weight_sync():
     """The workers' server set changes only at the sync; the replacement is only
     routed after it has received the sync."""
-    health = {"http://b:8001": HealthResult(ServerHealth.UNHEALTHY, "stalled")}
+    health = {"http://b:8001": HealthResult(ServerHealth.UNHEALTHY, "engine_dead")}
     manager, groups, client, dispatch, router_calls = make_manager(health)
 
     poll(manager)
@@ -348,9 +347,9 @@ async def test_replacement_on_the_failed_servers_url_still_updates_the_workers()
     assert ("/add_worker", "http://b:8000") in router_calls
 
 
-def test_probe_sends_vllm_timeouts():
-    """vLLM's probe and stall timeouts are request parameters of /health_generate."""
-    manager, _, _, _, _ = make_manager({}, health_generate_timeout_s=15.0, stall_timeout_s=90.0)
+def test_probe_sends_vllm_timeout():
+    """vLLM's probe timeout is a request parameter of /health_generate."""
+    manager, _, _, _, _ = make_manager({}, health_generate_timeout_s=15.0)
     requests = []
 
     def get(url, params=None):
@@ -359,7 +358,7 @@ def test_probe_sends_vllm_timeouts():
 
     manager._http = SimpleNamespace(get=get)
     assert ServerHealthManager._probe(manager, "http://a:8000").health == ServerHealth.HEALTHY
-    assert requests == [("http://a:8000/health_generate", {"timeout_s": 15.0, "stall_timeout_s": 90.0})]
+    assert requests == [("http://a:8000/health_generate", {"timeout_s": 15.0})]
 
 
 def test_health_check_timeout_must_exceed_vllm_probe_timeout():
