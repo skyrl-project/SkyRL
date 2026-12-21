@@ -54,6 +54,7 @@ All endpoints are under `/api/v1/`. Requests are async -- submit via POST, get a
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/create_session` | POST | Initialize a session (required before model creation) |
+| `/sessions/{session_id}/finish` | POST | End a session and queue its models for the next cleanup pass. Safe to retry. |
 | `/create_model` | POST | Create a LoRA (or full-param) training model |
 | `/forward_backward` | POST | Forward + backward pass, accumulates gradients (protobuf body; forward-only via the `forward_only` flag) |
 | `/optim_step` | POST | Apply accumulated gradients |
