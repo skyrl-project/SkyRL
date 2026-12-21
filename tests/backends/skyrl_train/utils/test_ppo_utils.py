@@ -162,6 +162,19 @@ def test_importance_sampling_loss_masked_extreme_and_all_zero_mask() -> None:
     assert empty_loss.item() == 0.0
     assert empty_metrics["importance_ratio"] == 0.0
 
+    # Fractional token weights with sum < 1 must keep the true weighted mean ratio
+    # instead of clamping the denominator to 1.
+    frac_lp = torch.tensor([[-1.0, -2.0]], requires_grad=True)
+    frac_loss, frac_metrics = importance_sampling_loss(
+        frac_lp,
+        torch.tensor([[-1.0, -2.0]]),
+        torch.tensor([[2.0, 1.0]]),
+        AlgorithmConfig(),
+        loss_mask=torch.tensor([[0.25, 0.0]]),
+    )
+    assert frac_loss.item() == pytest.approx(-0.5, rel=1e-6)
+    assert frac_metrics["importance_ratio"] == pytest.approx(1.0, rel=1e-6)
+
 
 def test_compute_reinforce_plus_plus_outcome_advantage_returns_and_masking():
     """REINFORCE++ returns should be discounted sums with reset after EOS; advantages masked."""

@@ -1207,7 +1207,8 @@ def importance_sampling_loss(
         prob_ratio = torch.exp(lp - old_lp)
         elementwise_loss = -(prob_ratio * adv)
         loss = (elementwise_loss * loss_mask).sum()
-        mean_ratio = masked_mean(prob_ratio, loss_mask)
+        mask_sum = loss_mask.sum()
+        mean_ratio = (prob_ratio * loss_mask).sum() / mask_sum if mask_sum > 0 else torch.zeros_like(mask_sum)
     else:
         prob_ratio = torch.exp(log_probs - old_log_probs)
         elementwise_loss = -(prob_ratio * advantages)
