@@ -10,6 +10,7 @@ The trainer interacts with the worker dispatch if all models are always on GPU.
 
 import asyncio
 import time
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -805,14 +806,19 @@ class WorkerDispatch:
             "init_weight_sync_state",
         )
 
-    def _broadcast_to_inference_engines(self, inference_engine_client, model_id: Optional[str] = None) -> None:
+    def _broadcast_to_inference_engines(
+        self, inference_engine_client, model_id: Optional[str] = None, lora_publish_uri: Optional[str] = None
+    ) -> None:
         """Broadcast policy weights to inference engines. Helper for save_weights_for_sampler.
 
         ``model_id`` is forwarded to the worker so that, on the LoRA path, the
         adapter is saved into a per-tenant subdir of ``lora_sync_path`` and
         registered on vLLM under that name. None preserves single-tenant
         behavior (the legacy ``SKYRL_LORA_ADAPTER_NAME`` path).
+
+        ``lora_publish_uri`` (``lora.sync_mode="uri"``) is the directory the worker uploads the adapter to.
         """
+        extra_kwargs = {} if lora_publish_uri is None else {"lora_publish_uri": lora_publish_uri}
         # Pass None for the client: workers cached it at init_weight_sync_state.
         # It carries the HF tokenizer (~10MB — 0.13s pickle driver-side, 0.34s
         # unpickle on EVERY worker), so shipping it per sync costs ~0.5s of the
@@ -824,6 +830,7 @@ class WorkerDispatch:
                 None,
                 self.cfg.generator.inference_engine,
                 model_id=model_id,
+                **extra_kwargs,
             ),
             "broadcast_to_inference_engines",
         )
@@ -939,9 +946,12 @@ class WorkerDispatch:
             )
 
         adapter_only_sync = self.colocate_all and self._is_lora_no_merge()
+        lora_publish_uri = self._next_lora_publish_uri(model_id)
+
+        uri_kwargs = {} if lora_publish_uri is None else {"lora_publish_uri": lora_publish_uri}
 
         def _transfer() -> None:
-            self._broadcast_to_inference_engines(self._inference_engine_client, model_id=model_id)
+            self._broadcast_to_inference_engines(self._inference_engine_client, model_id=model_id, **uri_kwargs)
             self._finish_weight_sync(adapter_only_sync=adapter_only_sync)
 
         async def _broadcast_and_finish() -> None:
@@ -999,7 +1009,11 @@ class WorkerDispatch:
             if is_lora and not (
                 strategy == "megatron" and self.cfg.trainer.policy.megatron_config.lora_config.merge_lora
             ):
-                if self.cfg.generator.inference_engine.data_parallel_size > 1:
+                if lora_publish_uri is not None:
+                    # The adapter goes to a new URI that requests name from the next set_lora_uri on, so
+                    # the external service keeps serving the old adapter meanwhile: nothing to pause.
+                    await _broadcast_and_finish()
+                elif self.cfg.generator.inference_engine.data_parallel_size > 1:
                     # Under data parallelism the DP ranks step in lockstep; pause first so every rank is idle.
                     # - memory sync: the update is a collective RPC on every vLLM worker. A rank that enters the
                     #   weight receive stops stepping, and a rank still in a generation step then blocks in the DP
@@ -1064,6 +1078,27 @@ class WorkerDispatch:
                     ):
                         await _broadcast_and_finish()
 
+        if lora_publish_uri is not None:
+            self._inference_engine_client.set_lora_uri(lora_publish_uri)
         # Advance the policy version so prefix-cache salting isolates blocks from the previous weights
         # (see `GeneratorConfig.use_cache_salt`).
         self._inference_engine_client.increment_weight_version()
+
+    def _next_lora_publish_uri(self, model_id: Optional[str]) -> Optional[str]:
+        """The directory for the next adapter upload with ``lora.sync_mode="uri"``, else None.
+
+        Each run writes under its own ``<publish_uri>/<UTC time>-<random id>/`` and each sync to
+        ``v<weight version>``, so a URI never names two different adapters: a service that caches
+        adapters by URI never serves stale weights, also after a resume.
+        """
+        lora_cfg = self.cfg.trainer.policy.model.lora
+        if lora_cfg.sync_mode != "uri":
+            return None
+        if model_id is not None:
+            raise ValueError("lora.sync_mode='uri' supports one adapter only (model_id must be None)")
+        run_dir = getattr(self, "_lora_publish_run_dir", None)
+        if run_dir is None:
+            run_id = f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}"
+            run_dir = f"{lora_cfg.publish_uri.rstrip('/')}/{run_id}"
+            self._lora_publish_run_dir = run_dir
+        return f"{run_dir}/v{self._inference_engine_client.weight_version + 1}"

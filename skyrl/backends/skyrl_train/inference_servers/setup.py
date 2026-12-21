@@ -295,6 +295,10 @@ def build_new_inference_client(
             ie_cfg.enable_return_sample_support_logprobs or cfg.trainer.algorithm.enable_score_centering
         ),
         uses_lora_weight_sync=_uses_lora_weight_sync(cfg),
+        generate_api=ie_cfg.external_generate_api,
+        api_key_env=ie_cfg.external_api_key_env,
+        extra_body=dict(ie_cfg.external_extra_body),
+        lora_uri_field=(ie_cfg.external_lora_uri_field if cfg.trainer.policy.model.lora.sync_mode == "uri" else None),
     )
 
 

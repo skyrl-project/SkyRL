@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -265,11 +266,43 @@ class RemoteGenerateResult:
     sample_support: Optional[CompactSampleSupport]
 
 
+def _merge_body(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``base`` with ``extra`` merged in; nested dictionaries merge key by key."""
+    merged = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_body(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _set_dotted(body: Dict[str, Any], dotted_path: str, value: Any) -> None:
+    """Set ``body[a][b][c] = value`` for ``dotted_path="a.b.c"``, creating the dictionaries on the way."""
+    *parents, leaf = dotted_path.split(".")
+    node = body
+    for key in parents:
+        child = node.get(key)
+        if not isinstance(child, dict):
+            child = {}
+            node[key] = child
+        node = child
+    node[leaf] = value
+
+
 @dataclass
 class RemoteGenerateClient:
     """Reusable HTTP client for one raw-token generation request."""
 
     proxy_url: str
+    generate_api: str = "skyrl"
+    """``"skyrl"``: vLLM's token endpoints. ``"completions"``: OpenAI ``/v1/completions`` with token-id prompts."""
+    api_key_env: Optional[str] = None
+    """Environment variable that holds a bearer token sent on every request."""
+    extra_body: Dict[str, Any] = field(default_factory=dict)
+    """Fields merged into every ``"completions"`` generation body."""
+    lora_uri_field: Optional[str] = None
+    """Dotted body path that receives the ``lora_uri`` argument of :meth:`generate`."""
     # aiohttp.ClientSession is bound to the event loop that created it, so one session is kept per loop.
     _sessions: Dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = field(
         default_factory=dict, init=False, repr=False
@@ -320,7 +353,7 @@ class RemoteGenerateClient:
         # Encode once, with orjson: a long-context request is ~100k+ token ids, which stdlib json (aiohttp's
         # json=) encodes ~6x slower (~7 ms vs ~1.2 ms at 155k tokens), all on the client's single event loop.
         data = orjson.dumps(json, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
-        headers = {"Content-Type": "application/json", **(headers or {})}
+        headers = {"Content-Type": "application/json", **self._auth_headers(), **(headers or {})}
         last_exc: Optional[Exception] = None
         for attempt in range(_DATA_PLANE_RETRIES):
             try:
@@ -359,6 +392,15 @@ class RemoteGenerateClient:
             raise RuntimeError(f"POST failed without an exception for {url=}")
         raise last_exc
 
+    def _auth_headers(self) -> Dict[str, str]:
+        """The ``Authorization`` header when ``api_key_env`` names a token, else nothing."""
+        if not self.api_key_env:
+            return {}
+        token = os.environ.get(self.api_key_env)
+        if not token:
+            raise RuntimeError(f"Environment variable {self.api_key_env} (inference API key) is not set")
+        return {"Authorization": f"Bearer {token}"}
+
     async def generate(
         self,
         *,
@@ -373,12 +415,31 @@ class RemoteGenerateClient:
         candidate_top_k: Optional[int] = None,
         mm_features: Optional[MultiModalFeatures] = None,
         cache_salt: Optional[str] = None,
+        lora_uri: Optional[str] = None,
     ) -> RemoteGenerateResult:
         """Generate one raw-token completion with optional per-token replay metadata.
 
         ``return_sample_support_logprobs`` also returns each support member's sampler logprob.
         ``candidate_top_k`` captures the plain top ``candidate_top_k`` instead of the sampler's own support.
+        ``lora_uri`` names the adapter directory in the body field ``lora_uri_field`` (``"completions"`` only).
         """
+        if self.generate_api == "completions":
+            if return_routed_experts or return_sample_support or mm_features:
+                raise ValueError(
+                    "generate_api='completions' does not return routed experts, sample support or multimodal features"
+                )
+            return await self._generate_completions(
+                prompt_token_ids=prompt_token_ids,
+                sampling_params=sampling_params,
+                session_id=session_id,
+                model=model,
+                cache_salt=cache_salt,
+                lora_uri=lora_uri,
+            )
+        if self.generate_api != "skyrl":
+            raise ValueError(f"Unknown generate_api {self.generate_api!r}; expected 'skyrl' or 'completions'")
+        if lora_uri is not None:
+            raise ValueError("lora_uri requires generate_api='completions'")
         if return_sample_support_logprobs and not return_sample_support:
             raise ValueError("return_sample_support_logprobs requires return_sample_support=True")
         if candidate_top_k is not None and not return_sample_support:
@@ -461,6 +522,60 @@ class RemoteGenerateClient:
             stop_reason=choice["finish_reason"],
             routed_experts=routed_experts,
             sample_support=sample_support,
+        )
+
+    async def _generate_completions(
+        self,
+        *,
+        prompt_token_ids: List[int],
+        sampling_params: Dict[str, Any],
+        session_id: Optional[Any],
+        model: str,
+        cache_salt: Optional[str],
+        lora_uri: Optional[str],
+    ) -> RemoteGenerateResult:
+        """Generate through OpenAI ``/v1/completions``: the prompt is token ids, the response carries token ids.
+
+        vLLM's completions request takes the sampling parameters as top-level fields, so they are
+        copied into the body as they are. ``logprobs=0`` returns the logprob of each sampled token.
+        """
+        payload: Dict[str, Any] = {
+            **sampling_params,
+            "model": model,
+            "prompt": prompt_token_ids,
+            "return_token_ids": True,
+        }
+        if cache_salt is not None:
+            payload["cache_salt"] = cache_salt
+        payload = _merge_body(payload, self.extra_body)
+        if lora_uri is not None:
+            if not self.lora_uri_field:
+                raise ValueError("lora_uri needs lora_uri_field")
+            _set_dotted(payload, self.lora_uri_field, lora_uri)
+
+        headers = {}
+        if session_id:
+            headers["X-Session-ID"] = str(session_id)
+        response = await self._post(f"{self.proxy_url}/v1/completions", json=payload, headers=headers)
+        choice = response["choices"][0]
+        token_ids = choice.get("token_ids")
+        if token_ids is None:
+            raise ValueError("/v1/completions returned no token_ids; the server must support return_token_ids")
+        response_logprobs = None
+        logprobs = choice.get("logprobs")
+        if logprobs is not None and logprobs.get("token_logprobs") is not None:
+            response_logprobs = list(logprobs["token_logprobs"])
+            if len(response_logprobs) != len(token_ids):
+                raise ValueError(
+                    f"/v1/completions returned {len(response_logprobs)} logprobs for {len(token_ids)} tokens"
+                )
+        return RemoteGenerateResult(
+            raw_response=response,
+            response_ids=list(token_ids),
+            response_logprobs=response_logprobs,
+            stop_reason=choice["finish_reason"],
+            routed_experts=None,
+            sample_support=None,
         )
 
     async def aclose(self) -> None:
@@ -557,6 +672,20 @@ class RemoteInferenceClient(InferenceEngineInterface):
     tokenizer: Optional[Any] = None
     """Optional HF tokenizer for local tokenize/detokenize (avoids HTTP round-trips)."""
 
+    generate_api: str = "skyrl"
+    """HTTP API of ``generate`` (``generator.inference_engine.external_generate_api``)."""
+
+    api_key_env: Optional[str] = None
+    """Environment variable that holds the bearer token for every request (``external_api_key_env``)."""
+
+    extra_body: Dict[str, Any] = field(default_factory=dict)
+    """Fields merged into every ``"completions"`` generation body (``external_extra_body``)."""
+
+    lora_uri_field: Optional[str] = None
+    """Dotted body path that names the adapter directory, when adapters are published by URI
+    (``lora.sync_mode="uri"``). Requests then use ``model_name`` as ``model``, and before the first
+    :meth:`set_lora_uri` they name no adapter, so they sample the base model."""
+
     # Private fields excluded from repr for cleaner output
     _generate_client: Optional[RemoteGenerateClient] = field(default=None, repr=False)
     # True from `sleep_with_frozen_requests` until `resume`. The inference engines then hold paused
@@ -570,6 +699,8 @@ class RemoteInferenceClient(InferenceEngineInterface):
     _sem_loop: Optional[asyncio.AbstractEventLoop] = field(default=None, repr=False)
     # Monotonic counter of weight syncs (see `increment_weight_version`); source of the prefix-cache salt.
     _weight_version: int = field(default=0, repr=False)
+    # Adapter directory that generation requests name (see `set_lora_uri`).
+    _lora_uri: Optional[str] = field(default=None, repr=False)
 
     @property
     def weight_version(self) -> int:
@@ -579,6 +710,17 @@ class RemoteInferenceClient(InferenceEngineInterface):
     def increment_weight_version(self) -> None:
         """Advance the weight version. Called once per completed weight sync to the engines."""
         self._weight_version += 1
+
+    @property
+    def lora_uri(self) -> Optional[str]:
+        """Adapter directory that generation requests name, or None before the first published adapter."""
+        return self._lora_uri
+
+    def set_lora_uri(self, uri: str) -> None:
+        """Make generation requests sent from now on name the adapter at ``uri``."""
+        if not self.lora_uri_field:
+            raise ValueError("set_lora_uri requires lora_uri_field")
+        self._lora_uri = uri
 
     def __post_init__(self):
         if self.data_parallel_size <= 0:
@@ -622,7 +764,13 @@ class RemoteInferenceClient(InferenceEngineInterface):
 
     def _get_generate_client(self) -> RemoteGenerateClient:
         if self._generate_client is None:
-            self._generate_client = RemoteGenerateClient(proxy_url=self.proxy_url)
+            self._generate_client = RemoteGenerateClient(
+                proxy_url=self.proxy_url,
+                generate_api=self.generate_api,
+                api_key_env=self.api_key_env,
+                extra_body=dict(self.extra_body),
+                lora_uri_field=self.lora_uri_field,
+            )
         return self._generate_client
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -781,11 +929,15 @@ class RemoteInferenceClient(InferenceEngineInterface):
         return_sample_support_logprobs: bool = False,
         candidate_top_k: Optional[int] = None,
     ) -> Dict[str, Any]:
+        if self.lora_uri_field:
+            # The adapter is named by its URI in the body; the service knows the policy by the base name.
+            model = self.model_name
         result = await self._get_generate_client().generate(
             prompt_token_ids=prompt_token_ids,
             sampling_params=sampling_params,
             session_id=session_id,
             model=model,
+            lora_uri=self._lora_uri,
             return_routed_experts=self.enable_return_routed_experts,
             routed_experts_prompt_start=routed_experts_prompt_start,
             return_sample_support=return_sample_support,
