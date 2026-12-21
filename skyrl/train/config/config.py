@@ -1256,15 +1256,17 @@ class AlgorithmConfig(BaseConfig):
     use_kl_in_reward: bool = False
     """Apply KL penalty to rewards, as ``rewards - kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_loss``."""
-    old_logprobs_from_rollout: bool = False
-    """Use the rollout logprobs as the old-policy logprobs, and skip the policy forward pass that
-    recomputes them before training. The result is the same only when the inference engine and
-    the trainer give bit-equal logprobs (for example the Qwen4 bit-exact path) and every rollout
-    used the current weights (the synchronous trainer, or the fully async trainer with
-    ``max_staleness_steps=0``). The policy forward's ``policy/rollout_train_logprobs_*`` metrics are
-    then not computed; the training step still reports
-    ``policy/minibatch_rollout_logprobs_bit_mismatches_max`` and ``_abs_diff_*``, which compare its
-    own forward with the rollout."""
+    old_logprobs_from_rollout: Optional[bool] = None
+    """Trust the rollout logprobs: use them as the old-policy logprobs, skip the policy forward pass
+    that recomputes them before training, and compute no rollout-vs-trainer logprob metrics (neither
+    ``policy/rollout_train_logprobs_*`` nor the training step's
+    ``minibatch_rollout_logprobs_abs_diff_*``). The result is the same as with the forward only when
+    the inference engine and the trainer give bit-equal logprobs (for example the Qwen4 bit-exact
+    path) and every rollout used the current weights (the synchronous trainer, or the fully async
+    trainer with ``max_staleness_steps=0``). ``None`` (default) turns it on exactly when
+    ``transformer_config_kwargs.qwen4_bit_exact`` is on, rollout logprobs are requested, and every
+    rollout uses the current weights; otherwise off. Set ``False`` to check: the forward then runs
+    and ``policy/rollout_train_logprobs_bit_mismatches`` counts the mismatched tokens."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_in_reward``."""

@@ -845,13 +845,22 @@ def validate_cfg(cfg: SkyRLTrainConfig):
                 "`trainer.algorithm.off_policy_correction` doesn't support clip_cov or kl_cov policy loss types"
             )
 
+    rollouts_on_current_weights = not (
+        cfg.trainer.fully_async.enabled and cfg.trainer.fully_async.max_staleness_steps > 0
+    )
+    if cfg.trainer.algorithm.old_logprobs_from_rollout is None:
+        # Bit-exact runs trust the rollout logprobs by default (no recompute, no mismatch metrics).
+        bit_exact = (cfg.trainer.policy.megatron_config.transformer_config_kwargs or {}).get("qwen4_bit_exact", False)
+        cfg.trainer.algorithm.old_logprobs_from_rollout = bool(
+            bit_exact and rollouts_on_current_weights and cfg.generator.sampling_params.logprobs is not None
+        )
     if cfg.trainer.algorithm.old_logprobs_from_rollout:
         if cfg.generator.sampling_params.logprobs is None:
             raise ValueError(
                 "trainer.algorithm.old_logprobs_from_rollout requires rollout logprobs "
                 "(generator.sampling_params.logprobs)"
             )
-        if cfg.trainer.fully_async.enabled and cfg.trainer.fully_async.max_staleness_steps > 0:
+        if not rollouts_on_current_weights:
             raise ValueError(
                 "trainer.algorithm.old_logprobs_from_rollout requires rollouts on the current weights: "
                 "set trainer.fully_async.max_staleness_steps=0"

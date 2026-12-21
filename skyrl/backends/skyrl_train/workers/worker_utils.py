@@ -15,10 +15,7 @@ from skyrl.backends.skyrl_train.training_batch import (
 )
 from skyrl.backends.skyrl_train.utils.device import device_module
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
-from skyrl.backends.skyrl_train.utils.torch_utils import (
-    count_bit_mismatches,
-    masked_mean,
-)
+from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.train.dataset.bin_packing import make_seq_packer
 from skyrl.train.dataset.replay_buffer import Experience
 
@@ -34,9 +31,6 @@ MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_P
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_max"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_min"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_std"
-# Largest number, over micro-batches, of loss tokens whose train-step logprob differs from the
-# rollout's in any bit. 0 means every trained token matched the rollout bit for bit.
-MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY = "minibatch_rollout_logprobs_bit_mismatches_max"
 
 
 def get_inference_weight_prefix(is_multimodal_lm_only: bool) -> str:
@@ -69,14 +63,7 @@ def compute_minibatch_rollout_logprob_diff_metrics(
         return {}
     abs_diff = (action_log_probs - rollout_logprobs).abs()
     masked_abs_diff = abs_diff if loss_mask is None else abs_diff * loss_mask
-    trained = None if loss_mask is None else loss_mask > 0
-    bit_mismatches = (
-        count_bit_mismatches(action_log_probs, rollout_logprobs)
-        if trained is None
-        else count_bit_mismatches(action_log_probs[trained], rollout_logprobs[trained])
-    )
     return {
-        MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY: float(bit_mismatches),
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY: masked_mean(abs_diff, loss_mask).item(),
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY: masked_mean(abs_diff.square(), loss_mask).item(),
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY: masked_abs_diff.max().item(),
