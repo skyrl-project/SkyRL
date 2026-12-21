@@ -1,7 +1,7 @@
 set -x
 
-# GRPO for Qwen4-35B-A3B on GSM8K with Megatron + LoRA. The trainer runs on this node; the rollouts run on an
-# external OpenAI-compatible inference service that SkyRL does not start or control.
+# GRPO for Qwen4-35B-A3B on GSM8K with Megatron + LoRA. The trainer runs on this node (one B200 by default);
+# the rollouts run on an external OpenAI-compatible inference service that SkyRL does not start or control.
 #
 # Every weight sync uploads the adapter (PEFT files) to a new directory under PUBLISH_URI, and every
 # generation request names the latest directory in its body (field EXTERNAL_LORA_URI_FIELD). The service
@@ -33,7 +33,9 @@ DATA_DIR="${DATA_DIR:-$HOME/data/gsm8k}"
 LOGGER="${LOGGER:-wandb}"
 
 NUM_NODES=1
-NUM_GPUS_PER_NODE=8
+# The service holds the inference copy, so the trainer needs only the frozen base model (~70 GB in bf16),
+# the adapter and activations: one B200 (180 GB) fits. More GPUs add expert parallelism and speed.
+NUM_GPUS_PER_NODE="${NUM_GPUS_PER_NODE:-1}"
 MAX_PROMPT_LENGTH=512
 MAX_RESPONSE_LENGTH=1024
 MAX_TRAINING_STEPS="${MAX_TRAINING_STEPS:-30}"
@@ -41,7 +43,7 @@ TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}"
 MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-32}"
 N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
 MAX_TOKENS_PER_MICROBATCH=8192
-MEGATRON_EP="${MEGATRON_EP:-8}"
+MEGATRON_EP="${MEGATRON_EP:-$NUM_GPUS_PER_NODE}"
 RUN_NAME="${RUN_NAME:-qwen4_35b_a3b_gsm8k_lora_remote_rollout}"
 
 # fla's TileLang GDN backward aborts on Blackwell; default to Triton.
@@ -69,6 +71,9 @@ uv run --isolated --extra megatron -m skyrl.train.entrypoints.main_base \
   trainer.policy.megatron_config.expert_tensor_parallel_size=1 \
   trainer.policy.megatron_config.mtp_num_layers=0 \
   trainer.policy.megatron_config.moe_token_dispatcher_type="alltoall" \
+  trainer.policy.megatron_config.transformer_config_kwargs.recompute_granularity="full" \
+  trainer.policy.megatron_config.transformer_config_kwargs.recompute_method="uniform" \
+  trainer.policy.megatron_config.transformer_config_kwargs.recompute_num_layers=1 \
   trainer.policy.megatron_config.lora_config.merge_lora=false \
   trainer.policy.model.lora.rank=16 \
   trainer.policy.model.lora.alpha=16 \
