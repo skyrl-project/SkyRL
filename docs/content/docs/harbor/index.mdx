@@ -17,6 +17,8 @@ export WANDB_API_KEY=your_wandb_api_key
 export DAYTONA_API_KEY=your_daytona_api_key
 # export MODAL_TOKEN_ID=your_modal_token_id
 # export MODAL_TOKEN_SECRET=your_modal_token_secret
+# Self-hosted Daytona-compatible server (e.g. open-daytona), with environment.type=daytona:
+# export DAYTONA_API_URL=https://your-server/api
 
 # 2. Prepare datasets (downloads from HuggingFace, extracts tasks to ~/data/harbor/)
 uv run examples/train_integrations/harbor/prepare_harbor_dataset.py \
@@ -370,7 +372,7 @@ You must run `prepare_harbor_dataset.py` before launching training. The launch s
 
 ### Prerequisites
 
-- **Sandbox access**: Daytona API key (`DAYTONA_API_KEY`) or Modal credentials (`MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`), or other sandbox providers that Harbor supports.
+- **Sandbox access**: Daytona API key (`DAYTONA_API_KEY`) or Modal credentials (`MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`), or other sandbox providers that Harbor supports. To use a self-hosted server that implements Daytona's API, such as [open-daytona](https://github.com/andylizf/open-daytona), keep `environment.type: daytona` and also set `DAYTONA_API_URL`; on a multi-node Ray cluster this needs `DAYTONA_API_URL` forwarded to the workers (#2842).
 - **Dataset**: Harbor task directories, each with `instruction.md` and `tests/test.sh`
 - **GPUs**: Typically 4-8 for combined training and inference
 - **SkyRL inference server**: SkyRL launches the vLLM HTTP endpoint and router from `generator.inference_engine.*`.
