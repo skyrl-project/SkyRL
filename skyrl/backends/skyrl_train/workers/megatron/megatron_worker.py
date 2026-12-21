@@ -1067,6 +1067,19 @@ class MegatronWorker:
             data["pixel_values"] = None
 
 
+def _upload_adapter_files(lora_sync_path: str, publish_uri: str) -> None:
+    """Upload the PEFT adapter files in ``lora_sync_path`` to the cloud directory ``publish_uri``.
+
+    Only the two adapter files go up, not other files in the sync directory. The config goes last, so a
+    reader that finds ``adapter_config.json`` also finds the weights.
+    """
+    from skyrl.backends.skyrl_train.utils.io.io import upload_file
+
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        upload_file(os.path.join(lora_sync_path, name), f"{publish_uri.rstrip('/')}/{name}")
+    logger.info(f"LoRA sync: uploaded the adapter to {publish_uri}")
+
+
 def _counts_train_compute(method):
     """Adds the method's CUDA-synchronized wall-clock time to ``self._train_compute_seconds``.
 
@@ -2083,9 +2096,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         torch.distributed.barrier()
 
         if rank == 0 and publish_uri is not None:
-            from skyrl.backends.skyrl_train.utils.io.io import upload_directory
-
-            await asyncio.to_thread(upload_directory, lora_sync_path, publish_uri)
+            await asyncio.to_thread(_upload_adapter_files, lora_sync_path, publish_uri)
         elif rank == 0:
             # Send LoRA disk loading request to inference engine.
             from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (

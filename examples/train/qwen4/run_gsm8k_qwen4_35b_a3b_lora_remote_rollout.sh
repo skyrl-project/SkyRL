@@ -45,6 +45,10 @@ N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
 MAX_TOKENS_PER_MICROBATCH=8192
 MEGATRON_EP="${MEGATRON_EP:-$NUM_GPUS_PER_NODE}"
 RUN_NAME="${RUN_NAME:-qwen4_35b_a3b_gsm8k_lora_remote_rollout}"
+# LoRA on attention, GatedDeltaNet and the shared expert, not on the 256 routed experts. The service
+# downloads the adapter on each new URI: with routed experts, a rank-16 adapter is 2.6 GB (62k tensors)
+# instead of 42 MB (620 tensors), and the test service failed to load it.
+LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-[linear_qkv,linear_proj,in_proj,out_proj,'*.shared_experts.linear_fc1','*.shared_experts.linear_fc2']}"
 
 # fla's TileLang GDN backward aborts on Blackwell; default to Triton.
 export FLA_TILELANG="${FLA_TILELANG:-0}"
@@ -77,6 +81,7 @@ uv run --isolated --extra megatron -m skyrl.train.entrypoints.main_base \
   trainer.policy.megatron_config.lora_config.merge_lora=false \
   trainer.policy.model.lora.rank=16 \
   trainer.policy.model.lora.alpha=16 \
+  "trainer.policy.model.lora.target_modules=$LORA_TARGET_MODULES" \
   trainer.policy.model.lora.sync_mode=uri \
   trainer.policy.model.lora.publish_uri="$PUBLISH_URI" \
   trainer.policy.optimizer_config.lr=1e-5 \
