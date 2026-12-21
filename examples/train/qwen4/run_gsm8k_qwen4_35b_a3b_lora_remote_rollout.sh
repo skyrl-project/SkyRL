@@ -22,11 +22,17 @@ set -x
 #   export INFERENCE_API_KEY=<service bearer token>
 #   SERVICE_URL=https://<service host> PUBLISH_URI=s3://<bucket>/<adapters dir> \
 #     bash examples/train/qwen4/run_gsm8k_qwen4_35b_a3b_lora_remote_rollout.sh
+#
+# Through OpenRouter (requests go to $SERVICE_URL/v1/completions):
+#   export OPENROUTER_API_KEY=<key>
+#   SERVICE_URL=https://openrouter.ai/api SERVED_MODEL_NAME=qwen/qwen4-35b-a3b API_KEY_ENV=OPENROUTER_API_KEY \
+#     PUBLISH_URI=<a location the provider can read> bash examples/train/qwen4/run_gsm8k_qwen4_35b_a3b_lora_remote_rollout.sh
 
 : "${SERVICE_URL:?set SERVICE_URL to the inference service base URL (without /v1)}"
 : "${PUBLISH_URI:?set PUBLISH_URI to a cloud directory that the service can read}"
 MODEL_PATH="${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen/Qwen4-35B-A3B}"
+API_KEY_ENV="${API_KEY_ENV:-INFERENCE_API_KEY}"
 EXTERNAL_LORA_URI_FIELD="${EXTERNAL_LORA_URI_FIELD:-provider.options.anyscale.lora}"
 EXTERNAL_EXTRA_BODY="${EXTERNAL_EXTRA_BODY:-{\"provider\": {\"only\": [\"anyscale\"]}}}"
 DATA_DIR="${DATA_DIR:-$HOME/data/gsm8k}"
@@ -105,7 +111,7 @@ uv run --isolated --extra megatron -m skyrl.train.entrypoints.main_base \
   generator.inference_engine.run_engines_locally=false \
   generator.inference_engine.external_proxy_url="$SERVICE_URL" \
   generator.inference_engine.external_generate_api=completions \
-  generator.inference_engine.external_api_key_env=INFERENCE_API_KEY \
+  generator.inference_engine.external_api_key_env="$API_KEY_ENV" \
   generator.inference_engine.external_lora_uri_field="$EXTERNAL_LORA_URI_FIELD" \
   generator.inference_engine.external_extra_body="$EXTERNAL_EXTRA_BODY" \
   generator.inference_engine.served_model_name="$SERVED_MODEL_NAME" \

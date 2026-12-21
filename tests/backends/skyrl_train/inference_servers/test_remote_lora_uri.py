@@ -59,7 +59,9 @@ async def test_completions_request_carries_token_prompt_sampling_params_and_adap
     assert body["prompt"] == [1, 2, 3]
     assert body["model"] == "base-model"
     assert body["return_token_ids"] is True
-    assert (body["max_tokens"], body["temperature"], body["logprobs"], body["min_tokens"]) == (4, 1.0, 0, 0)
+    assert body["return_tokens_as_token_ids"] is True
+    # logprobs=0 goes out as 1: the OpenAI API counts top alternatives from 1.
+    assert (body["max_tokens"], body["temperature"], body["logprobs"], body["min_tokens"]) == (4, 1.0, 1, 0)
     # The adapter field merges into extra_body's "provider" without dropping its other keys.
     assert body["provider"] == {"only": ["anyscale"], "options": {"anyscale": {"lora": "s3://bucket/run/v3"}}}
     assert captured["headers"] == {"X-Session-ID": "s-1"}
@@ -78,6 +80,38 @@ async def test_completions_rejects_logprobs_that_do_not_cover_every_token(monkey
     monkeypatch.setattr(client, "_post", fake_post)
     with pytest.raises(ValueError, match="1 logprobs for 2 tokens"):
         await client.generate(prompt_token_ids=[1], sampling_params={"logprobs": 0}, session_id=None, model="m")
+
+
+@pytest.mark.asyncio
+async def test_completions_reads_token_ids_from_token_strings_when_token_ids_is_missing(monkeypatch):
+    client = RemoteGenerateClient(proxy_url="https://openrouter.example/api", generate_api="completions")
+
+    async def fake_post(url, json, headers=None, **kwargs):
+        return {
+            "choices": [
+                {
+                    "logprobs": {"tokens": ["token_id:7", "token_id:8"], "token_logprobs": [-0.5, -0.25]},
+                    "finish_reason": "length",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    result = await client.generate(prompt_token_ids=[1], sampling_params={"logprobs": 1}, session_id=None, model="m")
+    assert result.response_ids == [7, 8]
+    assert result.response_logprobs == [-0.5, -0.25]
+
+
+@pytest.mark.asyncio
+async def test_completions_rejects_a_response_without_token_ids(monkeypatch):
+    client = RemoteGenerateClient(proxy_url="https://service.example", generate_api="completions")
+
+    async def fake_post(url, json, headers=None, **kwargs):
+        return {"choices": [{"text": "x", "logprobs": None, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    with pytest.raises(ValueError, match="returned no token ids"):
+        await client.generate(prompt_token_ids=[1], sampling_params={}, session_id=None, model="m")
 
 
 @pytest.mark.asyncio

@@ -290,6 +290,13 @@ def _set_dotted(body: Dict[str, Any], dotted_path: str, value: Any) -> None:
     node[leaf] = value
 
 
+def _token_id_from_string(token: str) -> int:
+    """The id in a ``"token_id:<id>"`` token string (vLLM ``return_tokens_as_token_ids``)."""
+    if not isinstance(token, str) or not token.startswith("token_id:"):
+        raise ValueError(f"Expected a 'token_id:<id>' token string, got {token!r}")
+    return int(token[len("token_id:") :])
+
+
 @dataclass
 class RemoteGenerateClient:
     """Reusable HTTP client for one raw-token generation request."""
@@ -537,14 +544,23 @@ class RemoteGenerateClient:
         """Generate through OpenAI ``/v1/completions``: the prompt is token ids, the response carries token ids.
 
         vLLM's completions request takes the sampling parameters as top-level fields, so they are
-        copied into the body as they are. ``logprobs=0`` returns the logprob of each sampled token.
+        copied into the body as they are. A ``logprobs`` request is sent as at least 1: the OpenAI
+        API (and OpenRouter) counts top alternatives from 1, and ``token_logprobs`` holds the sampled
+        token's logprob for any value.
+
+        The output token ids come from ``choices[0].token_ids`` (vLLM's ``return_token_ids``), or,
+        when a proxy drops that field, from the ``"token_id:<id>"`` strings of ``logprobs.tokens``
+        (vLLM's ``return_tokens_as_token_ids``).
         """
         payload: Dict[str, Any] = {
             **sampling_params,
             "model": model,
             "prompt": prompt_token_ids,
             "return_token_ids": True,
+            "return_tokens_as_token_ids": True,
         }
+        if payload.get("logprobs") is not None:
+            payload["logprobs"] = max(1, int(payload["logprobs"]))
         if cache_salt is not None:
             payload["cache_salt"] = cache_salt
         payload = _merge_body(payload, self.extra_body)
@@ -558,11 +574,16 @@ class RemoteGenerateClient:
             headers["X-Session-ID"] = str(session_id)
         response = await self._post(f"{self.proxy_url}/v1/completions", json=payload, headers=headers)
         choice = response["choices"][0]
-        token_ids = choice.get("token_ids")
-        if token_ids is None:
-            raise ValueError("/v1/completions returned no token_ids; the server must support return_token_ids")
-        response_logprobs = None
         logprobs = choice.get("logprobs")
+        token_ids = choice.get("token_ids")
+        if token_ids is None and logprobs is not None and logprobs.get("tokens") is not None:
+            token_ids = [_token_id_from_string(token) for token in logprobs["tokens"]]
+        if token_ids is None:
+            raise ValueError(
+                "/v1/completions returned no token ids: the response needs choices[0].token_ids, "
+                "or 'token_id:<id>' strings in logprobs.tokens"
+            )
+        response_logprobs = None
         if logprobs is not None and logprobs.get("token_logprobs") is not None:
             response_logprobs = list(logprobs["token_logprobs"])
             if len(response_logprobs) != len(token_ids):
