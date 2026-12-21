@@ -19,6 +19,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.backends.skyrl_train.workers.worker_utils import (
+    MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY,
@@ -137,6 +138,7 @@ def test_minibatch_metric_emitted_unconditionally_when_rollout_present():
     fully_masked = torch.zeros_like(alp)
     masked_metrics = compute_minibatch_rollout_logprob_diff_metrics(alp, rlp, fully_masked)
     assert set(masked_metrics) == {
+        MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY,
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY,
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY,
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY,
@@ -185,3 +187,81 @@ def test_std_aggregates_correctly_across_microbatches_and_minibatches():
     assert abs(reduced[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY] - pooled.mean().item()) < 1e-6
     expected_std = pooled.std(unbiased=False).item()
     assert abs(reduced[MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY] - expected_std) < 1e-6
+
+
+def test_minibatch_bit_mismatches_count_trained_tokens_that_differ_in_any_bit():
+    """A 1-ulp difference counts; a difference on a masked token does not."""
+    rollout = torch.tensor([[-1.0, -2.0, -3.0], [-0.5, -1.5, -2.5]])
+    action = rollout.clone()
+    action[0, 0] = torch.nextafter(rollout[0, 0], torch.tensor(0.0))  # 1 ulp, trained
+    action[1, 2] = -9.0  # trained
+    action[0, 2] = -9.0  # masked out
+    loss_mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
+    metrics = compute_minibatch_rollout_logprob_diff_metrics(action, rollout, loss_mask)
+    assert metrics[MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY] == 2.0
+    equal = compute_minibatch_rollout_logprob_diff_metrics(rollout.clone(), rollout, loss_mask)
+    assert equal[MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY] == 0.0
+    # Reduced over micro-batches by max: one bad micro-batch shows.
+    assert reduce_metrics({MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY: [0.0, 2.0, 0.0]}) == {
+        MINIBATCH_ROLLOUT_LOGPROB_BIT_MISMATCHES_MAX_KEY: 2.0
+    }
+
+
+class _Batch(dict):
+    """The parts of TrainingInputBatch that ``fwd_logprobs_values_reward`` uses."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.metadata = {"response_length": 3}
+
+    def select(self, keys, metadata_keys):
+        return {k: self[k] for k in keys}
+
+
+def _forward_trainer(old_logprobs_from_rollout):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    algorithm = AlgorithmConfig(
+        policy_loss_type="dual_clip",
+        off_policy_correction=OffPolicyCorrectionConfig(tis_ratio_type="token"),
+        old_logprobs_from_rollout=old_logprobs_from_rollout,
+    )
+    trainer = SimpleNamespace(
+        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)),
+        has_critic=False,
+        ref_model=None,
+        dispatch=MagicMock(),
+        all_metrics={},
+        _skip_policy_forward=lambda batch: False,
+        _execute_forward_pass=MagicMock(return_value=torch.full((2, 3), -0.25)),
+    )
+    batch = _Batch(
+        sequences=torch.ones(2, 5, dtype=torch.long),
+        attention_mask=torch.ones(2, 5, dtype=torch.long),
+        rollout_logprobs=torch.tensor([[-1.0, -2.0, -3.0], [-0.5, -1.5, -2.5]]),
+        loss_mask=torch.ones(2, 3),
+    )
+    return trainer, batch
+
+
+def test_old_logprobs_from_rollout_skips_the_policy_forward():
+    from skyrl.train.trainer import RayPPOTrainer
+
+    trainer, batch = _forward_trainer(old_logprobs_from_rollout=True)
+    out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
+    trainer._execute_forward_pass.assert_not_called()
+    assert torch.equal(out["action_log_probs"], batch["rollout_logprobs"])
+    assert out["action_log_probs"].data_ptr() != batch["rollout_logprobs"].data_ptr()
+    # The rollout-vs-forward metrics would compare the rollout with itself, so they are not logged.
+    assert not any(k.startswith("policy/rollout_train_logprobs") for k in trainer.all_metrics)
+
+
+def test_without_old_logprobs_from_rollout_the_policy_forward_runs():
+    from skyrl.train.trainer import RayPPOTrainer
+
+    trainer, batch = _forward_trainer(old_logprobs_from_rollout=False)
+    out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
+    trainer._execute_forward_pass.assert_called_once()
+    assert torch.equal(out["action_log_probs"], torch.full((2, 3), -0.25))
+    assert trainer.all_metrics["policy/rollout_train_logprobs_bit_mismatches"] == 6

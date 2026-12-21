@@ -845,6 +845,18 @@ def validate_cfg(cfg: SkyRLTrainConfig):
                 "`trainer.algorithm.off_policy_correction` doesn't support clip_cov or kl_cov policy loss types"
             )
 
+    if cfg.trainer.algorithm.old_logprobs_from_rollout:
+        if cfg.generator.sampling_params.logprobs is None:
+            raise ValueError(
+                "trainer.algorithm.old_logprobs_from_rollout requires rollout logprobs "
+                "(generator.sampling_params.logprobs)"
+            )
+        if cfg.trainer.fully_async.enabled and cfg.trainer.fully_async.max_staleness_steps > 0:
+            raise ValueError(
+                "trainer.algorithm.old_logprobs_from_rollout requires rollouts on the current weights: "
+                "set trainer.fully_async.max_staleness_steps=0"
+            )
+
     if cfg.trainer.policy.model.lora.rank > 0:
         # LoRA enabled: generator backend must be vllm, training backend must be fsdp or megatron
         assert cfg.generator.inference_engine.backend == "vllm", "LoRA enabled requires vLLM backend"
