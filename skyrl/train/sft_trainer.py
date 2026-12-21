@@ -48,6 +48,7 @@ from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
 from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.config.sft_config import (
+    DatasetWeightUnit,
     SFTConfig,
     TrainOnWhat,
     _normalize_dataset_cfg,
@@ -63,9 +64,11 @@ from skyrl.train.utils.async_batch_collator import AsyncBatchCollator
 from skyrl.train.utils.callbacks import (
     CallbackHandler,
     CallbackInput,
+    ReleaseOptimizerStateFilesCallback,
     TrainingCallback,
     TrainingControl,
 )
+from skyrl.train.utils.mfu import MFUTracker, mfu_support
 from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trainer_utils import (
@@ -822,13 +825,17 @@ class SFTTrainer:
         self.is_vlm = False
         self.dispatch: WorkerDispatch | None = None
         self.tracker: Tracking | None = None
-        # Stateful dataloaders, built in train() once data is tokenized.
+        # Stateful dataloaders; train_dataloader is built in setup() for epoch-mode runs
+        # (so the LR scheduler receives the resolved step count) or in train() otherwise.
         self.train_dataloader: StatefulDataLoader | None = None
         # One ``(name, dataloader)`` pair per configured eval dataset; ``None``
         # when eval is disabled. Names are unique (enforced in config validation)
         # and namespace the eval metrics as ``eval/{name}/...``.
         self.eval_dataloaders: list[tuple[str, StatefulDataLoader]] | None = None
         self._checkpoint_dataloader_state: dict | None = None
+        # Step whose async checkpoint write is still in flight: its `latest` marker is
+        # written only once the write is finalized (see `_commit_pending_checkpoint`).
+        self._pending_ckpt_step: int | None = None
         self.global_step = 0
         # running count of total non-padding tokens trained on
         self._total_tokens_processed = 0
@@ -836,10 +843,19 @@ class SFTTrainer:
 
         self._num_training_gpus: int = cfg.placement.num_nodes * cfg.placement.num_gpus_per_node
         self._ray_gpu_monitor = RayGpuMonitor() if cfg.enable_ray_gpu_monitor else None
+        self._mfu_tracker: MFUTracker | None = None
+        if cfg.log_mfu:
+            self._mfu_tracker = MFUTracker(
+                mfu_support(cfg.strategy, cfg.megatron_config, cfg.model.lora.rank),
+                num_gpus=self._num_training_gpus,
+                prefix="train",
+            )
 
         self._callback_handler = CallbackHandler(callbacks)
         self._training_control = TrainingControl()
-        # Loop metadata used to build CallbackInput. Populated in train().
+        if self.cfg.trainer.policy.megatron_config.optimizer_offload_to_disk.dir is not None:
+            self.add_callback(ReleaseOptimizerStateFilesCallback())
+        # The scheduler, training loop, and callbacks share the step count resolved in setup().
         self._total_steps: int = 0
         self._steps_per_epoch: int = 0
         self._current_epoch: int = 0
@@ -949,7 +965,24 @@ class SFTTrainer:
         self.tokenizer = get_tokenizer(self.cfg.trainer.policy.model.path, **tokenizer_kwargs)
         self.collator = self._build_collator(self.tokenizer)
         self._init_tracker()
+        self._setup_training_steps()
         self._init_workers()
+
+    def _setup_training_steps(self) -> None:
+        """Resolve the run length before worker initialization, loading data only in epoch mode."""
+        explicit_steps = self.sft_cfg.dummy_run_max_steps if self.sft_cfg.dummy_run_full_ctx else self.sft_cfg.num_steps
+        steps_per_epoch = self._prepare_train_data() if explicit_steps is None else 0
+        self._total_steps = self._resolve_num_steps(
+            num_steps=explicit_steps,
+            num_epochs=self.sft_cfg.num_epochs,
+            steps_per_epoch=steps_per_epoch,
+            max_training_steps=self.sft_cfg.max_training_steps,
+        )
+
+        if explicit_steps is None:
+            logger.info(f"Epoch mode: num_epochs={self.sft_cfg.num_epochs}, steps_per_epoch={steps_per_epoch}")
+        if self.sft_cfg.max_training_steps is not None:
+            logger.info(f"Capping training at max_training_steps={self.sft_cfg.max_training_steps}")
 
     def _init_workers(self):
         """Create PPORayActorGroup and WorkerDispatch.
@@ -982,21 +1015,10 @@ class SFTTrainer:
             sequence_parallel_size=self.cfg.trainer.policy.sequence_parallel_size,
             record_memory=self.cfg.trainer.policy.record_memory,
         )
-        num_training_steps = (
-            self.sft_cfg.dummy_run_max_steps if self.sft_cfg.dummy_run_full_ctx else self.sft_cfg.num_steps
-        )
-        if self.sft_cfg.max_training_steps is not None:
-            num_training_steps = (
-                self.sft_cfg.max_training_steps
-                if num_training_steps is None
-                else min(num_training_steps, self.sft_cfg.max_training_steps)
-            )
-        # num_steps may be None when num_epochs is used; without an explicit cap,
-        # the worker will use its default large value for the LR scheduler.
         ray.get(
             actor_group.async_init_model(
                 self.sft_cfg.model.path,
-                num_training_steps=num_training_steps,
+                num_training_steps=self._total_steps,
             )
         )
         ray.get(actor_group.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id))
@@ -1396,10 +1418,18 @@ class SFTTrainer:
                 return None
             # Config normalization (validate_sft_cfg) fills equal weights for
             # the random sampler on every construction path.
+            weights = self.sft_cfg.train_dataset_weights
+            if DatasetWeightUnit(self.sft_cfg.train_dataset_weight_unit) == DatasetWeightUnit.TOTAL_TOKENS:
+                mean_tokens = tokenized.dataset_mean_tokens
+                if any(m <= 0 for m in mean_tokens):
+                    raise ValueError(
+                        f"All datasets must have mean_tokens > 0 for total_tokens mixing, got {mean_tokens}."
+                    )
+                weights = [w / m for w, m in zip(weights, mean_tokens)]
             return DataMixingSampler(
                 tokenized,
                 lengths=dataset_lengths,
-                weights=self.sft_cfg.train_dataset_weights,
+                weights=weights,
                 seed=self.sft_cfg.seed,
             )
         if sampler_type == "sequential":
@@ -1722,6 +1752,17 @@ class SFTTrainer:
             "peak_mem": {k: v for k, v in metrics.items() if k.startswith("peak_mem_")},
         }
 
+    def _mfu_metrics(self, batch: TrainingInputBatch, timings: dict[str, float]) -> dict[str, float]:
+        """Returns FLOPs/MFU metrics for one training step.
+
+        ``mfu`` divides by the workers' time in ``forward_backward`` and ``optim_step``, and
+        ``mfu_e2e`` by the driver's ``forward_backward`` + ``optim_step`` timings.
+        """
+        if self._mfu_tracker is None:
+            return {}
+        seconds = timings.get("forward_backward", 0.0) + timings.get("optim_step", 0.0)
+        return self._mfu_tracker.step_metrics(self.dispatch, batch, seconds)
+
     def _validate_batch_parallelism(self):
         """Validate that batch_size is compatible with data-parallel and micro-batch sizes."""
         batch_size = self.sft_cfg.batch_size
@@ -1744,9 +1785,7 @@ class SFTTrainer:
                 )
             return
         if self.sft_cfg.strategy == "megatron":
-            tp = self.sft_cfg.megatron_config.tensor_model_parallel_size
-            pp = self.sft_cfg.megatron_config.pipeline_model_parallel_size
-            dp_size = total_gpus // (tp * pp)
+            dp_size = self._dp_size()
         else:
             # FSDP: all GPUs are data-parallel
             dp_size = total_gpus
@@ -1792,24 +1831,35 @@ class SFTTrainer:
         """Dummy training loop for benchmarking. Skips real data, checkpoints, and resume."""
         self._validate_batch_parallelism()
         batch = self._build_dummy_batch()
-        num_steps = self.sft_cfg.dummy_run_max_steps
+        num_steps = self._total_steps
 
         logger.info(
             f"Starting dummy SFT training for {num_steps} steps "
             f"(batch_size={self.sft_cfg.batch_size}, max_length={self.sft_cfg.max_length})..."
         )
 
+        self._steps_per_epoch = num_steps
+        self._current_epoch = 0
+        self._training_control.reset()
+
         if self._ray_gpu_monitor is not None:
             self._ray_gpu_monitor.start()
+        self._fire("on_train_start")
+        # SkyRL starts counting at step 1
+        self.global_step = 1
+        self._fire("on_epoch_start")
         if self._torch_profiler_enabled:
             self.dispatch.start_profile("policy")
         try:
-            for step in range(num_steps):
+            for step in range(1, num_steps + 1):
+                self.global_step = step
                 all_timings: dict[str, float] = {}
 
+                self._fire("on_step_start", batch=batch)
                 with Timer("step", all_timings):
                     step_result = self.train_step(batch, step)
                     all_timings.update(step_result["timings"])
+                self._fire("on_step_end", batch=batch, metrics=step_result)
 
                 actual_num_tokens = batch["attention_mask"].sum().item()
                 self._total_tokens_processed += actual_num_tokens
@@ -1823,11 +1873,13 @@ class SFTTrainer:
                     "train/actual_num_tokens": actual_num_tokens,
                     "train/total_tokens_processed": self._total_tokens_processed,
                 }
+                log_dict.update(self._mfu_metrics(batch, step_result["timings"]))
                 log_dict.update({f"timing/{k}": v for k, v in all_timings.items()})
                 log_dict.update({f"memory/{k}": v for k, v in step_result["peak_mem"].items()})
                 if self._ray_gpu_monitor is not None:
                     log_dict.update(self._ray_gpu_monitor.flush())
 
+                self._fire("on_log", logs=log_dict)
                 self.tracker.log(log_dict, step=step, commit=True)
                 peak_mem_str = ", ".join(f"{k}={v:.1f}" for k, v in step_result["peak_mem"].items())
                 logger.info(
@@ -1840,6 +1892,8 @@ class SFTTrainer:
             if self._torch_profiler_enabled:
                 self.dispatch.stop_profile("policy")
 
+        self._fire("on_epoch_end")
+        self._fire("on_train_end")
         logger.info("Dummy SFT training complete!")
 
     @staticmethod
@@ -1860,37 +1914,19 @@ class SFTTrainer:
             resolved = min(resolved, max_training_steps)
         return resolved
 
-    def train(self):
-        """Full training loop: load data, iterate, log, checkpoint."""
-        if self.sft_cfg.dummy_run_full_ctx:
-            if self.sft_cfg.resume_from:
-                logger.warning("resume_from is ignored in dummy run mode")
-            return self._train_dummy()
-
+    def _prepare_train_data(self) -> int:
+        """Load the training dataset, build ``self.train_dataloader``, and return steps per epoch."""
         tokenized = self.load_dataset()
 
         # Log tokenized sequence length statistics (once, before training loop)
         self._log_dataset_stats(tokenized)
 
-        # Load eval datasets (if configured). We load once up-front so the
-        # tokenization cost is amortized across all eval invocations.
-        eval_datasets = self.load_eval_datasets()
-        if eval_datasets is not None:
-            for eval_name, eval_tokenized in eval_datasets:
-                logger.info(f"Eval dataset '{eval_name}' loaded: {len(eval_tokenized)} examples")
-
-        batch_size = self.sft_cfg.batch_size
-
         self._validate_batch_parallelism()
 
-        # Build stateful dataloaders (replaces manual list shuffling/slicing).
+        # Build stateful dataloader (replaces manual list shuffling/slicing).
         # The training sampler is selected by ``sft_cfg.sampler`` and its
         # position is captured in the checkpoint for resume.
         self.train_dataloader = self.build_train_dataloader(tokenized)
-        if eval_datasets is not None:
-            self.eval_dataloaders = [
-                (eval_name, self.build_eval_dataloader(eval_tokenized)) for eval_name, eval_tokenized in eval_datasets
-            ]
 
         # Validate the invariant the training loop relies on: the dataloader must
         # yield at least one batch. With drop_last=False (the final short batch is
@@ -1908,24 +1944,31 @@ class SFTTrainer:
         # steps_per_epoch is derived from the dataloader. With drop_last=False it
         # is ceil(len(sampler) / batch_size) -- the trailing partial batch counts
         # as a step. Callbacks rely on it; guaranteed >= 1 by the check above.
+        return len(self.train_dataloader)
+
+    def train(self):
+        """Full training loop: load data, iterate, log, checkpoint."""
+        if self.sft_cfg.dummy_run_full_ctx:
+            if self.sft_cfg.resume_from:
+                logger.warning("resume_from is ignored in dummy run mode")
+            return self._train_dummy()
+
+        if self.train_dataloader is None:
+            self._prepare_train_data()
+
+        # Load eval datasets (if configured). We load once up-front so the
+        # tokenization cost is amortized across all eval invocations.
+        eval_datasets = self.load_eval_datasets()
+        if eval_datasets is not None:
+            for eval_name, eval_tokenized in eval_datasets:
+                logger.info(f"Eval dataset '{eval_name}' loaded: {len(eval_tokenized)} examples")
+            self.eval_dataloaders = [
+                (eval_name, self.build_eval_dataloader(eval_tokenized)) for eval_name, eval_tokenized in eval_datasets
+            ]
+
+        batch_size = self.sft_cfg.batch_size
         steps_per_epoch = len(self.train_dataloader)
-
-        if self.sft_cfg.num_steps is None:
-            logger.info(
-                f"num_steps not set; deriving from num_epochs={self.sft_cfg.num_epochs}: "
-                f"{len(self.train_dataloader)} steps/epoch * {self.sft_cfg.num_epochs} = "
-                f"{self.sft_cfg.num_epochs * steps_per_epoch} steps"
-            )
-
-        num_steps = self._resolve_num_steps(
-            num_steps=self.sft_cfg.num_steps,
-            num_epochs=self.sft_cfg.num_epochs,
-            steps_per_epoch=steps_per_epoch,
-            max_training_steps=self.sft_cfg.max_training_steps,
-        )
-
-        if self.sft_cfg.max_training_steps is not None:
-            logger.info(f"Capping training at max_training_steps={self.sft_cfg.max_training_steps}")
+        num_steps = self._total_steps
 
         # Resume from checkpoint if configured. This also restores the train
         # dataloader's sampling position (when a data.pt is present), so the
@@ -1941,7 +1984,6 @@ class SFTTrainer:
         self.global_step = start_step
 
         # Publish loop metadata so CallbackInput can be built consistently.
-        self._total_steps = num_steps
         self._steps_per_epoch = steps_per_epoch
         self._current_epoch = current_epoch
         self._training_control.reset()
@@ -2054,6 +2096,7 @@ class SFTTrainer:
                     "train/batch_padded_seq_len": batch_padded_seq_len,
                     "train/total_tokens_processed": self._total_tokens_processed,
                 }
+                log_dict.update(self._mfu_metrics(batch, step_result["timings"]))
                 log_dict.update({f"timing/{k}": v for k, v in all_timings.items()})
                 if self._ray_gpu_monitor is not None:
                     log_dict.update(self._ray_gpu_monitor.flush())
@@ -2156,9 +2199,9 @@ class SFTTrainer:
                 logger.info(f"Saving final HF model at step {final_step}")
                 self.save_hf_model()
 
-        # Drain any in-flight async checkpoint write before teardown. Unconditional:
-        # a save may have happened outside the periodic path. No-op when nothing is pending.
-        self.dispatch.finalize_pending_saves("policy")
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
 
         # Final eval pass (skip if the last step already ran eval).
         # NOTE: The last in-loop tracker.log(..., commit=True) at step=num_steps
@@ -2194,12 +2237,15 @@ class SFTTrainer:
 
     def save_checkpoint(self) -> str:
         """Save a checkpoint at the given step. Returns the checkpoint folder path."""
+        # The previous save's async write must be durable before it becomes `latest`.
+        self._commit_pending_checkpoint()
+
         step = self.global_step
         global_step_folder = os.path.join(self.sft_cfg.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
         policy_save_dir = os.path.join(global_step_folder, "policy")
         io.makedirs(global_step_folder, exist_ok=True)
         logger.info(f"Saving checkpoint at step {step} to {global_step_folder}")
-        self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
+        complete = self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
 
         # Save train dataloader state (sampler position) for resume.
         if self.train_dataloader is not None:
@@ -2226,15 +2272,33 @@ class SFTTrainer:
             torch.save(trainer_state, f)
         logger.info(f"Saved trainer state to {trainer_state_path}")
 
+        # Mark a checkpoint as latest only once its write is complete: now for a synchronous save,
+        # otherwise when `_commit_pending_checkpoint` finalizes it (next save or end of training).
+        if complete:
+            self._mark_latest_checkpoint(step)
+        else:
+            self._pending_ckpt_step = step
+            logger.info(f"Checkpoint for step {step} is being written in the background to: {global_step_folder}")
+        return global_step_folder
+
+    def _commit_pending_checkpoint(self) -> None:
+        """Wait for any in-flight async checkpoint write, then mark its step as the latest."""
+        self.dispatch.finalize_pending_saves("policy")
+        if self._pending_ckpt_step is not None:
+            step, self._pending_ckpt_step = self._pending_ckpt_step, None
+            self._mark_latest_checkpoint(step)
+
+    def _mark_latest_checkpoint(self, step: int) -> None:
+        """Point ``latest_ckpt_global_step.txt`` at a fully written checkpoint and prune older ones."""
         # Atomic tracking -- write this last after all saves succeed
         latest_file = os.path.join(self.sft_cfg.ckpt_path, "latest_ckpt_global_step.txt")
         with io.open_file(latest_file, "w") as f:
             f.write(str(step))
-        logger.info(f"Checkpoint saved for global_step_{step}")
+        checkpoint_folder = os.path.join(self.sft_cfg.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
+        logger.info(f"Checkpoint saved for step {step} to: {checkpoint_folder}")
 
         # Clean up old checkpoints after successful save
         cleanup_old_checkpoints(self.sft_cfg.ckpt_path, self.sft_cfg.max_ckpts_to_keep)
-        return global_step_folder
 
     def save_hf_model(self):
         """Save policy weights in HuggingFace format.

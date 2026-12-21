@@ -9,6 +9,17 @@ High-level notes:
 - We do not do any cross-epoch asynchrony here, so all the control logics like
   generation workers and data buffer are initialized per-epoch. The async dataloader
   and staleness manager are also reset / validated at the end of each epoch.
+
+A subclass changes how generation and training share the GPUs through these hooks of
+`FullyAsyncRayPPOTrainer`. The defaults keep the fully-async behavior described above.
+- `_generation_buffer_maxsize`: the largest number of finished groups the buffer holds.
+- `_build_admission_controller`: the controller that admits generation groups into flight.
+- `_validate_placement_and_capacity`: the checks on `colocate_all` and `num_parallel_generation_workers`.
+- `_before_training_step`: runs after the mini-batch is collected and before training.
+- `_sync_weights_after_training_step`: pushes the new weights to the inference engines.
+- `_checkpoint_before_weight_sync`: whether the step's checkpoint runs before the weight sync instead of after eval.
+- `_bounds_staleness`: whether `max_staleness_steps` bounds the staleness of a trained group.
+- `_after_training_loop`: runs after the last epoch and before the final checkpoint.
 """
 
 import asyncio
@@ -16,7 +27,7 @@ import inspect
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, List, Optional, Set, Tuple
 
 import torch
@@ -42,6 +53,7 @@ from skyrl.train.generators.utils import (
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import Timer
 from skyrl.train.utils.async_utils import BackgroundFailure, cancel_background_tasks
+from skyrl.train.utils.callbacks import CallbackInput
 from skyrl.train.utils.metrics import ScalarGauges, TrainingPhaseGauge
 from skyrl.train.utils.trainer_utils import (
     ResumeMode,
@@ -326,6 +338,15 @@ class _AsyncDataloader:
         return len(self._consumed_data_uids) - len(self._filtered_data_uids)
 
 
+def fully_async_step_counts(num_prompts, mini_batch_size, trainer_cfg):
+    """Return epoch and total steps for the fully async one-prompt dataloader."""
+    steps_per_epoch = num_prompts // mini_batch_size
+    total_steps = steps_per_epoch * trainer_cfg.epochs
+    if trainer_cfg.max_training_steps is not None:
+        total_steps = min(total_steps, trainer_cfg.max_training_steps)
+    return steps_per_epoch, total_steps
+
+
 class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
     def __init__(self, *args, **kwargs):
@@ -341,7 +362,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
         self._phase_gauge = TrainingPhaseGauge()
 
-        self._gen_buffer_maxsize = self.mini_batch_size * (self.max_staleness_steps + 1)
+        self._gen_buffer_maxsize = self._generation_buffer_maxsize()
         self._loop_gauges = ScalarGauges()
         self._loop_gauges.set(
             "skyrl_mini_batch_size", self.mini_batch_size, "Generation groups consumed per training step."
@@ -350,25 +371,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             "skyrl_gen_buffer_maxsize", self._gen_buffer_maxsize, "Staleness-bounded generation-buffer capacity."
         )
 
-        assert (
-            # otherwise wasted throughput
-            self.mini_batch_size <= self.num_parallel_generation_workers
-            and
-            # otherwise would never use all workers due to capacity constraint
-            self.num_parallel_generation_workers <= self.mini_batch_size * (self.max_staleness_steps + 1)
-        ), (
-            "Invalid num_parallel_generation_workers, the following must hold: "
-            "mini_batch_size <= num_parallel_generation_workers <= mini_batch_size * (max_staleness_steps + 1). Got: "
-            f"{self.mini_batch_size=}, {self.num_parallel_generation_workers=}, {self.max_staleness_steps=}"
-        )
-
         # Initialize base trainer
         super().__init__(*args, **kwargs)
-
-        # Callbacks aren't wired into FullyAsyncRayPPOTrainer.train() yet — fail
-        # fast
-        if self._callback_handler.callbacks:
-            raise NotImplementedError("Callbacks are not yet supported by FullyAsyncRayPPOTrainer. ")
 
         # Some async-specific validations
         assert (
@@ -388,8 +392,6 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         assert (
             not self.cfg.generator.batched
         ), "batched is not supported for fully async training since a batched generate() call does not support pause/continue."
-        # TODO(Charlie): we can support it, just multi-turn partial rollout but synchronous.
-        assert not self.colocate_all, "colocate_all is not supported for async training yet."
         # Ensure we're using a policy loss that doesn't depend on pi_old ~= pi_rollout
         loss_type = self.cfg.trainer.algorithm.policy_loss_type
         if loss_type == PolicyLossType.CISPO and self.cfg.trainer.algorithm.cispo.cispo_anchor == "rollout":
@@ -399,32 +401,146 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         assert optimizes_against_rollout, (
             f"Found trainer.algorithm.policy_loss_type={loss_type} in "
             f"{sorted([loss.value for loss in LOSSES_WITH_OLD_LOGPROBS])}. Fully async training should use "
-            "rollout logprobs (i.e. rollout_is, dppo, or cispo with cispo.cispo_anchor='rollout') instead "
+            "rollout logprobs (i.e. rollout_is, dppo, reinforce, or cispo with cispo.cispo_anchor='rollout') instead "
             "of recomputing logprobs, since stale policies are not kept for logprob computation."
         )
+        self._validate_placement_and_capacity()
 
         # TODO(Charlie): need to assert we are doing TIS and returning logprobs
 
         # Async-specific states
         self.async_train_dataloader = _AsyncDataloader(self.train_dataloader, self.mini_batch_size)
-        self._staleness_manager = _AsyncStalenessManager(
+        self._staleness_manager = self._build_admission_controller()
+
+    # ------------------------------------------------------------------
+    # Hooks. The module docstring lists them. The defaults are the fully-async behavior.
+    # ------------------------------------------------------------------
+
+    def _generation_buffer_maxsize(self) -> int:
+        """Return the largest number of finished groups the buffer holds.
+
+        ``__init__`` calls this hook before the base trainer is initialized. Only
+        ``self.mini_batch_size``, ``self.max_staleness_steps`` and
+        ``self.num_parallel_generation_workers`` are set at that time."""
+        # The staleness manager admits at most mini_batch_size * (max_staleness_steps + 1) finished
+        # groups ahead of training.
+        return self.mini_batch_size * (self.max_staleness_steps + 1)
+
+    def _build_admission_controller(self) -> _AsyncStalenessManager:
+        """Return the controller that decides when a generation worker may submit the next group.
+
+        The default bounds the number of groups admitted ahead of training with
+        ``max_staleness_steps``. It does not bound the age of one group: a slow group can train
+        later than that. A subclass returns a controller with its own admission rule. The loop calls
+        the public methods of ``_AsyncStalenessManager`` on the controller, so subclass that class
+        and override ``_compute_capacity_unlocked``."""
+        return _AsyncStalenessManager(
             max_concurrent_generation_groups=self.num_parallel_generation_workers,
             mini_batch_size=self.mini_batch_size,
             max_staleness_steps=self.max_staleness_steps,
         )
 
-    def add_callback(self, callback):
-        raise NotImplementedError("Callbacks are not yet supported by FullyAsyncRayPPOTrainer. ")
+    def _validate_placement_and_capacity(self) -> None:
+        """Check the GPU placement and the number of generation workers.
+
+        ``__init__`` calls this hook after the base trainer is initialized, so ``self.cfg`` and
+        ``self.colocate_all`` are set."""
+        assert (
+            # otherwise wasted throughput
+            self.mini_batch_size <= self.num_parallel_generation_workers
+            and
+            # otherwise would never use all workers due to capacity constraint
+            self.num_parallel_generation_workers <= self.mini_batch_size * (self.max_staleness_steps + 1)
+        ), (
+            "Invalid num_parallel_generation_workers, the following must hold: "
+            "mini_batch_size <= num_parallel_generation_workers <= mini_batch_size * (max_staleness_steps + 1). Got: "
+            f"{self.mini_batch_size=}, {self.num_parallel_generation_workers=}, {self.max_staleness_steps=}"
+        )
+        assert not self.colocate_all, (
+            "FullyAsyncRayPPOTrainer does not support trainer.placement.colocate_all=true: it overlaps "
+            "generation with training on separate GPUs. With colocated inference engines, use "
+            "PartialRolloutRayPPOTrainer (skyrl/train/partial_rollout_trainer.py); "
+            "examples/train/fully_async/main_fully_async.py selects it when colocate_all=true."
+        )
+
+    async def _before_training_step(self) -> None:
+        """Run after the mini-batch is collected and before the forward and backward passes.
+
+        The default does nothing: generation runs on its own GPUs while training runs."""
+
+    def _checkpoint_before_weight_sync(self) -> bool:
+        """Return whether the loop writes the step's checkpoint before the weight sync.
+
+        The default is ``False``: the checkpoint runs after eval, so the weight sync is not delayed
+        while generation runs. A subclass whose inference engines share the GPUs returns ``True``,
+        so that the checkpoint runs while the engines sleep. The loop reads this hook once per step.
+        In both positions the checkpoint has its own ``trainer.step_timeout_s`` budget."""
+        return False
+
+    def _bounds_staleness(self) -> bool:
+        """Return whether ``max_staleness_steps`` bounds the staleness of a trained group.
+
+        The default is ``True``: the admission controller keeps a group within
+        ``max_staleness_steps``, so the loop warns about each trained group past it and logs
+        ``async/staleness_violation_count``. A subclass whose admission rule does not bound the
+        staleness returns ``False``, and the loop skips both."""
+        return True
+
+    async def _sync_weights_after_training_step(self) -> None:
+        """Push the new weights to the inference engines.
+
+        The default lets the dispatch pause generation, transfer the weights, and resume generation."""
+        async with self._weight_sync_deadline():
+            with self._phase_gauge.timed_phase("sync_weights", self.all_timings):
+                await self.dispatch.save_weights_for_sampler()
+        # `sync_weights` above is the full bracket: it also pauses and
+        # resumes generation, which under vLLM DP costs seconds of
+        # coordinator quiesce that is not weight-sync work. The
+        # dispatch reports the transfer on its own alongside it.
+        self.all_timings.update(self.dispatch.get_timing_metrics())
+
+    async def _after_training_loop(self) -> None:
+        """Run after the last epoch and before the final checkpoint. The default does nothing."""
+
+    async def _save_step_checkpoints(self, force_save: bool, is_epoch_end: bool) -> None:
+        """Write the step's checkpoint and its Hugging Face (HF) export.
+
+        The loop writes each one at its interval, at the last step of the epoch, or when a callback
+        requested a save. The loop calls it after eval, or before the weight sync when
+        ``_checkpoint_before_weight_sync`` returns ``True``."""
+        ckpt_interval_save = self.cfg.trainer.ckpt_interval > 0 and (
+            is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0
+        )
+        if force_save or ckpt_interval_save:
+            async with self._step_deadline():
+                with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
+                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
+            self._fire("on_save", ckpt_path=ckpt_path)
+        if self.cfg.trainer.hf_save_interval > 0:
+            if is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0:
+                async with self._step_deadline():
+                    with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
+                        await asyncio.to_thread(self.save_models)
+
+    # ------------------------------------------------------------------
+    # The training loop.
+    # ------------------------------------------------------------------
+
+    def _build_callback_input(self, **fields) -> CallbackInput:
+        """The base trainer's input, with ``steps_per_epoch`` in training steps (mini-batches).
+
+        With ``sample_full_batch``, ``steps_per_epoch`` is an upper bound: dropped groups can end an epoch early.
+        """
+        return replace(super()._build_callback_input(**fields), steps_per_epoch=self.num_steps_per_epoch)
 
     def _build_train_dataloader_and_compute_training_steps(self):
         """
         Overrides to build dataloader for fully async training. See `_AsyncDataloader` for more details.
         """
         self.train_dataloader = build_dataloader(self.cfg, self.train_dataset, is_train=True, is_fully_async=True)
-        self.num_steps_per_epoch = len(self.train_dataloader) // self.mini_batch_size
-        self.total_training_steps = self.num_steps_per_epoch * self.cfg.trainer.epochs
-        if self.cfg.trainer.max_training_steps is not None:
-            self.total_training_steps = min(self.total_training_steps, self.cfg.trainer.max_training_steps)
+        self.num_steps_per_epoch, self.total_training_steps = fully_async_step_counts(
+            len(self.train_dataloader), self.mini_batch_size, self.cfg.trainer
+        )
         logger.info(f"Length of train_dataloader: {len(self.train_dataloader)}")
         logger.info(f"Number of steps per epoch: {self.num_steps_per_epoch}")
         logger.info(f"Total training steps: {self.total_training_steps}")
@@ -485,15 +601,22 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         if self._vllm_metrics_scraper is not None:
             await self._vllm_metrics_scraper.sample()
 
+        start_epoch = resumed_start_epoch if resumed_start_epoch is not None else 0
+        self._current_epoch = start_epoch
+        self._training_control.reset()
+        self._fire("on_train_start")
+
         # Eval before training
         if self.cfg.trainer.eval_interval > 0 and self.cfg.trainer.eval_before_train:
+            self._fire("on_eval_start")
             with self._phase_gauge.timed_phase("eval", self.all_timings):
                 eval_metrics = await self.eval()
-                self.tracker.log(eval_metrics, step=self.global_step, commit=True)
+            self._fire("on_eval_end", metrics=eval_metrics)
+            self._fire("on_log", logs=eval_metrics)
+            self.tracker.log(eval_metrics, step=self.global_step, commit=True)
 
         # main training loop
         pbar = tqdm(total=self.total_training_steps, initial=self.global_step, desc="Training Step Progress")
-        start_epoch = resumed_start_epoch if resumed_start_epoch is not None else 0
         self.global_step += 1  # start training at global_step 1
         stop_training = False
         self._profiler_start()
@@ -502,6 +625,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         try:
             for epoch in range(start_epoch, self.cfg.trainer.epochs):
                 self.epoch = epoch
+                self._current_epoch = epoch
+                self._fire("on_epoch_start")
                 # 0. Per-epoch prologue. Note that we do not do any cross-epoch asynchrony here.
 
                 # Buffer of completed generation, size bounded by capacity - consumed = B * (max_staleness_steps + 1)
@@ -532,6 +657,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 # already reflects this epoch's trained steps. The range below is just an upper bound.
                 trained_steps_this_epoch = self.async_train_dataloader.num_trained() // self.mini_batch_size
                 for _step_idx in range(self.global_step, (1 + epoch) * self.num_steps_per_epoch + 1):
+                    # Read the hook once per step, so that the step saves its checkpoint exactly once.
+                    ckpt_first = self._checkpoint_before_weight_sync()
                     async with self._step_deadline(), Timer("step", self.all_timings):
                         self._loop_gauges.set(
                             "skyrl_gen_buffer_qsize",
@@ -566,11 +693,14 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             # we break before reaching it.
                             if self.cfg.trainer.ckpt_interval > 0:
                                 with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                                    await asyncio.to_thread(self.save_checkpoints)
+                                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
+                                self._fire("on_save", ckpt_path=ckpt_path)
                             if self.cfg.trainer.hf_save_interval > 0:
                                 with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
                                     await asyncio.to_thread(self.save_models)
                             break
+
+                        self._fire("on_step_start")
 
                         if self.sample_full_batch:
                             # The collect loop returns exactly mini_batch_size kept groups here.
@@ -593,24 +723,36 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             )
 
                         # 3. Run training and update consumed UIDs.
+                        await self._before_training_step()
                         with self._phase_gauge.timed_phase("run_training", self.all_timings):
                             status = await self._run_training(training_input)
                             await self.async_train_dataloader.mark_consumed_uids(
                                 [g.uid for g in cur_generation_group_mini_batch]
                             )
+                        self._fire("on_step_end", batch=training_input, metrics=status)
 
-                        # 4. After training: pause generation, sync weights, resume.
-                        async with self._weight_sync_deadline():
-                            with self._phase_gauge.timed_phase("sync_weights", self.all_timings):
-                                await self.dispatch.save_weights_for_sampler()
-                        # `sync_weights` above is the full bracket: it also pauses and
-                        # resumes generation, which under vLLM DP costs seconds of
-                        # coordinator quiesce that is not weight-sync work. The
-                        # dispatch reports the transfer on its own alongside it.
-                        self.all_timings.update(self.dispatch.get_timing_metrics())
+                        # Capture callback-driven triggers, then reset.
+                        force_save = self._training_control.should_save
+                        force_eval = self._training_control.should_evaluate
+                        self._training_control.should_save = False
+                        self._training_control.should_evaluate = False
 
-                    # A training step completed: count it for this epoch's bookkeeping.
-                    trained_steps_this_epoch += 1
+                        # A training step completed: count it for this epoch's bookkeeping.
+                        trained_steps_this_epoch += 1
+                        is_epoch_end = trained_steps_this_epoch == self.num_steps_per_epoch
+
+                    if ckpt_first:
+                        # Outside the step deadline, so the checkpoint has its own `step_timeout_s` budget.
+                        await self._save_step_checkpoints(force_save, is_epoch_end)
+
+                    # 4. After training: pause generation, sync weights, resume. `Timer` adds to
+                    # `timing/step`. The weight sync has its own `step_timeout_s` budget, so a run that
+                    # sets only `step_timeout_s` still bounds it.
+                    # The groups still generating now are paused across the weight sync and resume
+                    # under the new policy version.
+                    self.all_metrics["async/groups_in_flight_at_weight_sync"] = self._staleness_manager._stat.running
+                    async with self._step_deadline(), Timer("step", self.all_timings):
+                        await self._sync_weights_after_training_step()
 
                     # One profiler step per async global step.
                     self._profiler_step()
@@ -622,37 +764,29 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
                     # 6. Eval. At interval and at the last step.
                     # NOTE(Charlie): eval does not overlap with training, but overlaps with generation.
-                    if self.cfg.trainer.eval_interval > 0 and (
+                    interval_eval = self.cfg.trainer.eval_interval > 0 and (
                         self.global_step % self.cfg.trainer.eval_interval == 0
                         or self.global_step == self.total_training_steps
-                    ):
+                    )
+                    if force_eval or interval_eval:
+                        self._fire("on_eval_start")
                         with self._phase_gauge.timed_phase("eval", self.all_timings):
                             eval_metrics = await self.eval()
                             self.all_metrics.update(eval_metrics)
+                        self._fire("on_eval_end", metrics=eval_metrics)
 
-                    # Log metrics for this step after evaluation
-                    self.tracker.log(self.all_metrics, step=self.global_step, commit=False)
-                    self.all_metrics = {}
+                    # 7. Checkpointing. At interval, at the last step of each epoch, and when a callback asks.
+                    if not ckpt_first:
+                        await self._save_step_checkpoints(force_save, is_epoch_end)
 
-                    # 7. Checkpointing. At interval and at the last step of each epoch.
-                    is_epoch_end = trained_steps_this_epoch == self.num_steps_per_epoch
-                    if self.cfg.trainer.ckpt_interval > 0:
-                        if is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0:
-                            async with self._step_deadline():
-                                with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                                    await asyncio.to_thread(self.save_checkpoints)
-                    if self.cfg.trainer.hf_save_interval > 0:
-                        if is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0:
-                            async with self._step_deadline():
-                                with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
-                                    await asyncio.to_thread(self.save_models)
-
-                    timing_payload = {"timing/" + k: v for k, v in self.all_timings.items()}
+                    log_payload = {**self.all_metrics, **{"timing/" + k: v for k, v in self.all_timings.items()}}
                     if self._ray_gpu_monitor is not None:
-                        timing_payload.update(self._ray_gpu_monitor.flush())
+                        log_payload.update(self._ray_gpu_monitor.flush())
                     if self._vllm_metrics_scraper is not None:
-                        timing_payload.update(await self._vllm_metrics_scraper.sample())
-                    self.tracker.log(timing_payload, step=self.global_step, commit=True)
+                        log_payload.update(await self._vllm_metrics_scraper.sample())
+                    self._fire("on_log", logs=log_payload)
+                    self.tracker.log(log_payload, step=self.global_step, commit=True)
+                    self.all_metrics = {}
                     self.all_timings = {}
                     self.global_step += 1
 
@@ -684,6 +818,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     )
 
                 if stop_training:
+                    self._fire("on_epoch_end")
                     break
 
                 # 9. Per-epoch epilogue.
@@ -710,7 +845,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 await self.async_train_dataloader.reset_at_epoch_end()
                 await self._staleness_manager.validate_state_at_epoch_end(self.global_step)
 
-                # End of an epoch.
+                self._fire("on_epoch_end")
         except BaseException:
             tasks_to_stop = [*generator_tasks]
             if generators_done_watcher is not None:
@@ -729,25 +864,30 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             # does not redo the last epoch (whose consumed UIDs were cleared at its epoch end).
             self.epoch = self.cfg.trainer.epochs
 
+        await self._after_training_loop()
+
         # safety net: always save final checkpoint at end of training.
         if self.cfg.trainer.ckpt_interval > 0:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                    await asyncio.to_thread(self.save_checkpoints)
+                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
                     logger.info("Saved final checkpoint.")
+            self._fire("on_save", ckpt_path=ckpt_path)
         if self.cfg.trainer.hf_save_interval > 0:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
                     await asyncio.to_thread(self.save_models)
                     logger.info("Saved final model.")
 
-        # Drain any in-flight async checkpoint write before teardown. Unconditional:
-        # a save may have happened outside the periodic path. No-op when nothing is pending.
-        self.dispatch.finalize_pending_saves("policy")
-        if self.has_critic:
-            self.dispatch.finalize_pending_saves("critic")
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
 
         await self.finalize_metrics("success")
+        # The loop leaves global_step one past the last trained step; report the last trained step, as the
+        # synchronous trainer does.
+        self.global_step -= 1
+        self._fire("on_train_end")
         self.tracker.finish()
         logger.info("Training done!")
 
@@ -815,7 +955,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         kept_indices = zero_variance_filter(
             seq_rewards,
             [group.uid] * len(seq_rewards),
-            loss_masks=group.generator_output["loss_masks"],
+            num_loss_tokens=[sum(mask) for mask in group.generator_output["loss_masks"]],
             tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
         )
         return len(kept_indices) > 0
@@ -916,6 +1056,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         # train policy/critic model
         with Timer("train_critic_and_policy", self.all_timings):
             status = await asyncio.to_thread(self.train_critic_and_policy, training_input)
+        self.all_metrics.update(await asyncio.to_thread(self.policy_mfu_metrics, training_input))
 
         return status
 
@@ -1029,6 +1170,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         uids = []
         stalenesses = []
         staleness_violation_count = 0
+        bounds_staleness = self._bounds_staleness()
         # Per-group completion times (seconds) and the intra-group spread (std and coefficient of
         # variation) of per-trajectory completion times. Helpful to understand tail latency
         group_completion_times: List[float] = []
@@ -1058,7 +1200,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             uids.extend([cur_generated_output_group.uid] * group_size)
 
             # Check staleness violation.
-            if cur_staleness > self.max_staleness_steps:
+            if bounds_staleness and cur_staleness > self.max_staleness_steps:
                 # TODO(Charlie): should we drop, drop and resample, or just log?
                 logger.warning(
                     "Staleness control violated despite using AsyncStalenessManager: "
@@ -1073,6 +1215,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             generator_outputs,
             step_wise=self.cfg.generator.step_wise_trajectories,
             routes_expected=self.cfg.generator.inference_engine.enable_return_routed_experts,
+            support_expected=self.cfg.trainer.algorithm.enable_sample_support_replay,
+            support_scores_expected=self.cfg.trainer.algorithm.enable_score_centering,
         )
         kept_rollout_metrics = generator_output["rollout_metrics"]
         assert kept_rollout_metrics is not None, "Rollout metrics should be non-null."
@@ -1161,9 +1305,10 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 "async/staleness_max": max(stalenesses),
                 "async/staleness_min": min(stalenesses),
                 "async/staleness_ratio": sum(1 for s in stalenesses if s > 0) / len(stalenesses),
-                "async/staleness_violation_count": staleness_violation_count,
             }
         )
+        if bounds_staleness:
+            self.all_metrics["async/staleness_violation_count"] = staleness_violation_count
 
         # Per-token reward conversion (kept groups only) + reward metrics over the kept+dropped view.
         generator_output, uids = self.postprocess_generator_output(
@@ -1202,7 +1347,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self.async_train_dataloader.get_consumed_uids_list()
         )  # read first to prevent race condition
         filtered_uids_list = self.async_train_dataloader.get_filtered_uids_list()
-        # The base method will save the model, dataloader path, trainer_state, and latest_ckpt_global_step.txt.
+        # The base method saves the model, dataloader, and trainer_state.
         global_step_folder = super().save_checkpoints()
         # Also save the consumed UIDs (do-not-redraw this epoch), the filtered subset (so dropped
         # prompts are skipped, not regenerated, on resume), and the epoch (not derivable from

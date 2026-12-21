@@ -1,10 +1,14 @@
 import logging
-from typing import Dict, List, Optional, Tuple, Union
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from jaxtyping import Bool, Float
 
+from skyrl.backends.skyrl_train.training_batch import TensorList, TrainingInputBatch
+from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import PackedRaggedTensor
 from skyrl.backends.skyrl_train.utils.packed_tensor import (
     PackedTensor,
     cu_seqlens_from_lengths,
@@ -15,9 +19,9 @@ from skyrl.backends.skyrl_train.utils.routed_experts import (
     RoutedExpertIndices,
 )
 from skyrl.backends.skyrl_train.utils.sample_support import (
-    SAMPLE_SUPPORT_DTYPES,
-    SAMPLE_SUPPORT_TORCH_DTYPE,
-    SampleSupport,
+    SAMPLE_SUPPORT_FIELD,
+    CompactSampleSupport,
+    PackedSampleSupport,
 )
 
 logger = logging.getLogger(__name__)
@@ -183,85 +187,46 @@ def _collate_rollout_expert_indices(
     return PackedTensor(packed, cu_seqlens)
 
 
-def _fill_sample_support_segment(
-    packed: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    rollout_sample_support: List[SampleSupport],
-    sample_index: int,
-) -> None:
-    """Write one trajectory's segment of the packed sample-support buffer."""
-    rows = rollout_sample_support[sample_index]
-    # torch.from_numpy refuses a non-writeable buffer, and decoded wire support may be read-only.
-    if not rows.flags.c_contiguous or not rows.flags.writeable:
-        rows = rows.copy(order="C")
-    packed[int(cu_seqlens[sample_index]) : int(cu_seqlens[sample_index + 1])] = torch.from_numpy(rows)
-
-
 def build_sample_support(
-    rollout_sample_support: List[SampleSupport],
+    rollout_sample_support: List[CompactSampleSupport],
     response_lens: np.ndarray,
-) -> PackedTensor:
-    """Pack one response-token support segment per trajectory."""
-    num_samples = len(rollout_sample_support)
+) -> PackedSampleSupport:
+    """Pack one response-token support segment per trajectory as CSR."""
     for sample_index, rows in enumerate(rollout_sample_support):
-        if not isinstance(rows, np.ndarray):
+        if not isinstance(rows, CompactSampleSupport):
             raise TypeError(
-                f"rollout_sample_support entries must be NumPy arrays, got {type(rows).__name__} "
+                f"rollout_sample_support entries must be CompactSampleSupport, got {type(rows).__name__} "
                 f"at sample {sample_index}"
             )
-        if rows.dtype not in SAMPLE_SUPPORT_DTYPES:
-            supported = ", ".join(dtype.name for dtype in SAMPLE_SUPPORT_DTYPES)
-            raise ValueError(
-                f"rollout_sample_support entries must use a canonical sample-support dtype ({supported}), "
-                f"got {rows.dtype} at sample {sample_index}"
-            )
-
-    first_shape = rollout_sample_support[0].shape
-    if len(first_shape) != 2 or first_shape[1] < 1:
-        raise ValueError(
-            f"rollout_sample_support must be [response_tokens, top_k] arrays, got shape {first_shape} at sample 0"
-        )
-    top_k = first_shape[1]
-
-    # Validate serially so an invalid trajectory raises deterministically rather than from a worker.
-    for sample_index, rows in enumerate(rollout_sample_support):
-        if rows.ndim != 2 or rows.shape[1] != top_k:
-            raise ValueError(
-                f"rollout_sample_support entries must share top_k {top_k}, "
-                f"got shape {rows.shape} at sample {sample_index}"
-            )
         expected = int(response_lens[sample_index])
-        if rows.shape[0] != expected:
+        if rows.num_rows != expected:
             raise ValueError(
-                f"Trajectory {sample_index} has {rows.shape[0]} support rows for {expected} response tokens"
+                f"Trajectory {sample_index} has {rows.num_rows} support rows for {expected} response tokens"
             )
 
-    cu_seqlens = cu_seqlens_from_lengths(response_lens)
-    packed = torch.empty((int(response_lens.sum()), top_k), dtype=SAMPLE_SUPPORT_TORCH_DTYPE)
-    for sample_index in range(num_samples):
-        _fill_sample_support_segment(packed, cu_seqlens, rollout_sample_support, sample_index)
-    return PackedTensor(packed, cu_seqlens)
+    # Concatenation also requires one top_k across the batch.
+    return PackedRaggedTensor.from_rows(rollout_sample_support)
 
 
 def convert_prompts_responses_to_batch_tensors(
     pad_token_id: int,
     prompts: List[List[int]],
     responses: List[List[int]],
-    rewards: List[Union[List[float], torch.Tensor]],
+    rewards: Optional[List[Union[List[float], torch.Tensor]]],
     loss_masks: List[List[int]],
     logprobs: Optional[List[List[float]]] = None,
     rollout_expert_indices: Optional[List[RoutedExpertIndices]] = None,
-    rollout_sample_support: Optional[List[SampleSupport]] = None,
+    rollout_sample_support: Optional[List[CompactSampleSupport]] = None,
     max_seq_len: Optional[int] = None,
 ) -> Tuple[
     Float[torch.Tensor, "batch seq_len"],
     Float[torch.Tensor, "batch seq_len"],
     Float[torch.Tensor, "batch response_len"],
-    Float[torch.Tensor, "batch response_len"],
+    Optional[Float[torch.Tensor, "batch response_len"]],
     Float[torch.Tensor, "batch response_len"],
     Optional[Float[torch.Tensor, "batch response_len"]],
     Optional[PackedTensor],
-    Optional[PackedTensor],
+    Optional[PackedSampleSupport],
 ]:
     """
     Convert prompts and responses to batch tensors for training.
@@ -305,7 +270,7 @@ def convert_prompts_responses_to_batch_tensors(
         pad_token_id: Token id used to left-pad ``sequences``
         prompts: List of tokenized prompts
         responses: List of tokenized responses
-        rewards: List of rewards for each response (lists or 1D tensors)
+        rewards: List of rewards for each response (lists or 1D tensors), or ``None``
         loss_masks: List of loss masks for each response
         logprobs: List of rollout log probs for each response
         max_seq_len: Optional. If provided and ``max(prompt_i + response_i)``
@@ -315,15 +280,14 @@ def convert_prompts_responses_to_batch_tensors(
         sequences: ``(batch, max_total)`` where ``max_total = max(prompt_i + response_i)``.
         attention_mask: ``(batch, max_total)``
         response_mask: ``(batch, max_response)`` — right-aligned response indicator.
-        rewards: ``(batch, max_response)`` — right-aligned.
+        rewards: ``(batch, max_response)`` — right-aligned, or ``None``.
         loss_masks: ``(batch, max_response)`` — right-aligned.
         logprobs: ``(batch, max_response)`` — right-aligned, or ``None``.
         rollout_expert_indices: ``PackedTensor`` whose values are
             ``(sum(prompt_i + response_i), layers, topk)`` in canonical batch order, with
             ``cu_seqlens`` naming each trajectory's segment, or ``None``.
-        rollout_sample_support: ``PackedTensor`` whose values are
-            ``(sum(response_i), top_k)`` in canonical batch order, with ``cu_seqlens`` naming
-            each trajectory's segment, or ``None``.
+        rollout_sample_support: ``PackedRaggedTensor`` with one CSR row per response token,
+            segmented by trajectory, or ``None``.
     """
     _verify_inputs(prompts, responses, rewards, loss_masks)
 
@@ -374,14 +338,16 @@ def convert_prompts_responses_to_batch_tensors(
     for i, lm in enumerate(loss_masks):
         ret_loss_masks_np[i, max_response - len(lm) :] = lm
 
-    # Tensor rewards need explicit CPU/detach handling before NumPy packing.
-    ret_rewards_np = np.zeros((num_samples, max_response), dtype=np.float32)
-    for i, custom_reward in enumerate(rewards):
-        reward_arr = _reward_to_numpy(custom_reward)
-        ret_rewards_np[i, max_response - reward_arr.shape[0] :] = reward_arr
-
     ret_loss_masks = torch.from_numpy(ret_loss_masks_np)
-    ret_rewards = torch.from_numpy(ret_rewards_np)
+
+    ret_rewards = None
+    if rewards is not None:
+        # Tensor rewards need explicit CPU/detach handling before NumPy packing.
+        ret_rewards_np = np.zeros((num_samples, max_response), dtype=np.float32)
+        for i, custom_reward in enumerate(rewards):
+            reward_arr = _reward_to_numpy(custom_reward)
+            ret_rewards_np[i, max_response - reward_arr.shape[0] :] = reward_arr
+        ret_rewards = torch.from_numpy(ret_rewards_np)
 
     # Rollout logprobs are right-aligned like rewards and loss masks.
     logprobs_tensor = None
@@ -404,7 +370,7 @@ def convert_prompts_responses_to_batch_tensors(
     sample_support_tensor = None
     if rollout_sample_support is not None:
         if not isinstance(rollout_sample_support, list):
-            raise TypeError("rollout_sample_support must be a list of NumPy arrays")
+            raise TypeError("rollout_sample_support must be a list of CompactSampleSupport")
         if len(rollout_sample_support) != num_samples:
             raise ValueError("rollout_sample_support must contain support for every trajectory")
 
@@ -420,6 +386,85 @@ def convert_prompts_responses_to_batch_tensors(
         rollout_expert_indices_tensor,
         sample_support_tensor,
     )
+
+
+@dataclass(frozen=True)
+class RowCollation:
+    """How ``rows_to_training_input`` collates rows into a padded batch."""
+
+    pad_token_id: int
+    max_seq_len: Optional[int]
+    # Off-policy correction is on: every row must carry its rollout logprobs.
+    require_rollout_logprobs: bool
+
+
+def rows_to_training_input(rows: Mapping[str, Any], collation: RowCollation) -> TrainingInputBatch:
+    """Collate generated rows into a padded ``TrainingInputBatch``.
+
+    ``rows`` holds ``GeneratorOutput``'s per-row lists (``prompt_token_ids``, ``response_ids``,
+    ``loss_masks`` and, when present, ``rewards``, ``rollout_logprobs``, ``rollout_expert_indices``,
+    ``rollout_sample_support``, ``pixel_values`` and ``image_grid_thw``). Rows may be read-only;
+    every output tensor is a new buffer. Without ``rewards`` the batch has no rewards tensor.
+
+    Pure: it depends on nothing but its arguments, so a trainer or a worker can call it.
+    """
+    pixel_values = rows.get("pixel_values")
+    image_grid_thw = rows.get("image_grid_thw")
+    if pixel_values is not None:
+        assert image_grid_thw is not None, "Both pixel_values and image_grid_thw must exist for multi-modal inputs"
+        assert len(pixel_values) == len(image_grid_thw), "Number of pixel values should match number of image grid thw"
+        pixel_values = TensorList(pixel_values)
+        image_grid_thw = TensorList(image_grid_thw)
+
+    rollout_expert_indices = rows.get("rollout_expert_indices")
+    (
+        sequences,
+        attention_mask,
+        response_mask,
+        rewards,
+        loss_mask,
+        rollout_logprobs,
+        rollout_expert_indices_tensor,
+        rollout_sample_support,
+    ) = convert_prompts_responses_to_batch_tensors(
+        collation.pad_token_id,
+        rows["prompt_token_ids"],
+        rows["response_ids"],
+        rows.get("rewards"),
+        rows["loss_masks"],
+        rows.get("rollout_logprobs"),
+        rollout_expert_indices,
+        rows.get("rollout_sample_support"),
+        max_seq_len=collation.max_seq_len,
+    )
+    router_padding_mask = None
+    if rollout_expert_indices is not None:
+        router_padding_mask = make_router_padding_mask(
+            attention_mask, [len(indices) for indices in rollout_expert_indices]
+        )
+    if collation.require_rollout_logprobs:
+        assert (
+            rollout_logprobs is not None
+        ), "expected non-null rollout logprobs tensor when off_policy_correction is enabled"
+        assert rollout_logprobs.shape == loss_mask.shape, "Logprobs should look like responses"
+
+    training_input = TrainingInputBatch(
+        {
+            "sequences": sequences,  # Full trajectories (padded and concatenated prompts and responses)
+            "attention_mask": attention_mask,
+            "response_mask": response_mask,
+            "rewards": rewards,
+            "loss_mask": loss_mask,
+            "rollout_logprobs": rollout_logprobs,
+            "rollout_expert_indices": rollout_expert_indices_tensor,
+            "router_padding_mask": router_padding_mask,
+            SAMPLE_SUPPORT_FIELD: rollout_sample_support,
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+        },
+    )
+    training_input.metadata = {}
+    return training_input
 
 
 def compute_prompt_boundaries(uids: List[str]) -> List[Tuple[int, int]]:

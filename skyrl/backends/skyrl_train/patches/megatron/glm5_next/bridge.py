@@ -28,6 +28,16 @@ from skyrl.backends.skyrl_train.patches.megatron.glm5_next.provider import (
 # Sinkhorn epsilon hard-coded in megatron-core's HyperConnectionModule (``_MHC_SINKHORN_EPS``).
 _MCORE_MHC_EPS = 1e-6
 
+# megatron-bridge registers its own ``GLM53FlashBridge`` (a VLM wrapper over ``HybridModel``,
+# NVIDIA-NeMo/Megatron-Bridge#6044) for this architecture under the transformers class, and
+# AutoBridge prefers a class entry to a class-name entry. Register under the same key, so that
+# this bridge replaces it (the registry keeps the last registration).
+# ``MegatronWorker.init_configs`` checks the result.
+try:
+    from transformers import Glm5NextForConditionalGeneration as _HF_SOURCE
+except ImportError:  # transformers without the glm5_next classes: remote-code checkpoints
+    _HF_SOURCE = "Glm5NextForConditionalGeneration"
+
 
 class HyperConnectionScaleMapping(MegatronParamMapping):
     """Map the HF ``hc_*_scale`` tensor ([3] = [alpha_pre, alpha_post, alpha_res]) to Megatron's
@@ -101,7 +111,7 @@ class HyperConnectionScaleSliceMapping(MegatronParamMapping):
 
 
 @MegatronModelBridge.register_bridge(
-    source="Glm5NextForConditionalGeneration",
+    source=_HF_SOURCE,
     target=GPTModel,
     provider=Glm5NextModelProvider,
     model_type="glm5_next",
@@ -157,6 +167,10 @@ class Glm5NextBridge(MegatronModelBridge):
         provider.linear_key_head_dim = text_config.linear_head_dim
         provider.linear_value_head_dim = text_config.linear_head_dim
         provider.linear_conv_kernel_dim = text_config.linear_conv_kernel_dim
+        provider.kimi_kda_layers = tuple(i + 1 for i, t in enumerate(layer_types) if t == "linear_attention")
+        provider.kimi_linear_head_dim = text_config.linear_head_dim
+        provider.kimi_linear_num_heads = text_config.linear_num_heads
+        provider.kimi_linear_conv_kernel_size = text_config.linear_conv_kernel_dim
         provider.kda_gate_lower_bound = text_config.linear_lower_bound
 
         # NoPE MLA + DSA on the full-attention layers.
@@ -178,6 +192,10 @@ class Glm5NextBridge(MegatronModelBridge):
         provider.dsa_indexer_loss_coeff = 0.0
         provider.dsa_indexer_kpool = text_config.index_kpool
         provider.dsa_indexer_kpool_always_select_tail = text_config.index_kpool_always_select_tail
+        if provider.dsa_indexer_kpool > 1:
+            # The pooled indexer keeps the head-gate projection in FP32.
+            provider.dsa_indexer_weights_proj_output_dtype = "fp32"
+            provider.dsa_indexer_weights_proj_use_quantization = False
         indexer_types = [
             t for t, layer_type in zip(text_config.indexer_types, layer_types) if layer_type != "linear_attention"
         ]
@@ -206,8 +224,12 @@ class Glm5NextBridge(MegatronModelBridge):
         provider.enable_mhc_connections = bool(getattr(text_config, "mhc", True))
         provider.mhc_num_residual_streams = text_config.hc_mult
         provider.mhc_sinkhorn_iterations = text_config.hc_sinkhorn_iters
-        provider.mhc_norm_eps = text_config.rms_norm_eps
+        # megatron-core's mHC input norm uses ``layernorm_epsilon`` when the epsilon is inside the sqrt.
         provider.mhc_norm_eps_inside_sqrt = True
+        if provider.layernorm_epsilon != text_config.rms_norm_eps:
+            raise ValueError(
+                f"layernorm_epsilon={provider.layernorm_epsilon} differs from rms_norm_eps={text_config.rms_norm_eps}."
+            )
         if text_config.hc_eps != _MCORE_MHC_EPS:
             raise ValueError(f"hc_eps={text_config.hc_eps} differs from megatron-core's mHC epsilon {_MCORE_MHC_EPS}.")
         return provider
@@ -275,8 +297,7 @@ class Glm5NextBridge(MegatronModelBridge):
         ]
         mappings.append(RowParallelMapping(f"{megatron_attn}.o_proj.weight", f"{hf_attn}.o_proj.weight"))
 
-        # DSA k-pool compression parameters. Glm5NextDSAIndexer (vendored NVIDIA/Megatron-LM#7522)
-        # only creates these when dsa_indexer_kpool > 1 and initializes them randomly
+        # DSA k-pool compression parameters. megatron-core's DSAIndexer only creates these when dsa_indexer_kpool > 1 and initializes them randomly
         # (nn.init.normal_ on the gate), so a pooled run without these mappings would silently
         # train against random pooling weights. They are bare nn.Parameters on DSAIndexer rather
         # than module weights, so AutoMapping cannot infer a parallelism type for them

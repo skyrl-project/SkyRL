@@ -32,7 +32,7 @@ set -x
 : "${PUBLISH_STAGING_DIR:=}"
 : "${MAX_FILE_SIZE_IN_GB:=2}"
 : "${CLOUD_DOWNLOAD_WORKERS:=4}"
-: "${PUBLISH_NUM_WORKERS:=8}"
+: "${PUBLISH_NUM_WORKERS:=32}"
 
 CLIP_RATIO_LOW=0.2
 CLIP_RATIO_HIGH=0.28
@@ -89,6 +89,7 @@ uv run --isolated --extra megatron --extra "$CLOUD_EXTRA" -m examples.train.algo
   trainer.algorithm.overlong_buffer_len=$OVERLONG_BUFFER_LEN \
   trainer.algorithm.overlong_buffer_penalty_factor=$OVERLONG_BUFFER_PENALTY_FACTOR \
   trainer.algorithm.loss_reduction=$LOSS_REDUCTION \
+  trainer.algorithm.grpo_norm_by_std=true \
   generator.inference_engine.enforce_eager=$ENFORCE_EAGER \
   generator.apply_overlong_filtering=$APPLY_OVERLONG_FILTERING \
   generator.sampling_params.temperature=$TEMPERATURE \

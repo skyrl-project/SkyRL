@@ -12,14 +12,27 @@ import os
 import typing
 from abc import ABC
 from dataclasses import asdict, dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar, Union
 
 import yaml
 from omegaconf import DictConfig, OmegaConf
 
+from skyrl.train.fused_lm_head import FUSED_LM_HEAD_BACKENDS, FusedLmHeadBackend
 from skyrl_gym.envs.search.env import SearchEnvConfig
 from skyrl_gym.envs.sql.env import Text2SQLEnvConfig
+
+HFExportDtype = Literal["bfloat16", "float16", "float32"]
+"""Weight dtypes accepted by ``TrainerConfig.hf_export_dtype``; each is a ``torch`` dtype attribute name."""
+
+
+def validate_hf_export_dtype(hf_export_dtype: Optional[str]) -> None:
+    """Raise ``ValueError`` unless ``hf_export_dtype`` is ``None`` or one of ``HFExportDtype``."""
+    if hf_export_dtype not in (None, *typing.get_args(HFExportDtype)):
+        raise ValueError(
+            f"hf_export_dtype must be one of {typing.get_args(HFExportDtype)} or None, got {hf_export_dtype!r}."
+        )
+
 
 # ---------------------------------------------------------------------------
 # Data
@@ -124,6 +137,13 @@ class SkyRLLoraConfig(BaseConfig):
     LoRA adapter through Megatron-Bridge. A list of specific module names can be given instead."""
     exclude_modules: Optional[str] = None
     """Modules to exclude from LoRA."""
+    train_attn: bool = True
+    """Whether to apply LoRA to the attention projections.
+    Setting this or ``train_mlp`` to ``False`` narrows ``target_modules="all-linear"`` to the other
+    group. See the LoRA example for the supported backends and models."""
+    train_mlp: bool = True
+    """Whether to apply LoRA to the MLP projections.
+    The counterpart to ``train_attn``; at least one of the two must be ``True``."""
     init_method: str = "kaiming"
     """For FSDP, corresponds to ``init_lora_weights`` in PEFT.
     For Megatron, used for ``lora_A_init_method``; supports "xavier", "normal", "kaiming", "zero"."""
@@ -140,6 +160,25 @@ class SkyRLLoraConfig(BaseConfig):
     """Total LoRA adapter capacity in vLLM's CPU LRU cache. Maps to vLLM's
     ``max_cpu_loras``; when None, vLLM defaults it to ``max_loras``. Must be
     >= ``max_loras`` if explicitly set."""
+
+    init_adapter_path: Optional[str] = None
+    """HuggingFace PEFT LoRA adapter directory that initializes the policy's adapter weights.
+    The directory (local or cloud) holds ``adapter_config.json`` and ``adapter_model.safetensors``,
+    e.g. a SkyRL ``lora_adapter`` checkpoint export or a Tinker sampler checkpoint converted with
+    ``tinker_cookbook.weights.build_lora_adapter``. ``rank`` and ``alpha`` must match the adapter's
+    ``r`` and ``lora_alpha``; with ``target_modules="all-linear"`` the targets are taken from the
+    adapter, otherwise the given list must cover every module the adapter trains. The optimizer and
+    LR schedule start fresh. PEFT ``rank_pattern`` / ``alpha_pattern`` are honored; on Megatron a
+    module that fuses several adapted HF projections (``linear_qkv``, GatedDeltaNet ``in_proj``,
+    ``linear_fc1``) is built at the sum of their ranks with a block-diagonal ``lora_B``, so it
+    computes the same function as the separate adapters. Tinker's ``linear_attn.in_proj_q/k/v``
+    keys are folded into ``in_proj_qkv`` the same way. Megatron only."""
+
+    max_lora_rank: Optional[int] = None
+    """vLLM ``max_lora_rank`` for adapter-only weight sync; defaults to ``rank``. Must be at least
+    the largest per-module rank, which exceeds ``rank`` when ``init_adapter_path`` carries a
+    ``rank_pattern`` or when Megatron (``merge_lora=false``) fuses several adapted projections into
+    one module. vLLM accepts 8, 16, 32, 64, 128, 256, 320 or 512."""
 
 
 @dataclass
@@ -219,7 +258,10 @@ class OptimizerConfig(BaseConfig):
     """Number of mini-batch steps to warmup the optimizer."""
     scheduler: str = "constant_with_warmup"
     """Learning rate scheduler. Intended to align with ``transformers.SchedulerType``:
-    https://huggingface.co/docs/transformers/main/en/main_classes/optimizer_schedules#transformers.SchedulerType"""
+    https://huggingface.co/docs/transformers/main/en/main_classes/optimizer_schedules#transformers.SchedulerType
+
+    The Megatron backend runs it on Megatron-Core's ``OptimizerParamScheduler`` and supports
+    ``constant_with_warmup`` and ``cosine``. ``cosine`` decays to 0 over the run's training steps after the warmup."""
 
 
 @dataclass
@@ -429,6 +471,39 @@ class MegatronHFExportConfig(BaseConfig):
 
 
 @dataclass
+class MegatronOptimizerOffloadToDiskConfig(BaseConfig):
+    """Keep the distributed optimizer's fp32 main params and Adam moments on node-local disk.
+
+    Instead of 12 B/param of optimizer state per DP shard on the GPU (or in host RAM with
+    ``optimizer_cpu_offload``), the state lives in files and the optimizer step streams it through the GPU one
+    chunk at a time; the update itself still runs on the GPU. Requires the distributed optimizer, bf16 training,
+    ``grad_reduce_in_fp32=True``, ``optimizer_cpu_offload=False``, ``use_precision_aware_optimizer=False``, and no
+    fp8/fp4 params or LoRA. Checkpoints resume with the same parallelism only, from a local ``ckpt_path``.
+    Implementation: ``skyrl/backends/skyrl_train/distributed/megatron/optimizer_offload_to_disk.py``."""
+
+    dir: Optional[str] = None
+    """Node-local directory for the state files; ``None`` (default) disables offloading.
+
+    Use fast NVMe; tmpfs is refused. Each run uses ``<dir>/<run_name>/rank<global rank>/``, cleared at startup and
+    removed at the end of training. Needs about 12 B x (local params / DP size) per GPU, or 8 B with bf16 moments."""
+    moment_storage_dtype: str = "fp32"
+    """On-disk dtype of the Adam moments: ``"fp32"`` or ``"bf16"``.
+
+    ``"fp32"`` gives the same numerics as the regular optimizer; ``"bf16"`` reads and writes 8 instead of 12 B/param
+    per step and is not bit-identical. The main params are always stored in fp32, and the step computes in fp32."""
+    staging_buffer_mb: int = 256
+    """Size in MB of the pinned host staging buffer for disk <-> GPU transfers, per rank and optimizer.
+
+    MoE models have a dense and an expert optimizer, so two buffers per rank."""
+
+    def __post_init__(self) -> None:
+        if self.moment_storage_dtype not in ("fp32", "bf16"):
+            raise ValueError(f"moment_storage_dtype must be 'fp32' or 'bf16', got {self.moment_storage_dtype!r}")
+        if self.staging_buffer_mb < 1:
+            raise ValueError(f"staging_buffer_mb must be >= 1, got {self.staging_buffer_mb}")
+
+
+@dataclass
 class MegatronLoraConfig(BaseConfig):
     lora_type: str = "lora"
     """``"lora"`` or ``"canonical_lora"``.
@@ -489,6 +564,48 @@ DEFAULT_TRANSFORMER_CONFIG_KWARGS = {
     "recompute_num_layers": 1,
     "gradient_accumulation_fusion": False,
 }
+
+
+class MTPLossType(StrEnum):
+    """What the MTP draft heads are trained against (``trainer.mtp.loss_type``). Both are cross-entropies of the
+    draft head's next-token prediction; they differ in the target.
+
+    ``DISTRIBUTION``: the policy's own detached next-token distribution at each position (soft labels,
+    distillation). Its teacher is the full main logits, so it requires CP=1, PP=1 and no fused LM head.
+
+    ``HARD_LABEL``: the token the policy actually generated at that position (one hard label per generated token,
+    the heads' pretraining objective), a sample from the same sampler that verifies the drafts. It is scored
+    through the detached output layer on the policy's packed / CP-aware / fused-LM-head log-prob path, so it also
+    runs with CP, PP and the fused LM head (on a GPTModel and on a HybridModel).
+
+    Both are a token mean over the whole mini-batch (see ``MegatronConfig.mtp_loss_weight``). For now both train
+    only the MTP heads, as Megatron's ``process_mtp_loss`` does with ``mtp_detach_heads=True``: the trunk,
+    embedding and output layer are detached, so the draft loss never changes the policy's update. Megatron's
+    default also trains those shared layers with the MTP loss.
+    """
+
+    DISTRIBUTION = "distribution"
+    HARD_LABEL = "hard_label"
+
+
+MTP_LOSS_TYPES = tuple(loss_type.value for loss_type in MTPLossType)
+
+
+@dataclass
+class QatRoundingConfig(BaseConfig):
+    """How the trainer's QAT rounds one quantized tensor class (``expert_nvfp4``'s routed-expert weights or inputs, or
+    ``kv_cache_qat``'s cache rows). Trainer-only: the rollouts keep their own quantizer settings, so a setting that
+    differs from theirs makes the trainer round differently from the rollouts it emulates (logged at startup)."""
+
+    four_over_six: Optional[bool] = None
+    """NVFP4 4/6 block scales: per 16-block amax/6 or amax/4, whichever has the lower squared error.
+    FlashInfer's 4over6, instead of amax/6. ``None``: the rollouts' setting."""
+    stochastic_rounding: bool = False
+    """Round each scaled value stochastically to one of its two neighbours on its grid.
+    The grid is E2M1 (E4M3 for the KV cache's RoPE and ``fp8_ds_mla`` values); up with probability equal to its
+    distance from the lower one: unbiased, where round-to-nearest repeats the same error every time. Scales stay the
+    round-to-nearest grid's, one E4M3 step larger where an NVFP4 block's largest value would saturate. On sm_100 /
+    sm_103 the hardware's ``cvt.rs`` conversions round (8 random bits per value)."""
 
 
 def validate_megatron_vlm_freeze(
@@ -596,7 +713,12 @@ class MegatronConfig(BaseConfig):
     ``distributed.megatron.optimizer_dtype``; see
     https://docs.skyrl.ai/docs/examples/megatron for the accepted names and per-field checks.
     ``use_precision_aware_optimizer=True`` can cause checkpointing to fail
-    (https://github.com/nvidia/megatron-lm/issues/1820); leaving it ``False`` is recommended."""
+    (https://github.com/nvidia/megatron-lm/issues/1820); leaving it ``False`` is recommended, except with
+    ``optimizer_cpu_offload=True``, which megatron-core accepts only together with it."""
+    optimizer_offload_to_disk: MegatronOptimizerOffloadToDiskConfig = field(
+        default_factory=MegatronOptimizerOffloadToDiskConfig
+    )
+    """Hold the optimizer state on node-local disk; off unless ``optimizer_offload_to_disk.dir`` is set."""
     fp8: Optional[str] = None
     """TransformerEngine FP8 compute format for linear-layer GEMMs, e.g. ``"e4m3"`` or
     ``"hybrid"``. ``None`` (default) trains without FP8. Folded into
@@ -615,11 +737,48 @@ class MegatronConfig(BaseConfig):
     """TransformerEngine amax history reduction, e.g. ``"most_recent"`` or ``"max"``. Folded
     into ``transformer_config_kwargs["fp8_amax_compute_algo"]``; an explicit kwarg takes
     precedence."""
+    fp8_exclude_modules: Optional[List[str]] = None
+    """Megatron module-path globs whose linear layers train in BF16 while the rest use FP8.
+
+    Patterns use ``fnmatch`` syntax and match Megatron module paths such as
+    ``decoder.layers.3.self_attention.linear_qkv``, ``decoder.layers.3.self_attention.in_proj``
+    (GDN), ``decoder.layers.3.mlp.experts.linear_fc1``, ``decoder.layers.3.mlp.shared_experts.linear_fc2``
+    and ``output_layer`` (an FP8 layer only with ``fp8_output_proj`` and ``fp8_recipe=mxfp8``).
+    Examples: ``["*.shared_experts.*"]``, ``["*.self_attention.*"]``. A pattern that matches none of
+    the layers Megatron can run in FP8 raises when the model is built. Megatron
+    numbers ``layers.N`` within each pipeline stage, so layer-indexed patterns are rejected when
+    ``pipeline_model_parallel_size > 1`` (except ``mtp.layers.N``, whose numbering does not depend on
+    the pipeline split); use ``num_layers_at_start_in_bf16`` / ``num_layers_at_end_in_bf16`` for layer ranges.
+
+    Built into Megatron's per-module ``quant_recipe``. These are training-side names only; the
+    rollout's FP8 modules are set separately by ``generator.inference_engine.fp8_weight_sync_exclude_modules``.
+    Mutually exclusive with ``te_precision_config_file``."""
+    num_layers_at_start_in_bf16: int = 0
+    """Number of leading transformer layers trained in BF16 instead of FP8 (or, with ``expert_nvfp4``, whose
+    routed experts stay BF16 in the trainer and on the sampler). Layer numbers are global, so this
+    works under pipeline parallelism. If this conflicts with a custom ``te_precision_config_file`` which indicates
+    a layer to be FP8, this config wins and the layer is kept in BF16, unless that file's config for the layer sets
+    ``override_nonquantized_autocast: true`` (Megatron defaults it to false), in which case the file wins and the
+    layer runs in FP8."""
+    num_layers_at_end_in_bf16: int = 0
+    """Number of trailing transformer layers trained in BF16 instead of FP8; see
+    ``num_layers_at_start_in_bf16``."""
+    te_precision_config_file: Optional[str] = None
+    """Path to a Megatron per-module precision YAML (the ``--te-precision-config-file`` format),
+    loaded as ``quant_recipe`` on every training worker, so it must be readable there.
+
+    The file holds named ``configs`` (TE quantization recipes, e.g. BF16, ``blockwise``, ``mxfp8``)
+    and ordered glob ``matchers`` over Megatron module paths; the first matching matcher picks a
+    module's config, and unmatched modules use the global ``fp8`` / ``fp8_recipe``.
+    Layer-indexed patterns are rejected under pipeline parallelism, as for ``fp8_exclude_modules``.
+    Mutually exclusive with ``fp8_exclude_modules``."""
     transformer_config_kwargs: Dict[str, Any] = field(
         default_factory=lambda: copy.deepcopy(DEFAULT_TRANSFORMER_CONFIG_KWARGS)
     )
     """Pass-through kwargs for Megatron's ``TransformerConfig``:
     https://github.com/NVIDIA/Megatron-LM/blob/core_r0.13.0/megatron/core/transformer/transformer_config.py
+    Each key must be a field of ``TransformerConfig`` or of the model's Megatron-Bridge provider
+    (e.g. ``should_pad_vocab``); any other key raises an error when the model is built.
     Also the place to put HuggingFace config overrides (e.g. ``rope_parameters``) for the Megatron
     backend, where FSDP would use ``model_config_kwargs``.
 
@@ -629,17 +788,92 @@ class MegatronConfig(BaseConfig):
     (``NVTE_FP8_BLOCK_SCALING_FP32_SCALES``, ``VLLM_USE_DEEP_GEMM_E8M0``) is defaulted and
     validated per architecture at startup and forwarded to all Ray actors."""
     empty_cuda_cache: Optional[bool] = None
-    """Manually empty torch's CUDA cache between the forward/backward pass and the optimizer step.
-    This frees reserved-but-unallocated memory and can help avoid OOMs in the optimizer.
+    """Empty torch's CUDA cache after each forward/backward and forward-only pass.
 
-    ``None`` (default) empties it unless the optimizer is fully offloaded to CPU
-    (``optimizer_cpu_offload=True`` with ``optimizer_offload_fraction=1.0``): the optimizer step then
-    allocates little GPU memory, and under ``expandable_segments`` the empty releases every cached page
-    to the driver, which the next forward pass maps again (seconds per step at high memory use).
-    ``True`` / ``False`` force it on / off. Forward-only passes empty the cache unless this is ``False``."""
+    The empty after a forward/backward pass runs before the optimizer step. Emptying frees
+    reserved-but-unallocated memory, which can help avoid OOMs from fragmentation.
+
+    ``None`` (default) skips both empties when the trainer runs with ``expandable_segments``
+    (``trainer.use_expandable_segments``, on by default): that allocator does not fragment, so the
+    empty buys no headroom inside the process, while it releases every cached page to the driver and
+    the next pass maps them all again (seconds per step at high memory use; up to ~3x slower steps on
+    long-context MoE runs). The trainer still empties the cache around offload and weight sync. Without
+    ``expandable_segments``, ``None`` empties after each pass, except after forward/backward when the
+    optimizer is fully offloaded to CPU (``optimizer_cpu_offload=True`` with
+    ``optimizer_offload_fraction=1.0``), whose step allocates little GPU memory.
+    ``True`` / ``False`` force both empties on / off."""
+    expert_nvfp4: bool = False
+    """Train the routed experts on the NVFP4 grid vLLM serves, and sync the same NVFP4 expert weights to vLLM.
+    The trainer's routed experts (``*.experts.linear_fc1/fc2``) compute on that grid and the sync ships them as
+    ModelOpt NVFP4 (per-token activations on FlashInfer TRT-LLM, no re-quantization on the sampler), so the trainer's
+    logprobs follow the rollouts'. Everything else stays BF16, and so do the optimizer's master weights
+    (straight-through). ``expert_nvfp4_mode`` picks what the trainer rounds; ``expert_nvfp4_block_scale`` the block
+    scales of both sides. Requires ``moe_grouped_gemm``, expert TP 1 (``expert_tensor_parallel_size: 1``; set it
+    explicitly with ``tensor_model_parallel_size > 1``, Megatron defaults it to the TP size), the NCCL or CUDA-IPC
+    weight sync and SM100. The ref model mirrors the policy's setting.
+
+    ``num_layers_at_start_in_bf16`` / ``num_layers_at_end_in_bf16`` keep the routed experts of the first / last
+    N layers in BF16, in the trainer and on the sampler (the vLLM ignore list and the weight sync follow them)."""
+    expert_nvfp4_mode: Literal["w4a16", "w4a4"] = "w4a16"
+    """What the trainer rounds with ``expert_nvfp4`` (the rollouts are W4A4 either way).
+
+    ``w4a16`` (the default): only the routed-expert weights, in fprop and dgrad. It gave the best rollout-trainer
+    logprob match in GLM-5.3 and Qwen3-30B-A3B RL: trainer and rollout hidden states differ at depth (attention /
+    KV-cache numerics), so the two sides' 4-bit activation codes decorrelate while the identical weight rounding
+    cancels. Runs at about bf16 speed and memory, on any dispatcher.
+
+    ``w4a4``: also the per-token NVFP4 inputs of both expert GEMMs, as vLLM's W4A4 MoE quantizes them (wgrad reads
+    the rounded inputs), with the fprops on NVFP4 tensor cores (FlashInfer's CuTe DSL grouped GEMM). Needs whole
+    fc2-input rows on the engines (expert parallelism, or a single unsharded engine), and rejects ``moe_act``
+    recompute and ``expert_fc1`` / ``moe_act`` activation offloading.
+
+    Either way dgrad and wgrad run in BF16 on the rounded operands and the optimizer updates the unrounded weights."""
+    expert_nvfp4_block_scale: Literal["absmax", "four_over_six"] = "four_over_six"
+    """With ``expert_nvfp4``: the E4M3 block scales of the routed experts' NVFP4 weights and per-token activations.
+    ``four_over_six`` (humans&' recipe) picks amax/6 or amax/4 per 16-block, whichever has the lower squared error
+    (FlashInfer's 4over6 with its fast MSE error path, E4M3 bound 448); ``absmax`` (amax/6) is vLLM's own
+    quantizer. The weight sync quantizes the experts with it (FlashInfer ``fp4_quantize`` with vLLM's per-expert
+    global scale), and the vLLM engines' FlashInfer activation quantizer is configured from it, so it is the rollouts'
+    grid; the trainer rounds on it too unless ``expert_nvfp4_*_rounding.four_over_six`` says otherwise."""
+    expert_nvfp4_weight_rounding: QatRoundingConfig = field(default_factory=QatRoundingConfig)
+    """How the trainer rounds the routed-expert weights (``four_over_six`` defaults to ``expert_nvfp4_block_scale``).
+    Stochastic weights draw once per optimizer step and expert: every fprop, dgrad and recompute of a step, and every
+    rank holding the expert, round it alike."""
+    expert_nvfp4_activation_rounding: QatRoundingConfig = field(default_factory=QatRoundingConfig)
+    """How ``w4a4`` rounds the per-token expert inputs (``four_over_six`` defaults to ``expert_nvfp4_block_scale``).
+    Stochastic inputs draw afresh in every forward (activation recompute redraws the same)."""
+    expert_nvfp4_stacked_sync: bool = True
+    """With ``expert_nvfp4``: ship each NVFP4 MoE layer's experts to vLLM as 8 tensors stacked over all experts,
+    already in vLLM's ModelOpt-NVFP4 ``FusedMoE`` parameter layout (``weight_sync/nvfp4_stacked.py``), instead of
+    8 tensors per expert. vLLM then loads each layer with one copy per parameter and one
+    ``process_weights_after_loading`` instead of buffering and replaying ~1.5k per-expert loader calls through
+    its layerwise reload (~74k for a 48-layer, 128-expert model). Same quantization, same bytes; the receiver
+    falls back to the per-expert path for any layer it cannot load directly (MoE TP > 1, redundant experts,
+    unexpected shapes). NCCL or CUDA-IPC backend only. The BF16 layers are unaffected. On by default (parity with
+    the per-expert path is bitwise, see ``tests/backends/skyrl_train/gpu/gpu_ci/test_nvfp4_stacked_sync.py``); set
+    ``false`` to use the per-expert path. Ignored without ``expert_nvfp4``."""
+    kv_cache_qat: bool = False
+    """Attend over the rollouts' quantized KV cache in every absorbed-MLA (DSA) layer.
+    Each layer's keys and values become the dequantized cache rows the engines hold
+    (``engine_init_kwargs.kv_cache_dtype``: ``nvfp4_ds_mla`` or ``fp8_ds_mla``), built with vLLM's own cache writer
+    and reader arithmetic, so they are bit-identical to what the rollouts' attention reads. The rounding is
+    straight-through: the backward runs on the rounded keys and values, and their gradient reaches the unrounded key
+    unchanged. DeepSeek-V3.2 / GLM-5.x geometry; needs vLLM in the trainer env (and Blackwell for ``nvfp4_ds_mla``)
+    and ``engine_init_kwargs.attention_config.sparse_mla_force_mqa: true``, which makes every engine prefill read the
+    cache. Not supported with prefill-decode disaggregation (``enable_pd``). The ref model mirrors the policy's setting.
+    See
+    ``skyrl.backends.skyrl_train.workers.megatron.quantization.fake_kv_cache_qat``."""
+    kv_cache_qat_format: Optional[Literal["nvfp4_ds_mla", "fp8_ds_mla"]] = None
+    """The emulated KV cache format, set during config validation; leave unset.
+    Copied from ``generator.inference_engine.engine_init_kwargs.kv_cache_dtype``."""
+    kv_cache_qat_rounding: QatRoundingConfig = field(default_factory=QatRoundingConfig)
+    """How ``kv_cache_qat`` rounds the cache rows.
+    ``four_over_six`` (``nvfp4_ds_mla`` only) defaults to the rollouts' absmax (vLLM's cache writer has no 4/6).
+    Stochastic rows draw afresh in every forward (activation recompute redraws the same), on the E2M1 latent and E4M3
+    RoPE (``nvfp4_ds_mla``) or the E4M3 latent (``fp8_ds_mla``)."""
     model_config_kwargs: dict = field(default_factory=dict)
     """HF-config overrides read from the nested ``model_config`` key only.
-    Used for bridge and RoPE resolution. Not a general HF-config override -- use
+    Used for bridge resolution. Not a general HF-config override -- use
     ``transformer_config_kwargs`` instead."""
     dist_ckpt_optim_fully_reshardable: bool = False
     """When True, use the "fully-reshardable" format for the distributed-optimizer checkpoint.
@@ -676,21 +910,28 @@ class MegatronConfig(BaseConfig):
     (``num_nextn_predict_layers``); an int overrides it (``0`` force-disables MTP). Active heads are
     trained with the decoupled draft loss and synced to vLLM for speculative decoding."""
     mtp_loss_weight: float = 0.1
-    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is fully
-    decoupled: trunk, re-embedding, output weight and teacher are all detached, so its gradient
-    reaches only the ``.mtp.`` head params. Only used when MTP heads are active."""
+    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean
+    over the whole mini-batch (every microbatch and DP rank; per depth, then averaged over depths), so each
+    token weighs the same however the mini-batch is split into microbatches. It is fully decoupled: trunk,
+    re-embedding, output weight and teacher are all detached, so its gradient reaches only the ``.mtp.``
+    head params. Only used when MTP heads are active."""
     mtp_loss_chunk_size: Optional[int] = 1024
-    """Sequence-chunk size for the draft loss, with gradient checkpointing, to bound peak memory at
-    large vocab (e.g. Qwen3.5's 248K, where the full-sequence softmax OOMs). Numerically identical to
-    no chunking. ``None`` disables it; ignored when ``mtp_loss_topk`` is set."""
+    """Sequence-chunk size for the draft loss, to bound peak memory at large vocab (e.g. Qwen3.5's 248K,
+    where the full-sequence softmax OOMs). ``"distribution"`` checkpoints each chunk of its full-vocab soft
+    cross-entropy (ignored when ``mtp_loss_topk`` is set); ``"hard_label"`` chunks its log-prob computation.
+    Numerically identical to no chunking. ``None`` disables it."""
     mtp_loss_topk: Optional[int] = None
     """If set, use a top-k approximation of the soft-CE draft loss: distill only the teacher's top-k
     tokens (renormalized), ``O(seq*k)`` memory instead of ``O(seq*vocab)`` -- fits at large vocab
     without fragmentation. Reconciled across the TP group, so it scales to any parallel size.
-    ``None`` uses the exact full-vocab loss. Typical: 64-128."""
+    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``."""
+    mtp_loss_type: str = MTPLossType.HARD_LABEL.value
+    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
     async_dist_ckpt_save: bool = False
     """Write the torch_dist checkpoint from a background process so training resumes
     immediately; the pending write is finalized at the next checkpoint and at shutdown.
+    ``latest_ckpt_global_step.txt`` only advances to a checkpoint once its write is finalized,
+    so a crash mid-write resumes from the previous checkpoint.
     The on-disk format is identical to a synchronous save. Only the sharded
     model/optimizer state is async -- the rank-0 HF config/tokenizer write stays inline.
     Falls back to synchronous for cloud paths."""
@@ -698,12 +939,12 @@ class MegatronConfig(BaseConfig):
     """Copy shards to host memory on the training rank before handing them to the async
     checkpoint writer, instead of letting the writer pull them over CUDA IPC.
 
-    Enable this when using async save on machines with restricted ptrace permissions. 
+    Enable this when using async save on machines with restricted ptrace permissions.
     megatron-core hands the writer the *GPU* tensors and copies them in the writer process;
-    with ``expandable_segments:True`` those handles are file descriptors that the writer 
-    imports via ``pidfd_getfd``, which needs ptrace-attach permission on the rank. 
-    Where that is refused (e.g. ``kernel.yama.ptrace_scope=1``, as on some CI runners) 
-    the writer dies with ``pidfd_getfd: Operation not permitted`` and every rank then 
+    with ``expandable_segments:True`` those handles are file descriptors that the writer
+    imports via ``pidfd_getfd``, which needs ptrace-attach permission on the rank.
+    Where that is refused (e.g. ``kernel.yama.ptrace_scope=1``, as on some CI runners)
+    the writer dies with ``pidfd_getfd: Operation not permitted`` and every rank then
     hangs on the preload barrier.
 
     Off by default: prestaging shrinks the rank's blocking
@@ -711,10 +952,29 @@ class MegatronConfig(BaseConfig):
     See ``_stage_async_request_to_host``."""
 
     def __post_init__(self):
+
+        from skyrl.backends.skyrl_train.distributed.megatron.quantization_utils import (
+            is_fp8_enabled,
+            reject_stage_local_layer_patterns,
+        )
+
         # Backfill defaults for any keys the user didn't override so an override dict
         # doesn't have to repeat every default just to set one value.
         if self.transformer_config_kwargs is None:
             self.transformer_config_kwargs = {}
+        # Megatron-Bridge builds the model from the checkpoint's own config, so these model_config overrides would
+        # never reach it (q_lora_rank used to, through a provider fixup that no longer exists). Checked here, where
+        # every entrypoint builds this config (SFT and Tinker never call validate_cfg), rather than in
+        # validate_megatron_cfg.
+        model_config_overrides = (self.model_config_kwargs or {}).get("model_config") or {}
+        unapplied = sorted(
+            {"rope_parameters", "rope_scaling", "rope_theta", "q_lora_rank"} & set(model_config_overrides)
+        )
+        if unapplied:
+            raise ValueError(
+                f"megatron_config.model_config_kwargs.model_config sets {unapplied}, which the Megatron backend does "
+                "not apply: Megatron-Bridge builds the model from the checkpoint's own config. Remove the override."
+            )
         # The top-level FP8 fields fold into the TransformerConfig kwargs; explicitly
         # configured kwargs take precedence.
         for key, value in (
@@ -725,6 +985,34 @@ class MegatronConfig(BaseConfig):
         ):
             if value is not None:
                 self.transformer_config_kwargs.setdefault(key, value)
+        if self.expert_nvfp4 and (self.fp8_exclude_modules or self.te_precision_config_file):
+            raise ValueError(
+                "expert_nvfp4 needs BF16 routed-expert compute; fp8_exclude_modules and "
+                "te_precision_config_file are not supported with it."
+            )
+        # expert_nvfp4 reads num_layers_at_{start,end}_in_bf16 from the same Megatron first/last-layer kwargs, so the
+        # layer counts are valid with FP8 or with expert_nvfp4.
+        if (
+            not is_fp8_enabled(self.transformer_config_kwargs.get("fp8", False))
+            and not self.expert_nvfp4
+            and (self.fp8_exclude_modules or self.num_layers_at_start_in_bf16 > 0 or self.num_layers_at_end_in_bf16 > 0)
+        ):
+            raise ValueError(
+                "FP8 disabled but one or more of these quantization config is requested: exclude modules, num start/end layers to keep at BF16. "
+            )
+        if self.num_layers_at_start_in_bf16 < 0 or self.num_layers_at_end_in_bf16 < 0:
+            raise ValueError("num_layers_at_start_in_bf16 and num_layers_at_end_in_bf16 must be >= 0")
+        if self.num_layers_at_start_in_bf16 > 0 or self.num_layers_at_end_in_bf16 > 0:
+            self.transformer_config_kwargs.setdefault("first_last_layers_bf16", True)
+            self.transformer_config_kwargs.setdefault("num_layers_at_start_in_bf16", self.num_layers_at_start_in_bf16)
+            self.transformer_config_kwargs.setdefault("num_layers_at_end_in_bf16", self.num_layers_at_end_in_bf16)
+        if self.fp8_exclude_modules and self.te_precision_config_file:
+            raise ValueError(
+                "fp8_exclude_modules and te_precision_config_file both set per-module precision; "
+                "Please only use one of the two."
+            )
+        if self.pipeline_model_parallel_size > 1:
+            reject_stage_local_layer_patterns(self.fp8_exclude_modules or [], "fp8_exclude_modules")
         for k, v in DEFAULT_TRANSFORMER_CONFIG_KWARGS.items():
             self.transformer_config_kwargs.setdefault(k, copy.deepcopy(v))
         if self.optimizer_config_kwargs is None:
@@ -732,14 +1020,39 @@ class MegatronConfig(BaseConfig):
         for k, v in DEFAULT_MEGATRON_OPTIMIZER_KWARGS.items():
             self.optimizer_config_kwargs.setdefault(k, copy.deepcopy(v))
 
-    def empty_cuda_cache_after_backward(self) -> bool:
+    def empty_cuda_cache_after_backward(self, expandable_segments: bool = False) -> bool:
         """Whether to empty the CUDA cache after the forward/backward pass (resolves ``empty_cuda_cache=None``)."""
         if self.empty_cuda_cache is not None:
             return self.empty_cuda_cache
+        if expandable_segments:
+            return False
         optimizer_on_cpu = bool(self.optimizer_config_kwargs.get("optimizer_cpu_offload")) and (
             float(self.optimizer_config_kwargs.get("optimizer_offload_fraction") or 0.0) >= 1.0
         )
         return not optimizer_on_cpu
+
+    def empty_cuda_cache_after_forward(self, expandable_segments: bool = False) -> bool:
+        """Whether to empty the CUDA cache after a forward-only pass (resolves ``empty_cuda_cache=None``)."""
+        if self.empty_cuda_cache is not None:
+            return self.empty_cuda_cache
+        return not expandable_segments
+
+    def check_expert_grid(self, world_size: int, prefix: str) -> None:
+        """Raise unless Megatron's expert grid (pp * ep * etp) divides ``world_size``, as Megatron requires at
+        startup even for a dense model. ``prefix`` is where this config sits, for the error message."""
+        pp, ep = self.pipeline_model_parallel_size, self.expert_model_parallel_size
+        # Megatron's own fallback: an unset expert_tensor_parallel_size is the tensor parallel size.
+        etp = (
+            self.tensor_model_parallel_size
+            if self.expert_tensor_parallel_size is None
+            else self.expert_tensor_parallel_size
+        )
+        if world_size % (pp * ep * etp):
+            raise ValueError(
+                f"world_size {world_size} should be divisible by Megatron's expert grid (pp * ep * etp) {pp * ep * etp}. "
+                f"{prefix}.expert_model_parallel_size and expert_tensor_parallel_size lay it out, and Megatron builds "
+                "it even for a dense model, where expert_model_parallel_size=1 works."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -923,12 +1236,12 @@ class CISPOConfig(BaseConfig):
 
     cispo_eps_clip_low: float = 1.0
     """Offset for lower bound of importance sampling ratio clipping (as opposed to PPO token update clipping).
-    
+
     The lower bound used is ``1-cispo_eps_clip_low``. The default lower bound is 0 following the ScaleRL recipe: https://arxiv.org/abs/2510.13786
     """
     cispo_eps_clip_high: float = 4.0
     """Offset for upper bound of importance sampling ratio clipping (as opposed to PPO token update clipping).
-    
+
     The upper bound used is ``1+cispo_eps_clip_high``. The default upper bound is 5 following the ScaleRL recipe: https://arxiv.org/abs/2510.13786
     """
     cispo_anchor: str = "old"
@@ -1016,15 +1329,16 @@ class AlgorithmConfig(BaseConfig):
     temperature: Optional[float] = None
     """Temperature for scaling logits in policy loss computation.
     If ``None``, will be set to the temperature provided by ``generator.sampling_params.temperature`` during config validation.
-    
+
     NOTE: When using HTTP endpoints directly, make sure to set this value to the temperature used during generation
     """
     advantage_batch_normalize: bool = False
     """Normalize advantages by the (global) training-batch mean and standard deviation."""
     value_head_prefix: str = "value_head"
     """Name used to identify the value head in the critic model."""
-    policy_loss_type: str = "regular"
-    """Type of policy loss to use, or custom via ``PolicyLossRegistry``:
+    policy_loss_type: str = "dppo"
+    """Policy loss, defaulting to ``"dppo"``; register a custom one via ``PolicyLossRegistry``.
+    Available losses:
 
     - ``"regular"``: vanilla PPO loss with token-level importance sampling.
     - ``"dual_clip"``: dual-clip PPO loss (https://arxiv.org/pdf/1912.09729).
@@ -1045,9 +1359,12 @@ class AlgorithmConfig(BaseConfig):
     - ``"dppo"``: DPPO, from Rethinking the Trust Region in LLM Reinforcement Learning
       (https://arxiv.org/pdf/2602.04879). Uses rollout logprobs and absolute probability
       divergences rather than probability ratios, improving on PPO clipping behavior.
+    - ``"reinforce"``: plain policy gradient ``-A log π`` with no importance ratio, the objective
+      score centering builds on (https://arxiv.org/abs/2609.20807).
     """
-    loss_reduction: str = "token_mean"
-    """Type of loss reduction to use, applied per mini-batch by rescaling advantages:
+    loss_reduction: str = "prompt_mean"
+    """Loss reduction defaults to ``"prompt_mean"`` and rescales advantages per mini-batch.
+    Available modes:
 
     - ``"token_mean"``: average loss over all valid tokens in the batch, as in DAPO
       (https://dapo-sia.github.io/).
@@ -1062,9 +1379,10 @@ class AlgorithmConfig(BaseConfig):
       tokens its responses contain.
     - ``"token_mean_legacy"``: also accepted, retaining the previous ``"token_mean"`` behavior.
     """
-    grpo_norm_by_std: bool = True
-    """Normalize advantages by the standard deviation in GRPO.
-    Set to False for Dr. GRPO (https://arxiv.org/abs/2503.20783)."""
+    grpo_norm_by_std: bool = False
+    """Normalize advantages by the per-prompt reward standard deviation in GRPO.
+    ``False`` (the default) follows Dr. GRPO (https://arxiv.org/abs/2503.20783); set ``True`` for
+    the original GRPO normalization."""
     zero_variance_filter: bool = False
     """Loss-mask prompts with zero-variance rewards. Only applicable when rewards are response-level."""
     zero_variance_filter_tol: float = 1e-6
@@ -1092,6 +1410,24 @@ class AlgorithmConfig(BaseConfig):
     enable_sample_support_replay: bool = False
     """Renormalize policy logprobs over the sampler's recorded bounded support. Requires
     ``generator.inference_engine.enable_return_sample_support_set`` to capture it."""
+    enable_score_centering: Optional[bool] = None
+    """Score centering (https://arxiv.org/abs/2609.20807): subtract each token's expected weighted
+    score under the sampler, cancelling the drift a training-inference mismatch adds to the policy
+    gradient.
+
+    The expectation runs over the recorded support with the sampler's processed logprobs, which is
+    exact under top-k/top-p sampling, and weights every member with the loss's own weight on the
+    sampled token. That weight must be relative to the sampler, so this requires
+    ``enable_sample_support_replay`` and a loss with no ratio or a rollout-anchored one:
+    ``"reinforce"`` (``f = 1``), ``"rollout_is"`` (its band), ``"cispo"`` with
+    ``cispo_anchor="rollout"`` (its clamp) or ``"dppo"`` (its trust region). Incompatible with
+    ``off_policy_correction.tis_ratio_type`` and the token-mask IS thresholds, which weight only the
+    sampled token by ``π_old / π_rollout``; sequence and outlier masks apply to both terms but are
+    approximate, because each depends on the sampled token's own ratio.
+
+    ``None`` (the default) resolves at config construction: ``True`` when
+    ``enable_sample_support_replay`` is on and the loss and off-policy correction settings above
+    allow it, otherwise ``False``. ``True`` raises if they do not."""
     sapo: SAPOConfig = field(default_factory=SAPOConfig)
     """Only used when ``policy_loss_type="sapo"``."""
     value_clip: float = 0.2
@@ -1126,10 +1462,23 @@ class FullyAsyncConfig(BaseConfig):
     """Indicates whether fully async training is enabled"""
     max_staleness_steps: int = 4
     """Maximum off-policy steps allowed. If a trajectory group is scheduled at step *i* and trained at step *j*,
-    then ``j - i <= max_staleness_steps``. Larger values increase throughput but also off-policy-ness."""
+    then ``j - i <= max_staleness_steps``. Larger values increase throughput but also off-policy-ness.
+
+    The colocated partial-rollout trainer also uses this field for admission. At most
+    ``max(num_parallel_generation_workers, policy_mini_batch_size * (max_staleness_steps + 1))`` groups
+    are not yet trained on. When ``policy_mini_batch_size * (max_staleness_steps + 1)`` is at most
+    ``num_parallel_generation_workers`` (always true for ``0``), a finished group holds its slot until
+    the step that trains on it. When it is larger, a finished group frees its slot at once. That trainer
+    sets no limit on the number of policy versions that generate one trajectory, so it does not guarantee
+    ``j - i <= max_staleness_steps``."""
     num_parallel_generation_workers: int = 768
     """Number of generation workers to spawn. Should be >= ``policy_mini_batch_size`` and
-    <= ``policy_mini_batch_size * (max_staleness_steps + 1)``."""
+    <= ``policy_mini_batch_size * (max_staleness_steps + 1)``.
+
+    For the colocated partial-rollout trainer, this is the number of groups in flight. It must be
+    >= ``policy_mini_batch_size``, and the upper bound does not apply: each step trains on the first
+    ``policy_mini_batch_size`` groups to finish, and the rest stay paused through training and resume
+    under the next policy version."""
     sample_full_batch: bool = False
     """Requires ``zero_variance_filter=True``. Drop zero-variance groups and keep pulling until the
     mini-batch is full of non-zero-variance groups (async-native DAPO ``dynamic_sampling="filter"``).
@@ -1140,6 +1489,11 @@ class FullyAsyncConfig(BaseConfig):
     """Whether or not to clear the KV cache on weight sync. Defaults to False.
     If False, we reuse KV cache from stale policies during generation
     (avoids recomputation at the cost of using slightly stale KV cache).
+
+    The colocated partial-rollout trainer keeps the in-flight requests paused in the inference engines
+    during training. With ``False``, it copies the KV cache to host memory for the training phase and
+    restores it, so the host needs memory for the KV pools of all inference engines. With ``True``, it
+    discards the KV cache, and the inference engines prefill the paused requests again.
     """
 
     # --- Trainer simulation (no real trainer components) ---
@@ -1161,6 +1515,10 @@ class FullyAsyncConfig(BaseConfig):
     simulate_weight_sync_seconds: float = 0.0
     """Wall-clock seconds generation stays paused to stand in for the (skipped) weight broadcast.
     0.0 = pause then immediately resume."""
+
+    overlap_model_startup: bool = True
+    """Start training models while managed inference servers warm up on separate GPUs.
+    Disable for custom trainer factories that own model initialization or use a custom optimizer schedule."""
 
 
 # ---------------------------------------------------------------------------
@@ -1239,13 +1597,13 @@ class DeltaWeightSyncConfig(BaseConfig):
 
     publish_num_workers: Optional[int] = None
     """Number of trainer-side worker threads used to compute and compress delta payloads.
-    If unset, the publisher uses ``min(8, os.cpu_count())``."""
+    If unset, the publisher uses ``min(32, os.cpu_count())``."""
 
     checkpoint_load_format: Literal["vllm_multi_thread_safetensors", "vllm_fastsafetensors"] = (
         "vllm_multi_thread_safetensors"
     )
     """Receiver reload iterator for the prepared local checkpoint.
-    
+
     `vllm_multi_thread_safetensors` loads safetensor files from disk to CPU storage with N parallel workers using vLLM's native safetensors iterator. Tensors are then loaded onto GPU memory iterately.
 
     `vllm_fastsafetensors` loads tensors from safetensor files on disk directly into GPU memory in a highly parallelized way.
@@ -1299,7 +1657,29 @@ class InferenceEngineConfig(BaseConfig):
     ``skyrl/backends/skyrl_train/weight_sync/fp8/models/README.md``). The vLLM engine settings
     this needs (``quantization``, ``load_format="dummy"``, and the matching
     ``hf_overrides.quantization_config`` with per-model ignored layers) are applied
-    automatically; the first weight sync supplies real weights before any generation."""
+    automatically, and a user-supplied ``quantization_config`` is rejected; the first weight sync
+    supplies real weights before any generation.
+
+    Which modules are FP8 is the model spec's policy, minus ``fp8_weight_sync_exclude_modules``.
+    This is configured independently of the trainer's FP8 settings."""
+    fp8_weight_sync_exclude_modules: Optional[List[str]] = None
+    """HF module-name globs to keep in ``model_dtype`` on the FP8 rollout, on top of the model spec.
+
+    Patterns use ``fnmatch`` syntax and match the names of the tensors synced as FP8, as the HF
+    checkpoint names them, without the ``.weight`` suffix, e.g.
+    ``model.language_model.layers.3.self_attn.q_proj``. Routed experts are their exported tensors:
+    Qwen3.5's stacked ``<layer>.mlp.experts.gate_up_proj`` / ``down_proj``, GLM-5's per-expert
+    ``<layer>.mlp.experts.<n>.gate_proj``, ... Examples:
+    ``["*.layers.0.*", "*.layers.39.*"]`` (first and last layer of a 40-layer model),
+    ``["*.mlp.shared_expert.*"]``, ``["*.layers.3.mlp.experts.*"]``.
+
+    SkyRL uses this for both the vLLM engine initialization and weight sync, so the two steps are always
+    in sync. Patterns are matched only against tensors the model spec syncs as FP8; a pattern that
+    matches none of them is an error. A layer's routed experts run at one precision in vLLM, so
+    excluding only some of them is an error too. Modules vLLM fuses into one must be excluded
+    together (for Qwen3.5: ``q_proj``/``k_proj``/``v_proj``, ``gate_proj``/``up_proj``,
+    ``in_proj_qkv``/``in_proj_z``), or vLLM fails at engine init.
+    Requires ``fp8_weight_sync_mode``."""
     run_engines_locally: bool = True
     """Launch inference servers during the training run in the current Ray cluster.
     When ``False``, point SkyRL at an external HTTP/vLLM deployment via ``external_proxy_url`` and/or
@@ -1348,6 +1728,15 @@ class InferenceEngineConfig(BaseConfig):
     Used together with ``trainer.policy.megatron_config.moe_enable_routing_replay``."""
     enable_return_sample_support_set: bool = False
     """Return the bounded sampler support used to renormalize rollout logprobs."""
+    candidate_top_k: Optional[int] = None
+    """Capture each response position's top ``candidate_top_k`` tokens instead of the sampler's support.
+    Requires a width greater than 1 and an untruncated sampler (``sampling_params.top_k=-1``, ``top_p=1.0``,
+    ``min_p=0.0``). Rows are the plain top-k, so the sampled token may be outside its row. Member logprobs are
+    the sampler's processed ones, which are the policy's own at temperature 1. ``None`` records the sampler's
+    own support, bounded by ``sampling_params.top_k``, for sample-support replay."""
+    enable_return_sample_support_logprobs: bool = False
+    """Also return each captured member's sampler logprob. Requires ``enable_return_sample_support_set``.
+    Score centering turns it on regardless."""
     max_num_batched_tokens: int = 8192
     """vLLM continuous-batching parameter: maximum number of tokens to pack into a batch."""
     enforce_eager: bool = False
@@ -1387,7 +1776,7 @@ class InferenceEngineConfig(BaseConfig):
     ``/chat/completions`` requests instead of the model path. If ``None``, the model path is used."""
     distributed_executor_backend: str = "ray"
     """Distributed executor backend for vLLM. Set to ``"ray"`` to use the Ray backend
-    or ``"mp"`` to use the multiprocessing backend (single-node serving only). Per-engine 
+    or ``"mp"`` to use the multiprocessing backend (single-node serving only). Per-engine
     placement groups are created when ``"mp"`` is used."""
     language_model_only: bool = False
     """When True, pass ``language_model_only=True`` to the vLLM engine so that
@@ -1539,7 +1928,21 @@ class MTPConfig(BaseConfig):
     checkpoints (Qwen3.5/Qwen3-Next/DeepSeek-V3) reuse the one head autoregressively at depths > 1;
     expect acceptance to decay with depth (the head is trained at depth 1)."""
     loss_weight: float = 0.1
-    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``."""
+    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean over
+    the whole mini-batch. See ``MegatronConfig.mtp_loss_weight``."""
+    loss_type: str = MTPLossType.HARD_LABEL.value
+    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``."""
+    lr: Optional[float] = None
+    """Peak learning rate of the MTP heads, in their own Megatron optimizer parameter group; ``None`` uses the
+    policy's ``optimizer_config.lr``. The group follows the policy's schedule, with ``min_lr`` at the policy's
+    ``min_lr / lr`` ratio. At an RL lr such as 1e-6 a pretrained head barely moves (Adam moves each weight by
+    about the lr per step), so a head that should track the policy usually needs a larger one."""
+
+    def __post_init__(self) -> None:
+        if self.loss_type not in MTP_LOSS_TYPES:
+            raise ValueError(f"trainer.mtp.loss_type must be one of {MTP_LOSS_TYPES}, got {self.loss_type!r}.")
+        if self.lr is not None and self.lr <= 0:
+            raise ValueError(f"trainer.mtp.lr must be > 0, got {self.lr}")
 
 
 # ---------------------------------------------------------------------------
@@ -1613,6 +2016,9 @@ class TrainerConfig(BaseConfig):
     """Path for exported artifacts (HF models, debug dumps, etc.).
     For sharded multi-node HF exports with ``policy.megatron_config.hf_export_config.distributed_save=True``, this must
     be a shared filesystem path visible to all Megatron ranks."""
+    hf_export_dtype: Optional[HFExportDtype] = None
+    """Dtype of the floating-point weights in HuggingFace exports (policy and critic); ``config.json`` records it too.
+    ``None`` keeps the dtype used in training: fp32 for FSDP full fine-tuning, bf16 for Megatron."""
     bf16: bool = True
     """Load models in bf16. FSDP: the ref model and a LoRA policy's frozen base (the adapters stay fp32).
     Megatron: the policy and ref models, including LoRA adapters. ``False`` uses fp32."""
@@ -1656,8 +2062,8 @@ class TrainerConfig(BaseConfig):
     """Micro batch size during the forward pass, i.e. log probability or value computation.
     Common to both policy and critic. Each mini batch is split into micro batches of this size."""
     max_tokens_per_microbatch: int = -1
-    """Maximum number of tokens per microbatch for both forward and training steps. When > 0, microbatches 
-    are formed by bin-packing samples based on their token counts (from attention_mask) instead of using a 
+    """Maximum number of tokens per microbatch for both forward and training steps. When > 0, microbatches
+    are formed by bin-packing samples based on their token counts (from attention_mask) instead of using a
     fixed sample count, and micro_train_batch_size_per_gpu / micro_forward_batch_size_per_gpu are ignored.
     -1 means disabled (use sample-based micro_train_batch_size_per_gpu / micro_forward_batch_size_per_gpu).
     Applies to both forward and training micro-batching.
@@ -1666,6 +2072,18 @@ class TrainerConfig(BaseConfig):
     longer than ``max_tokens_per_microbatch`` is placed alone in its own microbatch that exceeds the
     cap (no error, no truncation). The true peak microbatch size is therefore
     ``max(max_tokens_per_microbatch, longest_sequence_in_batch)``."""
+    balance_dp_tokens: bool = False
+    """Balance tokens across data-parallel ranks.
+
+    When False (the default), the behavior is the same as before this option existed. A batch is
+    cut into ``dp_size`` chunks with the same number of samples, in batch order. Samples of one
+    prompt have similar lengths and are next to each other, so some ranks get many more tokens
+    than others. The lighter ranks then wait for the busiest rank in every collective.
+
+    When True, the driver deals the samples of each batch (or mini-batch) to the ranks by length.
+    Every rank still gets the same number of samples, and the ranks get similar numbers of tokens.
+    Each rank forms its micro-batches as before, so this option does not depend on
+    ``max_tokens_per_microbatch``. Outputs keep the batch order."""
     recompute_old_logprobs_per_minibatch: bool = True
     """When True, recomputes policy/ref model logprobs (and critic values) per mini-batch using
     the same mini-batch + DP partition as the training step. When False, a single full-batch forward is run.
@@ -1698,6 +2116,13 @@ class TrainerConfig(BaseConfig):
     See https://docs.skyrl.ai/docs/checkpointing-logging/logging"""
     enable_ray_gpu_monitor: bool = True
     """Enable background Ray GPU/RAM metrics collection and logging to wandb."""
+    log_mfu: bool = True
+    """Log model FLOPs utilization (MFU) metrics for policy training each step.
+
+    Logs ``trainer/mfu``, ``trainer/mfu_e2e``, ``trainer/model_tflops_per_gpu``,
+    ``trainer/flops_per_token`` and, under full activation recompute, ``trainer/hfu_est``. Megatron
+    only; not logged for LoRA or with active MTP heads, and the utilization ratios are not logged for
+    FP8 training or on GPUs without a known peak."""
     tags: Optional[List[str]] = None
     """Optional list of tags to apply to the W&B run. Has no effect on other backends."""
     dump_data_batch: bool = False
@@ -1739,11 +2164,16 @@ class TrainerConfig(BaseConfig):
     fused_lm_head_logprob: bool = False
     """Megatron only. Fuse the LM-head projection into log-prob / entropy
     computation so the full ``[B, S, vocab//TP]`` logits tensor is never
-    materialized. Uses ``logprobs_chunk_size`` to bound peak memory."""
+    materialized. Metric-only entropy and ``use_entropy_loss`` share the same
+    projection. Uses ``logprobs_chunk_size`` to bound peak memory."""
     fused_lm_head_logprob_backend: str = "torch"
-    """Fused LM-head backend: ``"torch"`` (default) or ``"triton"``.
-    The Triton backend requires CUDA + triton and falls back to ``"torch"``
-    when unavailable. Ignored unless ``fused_lm_head_logprob`` is true."""
+    """Fused LM-head backend: ``"torch"``, ``"triton"``, or
+    ``"triton_block_sparse"``. The block-sparse backend preserves token order
+    and skips wholly inactive loss-mask row tiles for SFT or RL. It can regress
+    near a fully active mask; select it only after benchmarking representative
+    masks and sharding. Sample-support replay is not supported. Triton backends
+    require CUDA + triton and fall back to ``"torch"`` when unavailable.
+    Ignored unless ``fused_lm_head_logprob`` is true."""
 
     grafana_annotations: GrafanaAnnotationsConfig = field(default_factory=GrafanaAnnotationsConfig)
     """Optional Grafana run annotation publishing, disabled by default."""
@@ -1768,6 +2198,8 @@ class TrainerConfig(BaseConfig):
                 "`trainer.policy.megatron_config.lora_config.merge_lora=False` so weight "
                 "sync preserves the inference engine's INT4 base weights."
             )
+
+        validate_hf_export_dtype(self.hf_export_dtype)
 
         if self.logprobs_chunk_size is not None and (
             not isinstance(self.logprobs_chunk_size, int) or self.logprobs_chunk_size <= 0
@@ -1797,11 +2229,16 @@ class TrainerConfig(BaseConfig):
                 "adapter on output_layer; remove output_layer from trainer.policy.model.lora.target_modules "
                 "or disable fused_lm_head_logprob."
             )
-        if self.fused_lm_head_logprob_backend not in ("torch", "triton"):
+        if self.fused_lm_head_logprob_backend not in FUSED_LM_HEAD_BACKENDS:
             raise ValueError(
-                "fused_lm_head_logprob_backend must be 'torch' or 'triton', "
+                f"fused_lm_head_logprob_backend must be one of {FUSED_LM_HEAD_BACKENDS}, "
                 f"got {self.fused_lm_head_logprob_backend!r}."
             )
+        if (
+            self.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+            and not self.fused_lm_head_logprob
+        ):
+            raise ValueError("fused_lm_head_logprob_backend='triton_block_sparse' requires fused_lm_head_logprob=True.")
         if self.vocab_entropy_chunk_size is not None and (
             isinstance(self.vocab_entropy_chunk_size, bool)
             or not isinstance(self.vocab_entropy_chunk_size, int)
@@ -1973,6 +2410,34 @@ def build_nested_dataclass(datacls: Type[T], d: dict) -> T:
 # ---------------------------------------------------------------------------
 
 
+def _score_centering_incompatibility(algorithm: AlgorithmConfig) -> Optional[str]:
+    """Why score centering cannot run with ``algorithm``, or ``None`` if it can."""
+    if not algorithm.enable_sample_support_replay:
+        return "trainer.algorithm.enable_score_centering requires enable_sample_support_replay"
+    from skyrl.backends.skyrl_train.utils.ppo_utils import score_centering_weight
+
+    try:
+        # Raises for a loss whose weight is not relative to the sampler.
+        score_centering_weight(algorithm.policy_loss_type, algorithm)
+    except ValueError as e:
+        return str(e)
+    off_policy = algorithm.off_policy_correction
+    # The deprecated use_tis becomes tis_ratio_type="token" only later, in validate_cfg.
+    if off_policy.tis_ratio_type is not None or algorithm.use_tis:
+        return (
+            "score centering does not compose with off_policy_correction.tis_ratio_type (or the deprecated "
+            "use_tis), which weights only the sampled token by pi_old / pi_rollout; the loss's own weight is "
+            "the importance correction (rollout_is's band, or cispo's clamp with cispo_anchor='rollout' for TIS)"
+        )
+    if off_policy.token_mask_is_threshold_low is not None or off_policy.token_mask_is_threshold_high is not None:
+        return (
+            "score centering does not compose with the token_mask_is_threshold_* masks, which drop "
+            "sampled tokens by pi_old / pi_rollout; rollout_is's eps_clip band is the masked "
+            "importance weight that score centering applies to every support member"
+        )
+    return None
+
+
 @dataclass
 class SkyRLTrainConfig(BaseConfig):
     """Root configuration object for SkyRL training with the ``fsdp`` and ``megatron`` backends.
@@ -2014,13 +2479,48 @@ class SkyRLTrainConfig(BaseConfig):
                     "use_conversation_multi_turn=False appends a synthetic loss-active EOS without captured support"
                 )
 
+        algorithm = self.trainer.algorithm
+        if algorithm.enable_score_centering is not False:
+            reason = _score_centering_incompatibility(algorithm)
+            if algorithm.enable_score_centering and reason is not None:
+                raise ValueError(reason)
+            algorithm.enable_score_centering = reason is None
+
+        if (
+            self.generator.inference_engine.enable_return_sample_support_logprobs
+            and not self.generator.inference_engine.enable_return_sample_support_set
+        ):
+            raise ValueError(
+                "generator.inference_engine.enable_return_sample_support_logprobs requires "
+                "enable_return_sample_support_set"
+            )
+
         # Eval requests opt out of capture and do not use these constraints.
         if self.generator.inference_engine.enable_return_sample_support_set:
             sampling_params = self.generator.sampling_params
             if sampling_params.temperature <= 0:
                 raise ValueError("sample-support capture requires generator.sampling_params.temperature > 0")
-            if sampling_params.top_k <= 1:
+            # An explicit candidate_top_k sets the width; otherwise the support is the sampler's own.
+            candidate_top_k = self.generator.inference_engine.candidate_top_k
+            if sampling_params.top_k <= 1 and candidate_top_k is None:
                 raise ValueError("sample-support capture requires generator.sampling_params.top_k > 1")
+            if candidate_top_k is not None and candidate_top_k <= 1:
+                raise ValueError(
+                    f"generator.inference_engine.candidate_top_k must be greater than 1, got {candidate_top_k}"
+                )
+            if candidate_top_k is not None and self.trainer.algorithm.enable_sample_support_replay:
+                raise ValueError(
+                    "sample-support replay renormalizes over the sampler's own support; unset candidate_top_k"
+                )
+            # A truncated sampler would mask candidates to -inf and renormalize the rest, so the rows would no
+            # longer be the policy's top-k.
+            if candidate_top_k is not None and (
+                sampling_params.top_k > 0 or sampling_params.top_p < 1.0 or sampling_params.min_p > 0.0
+            ):
+                raise ValueError(
+                    "generator.inference_engine.candidate_top_k needs an untruncated sampler: set "
+                    "generator.sampling_params.top_k=-1, top_p=1.0 and min_p=0.0"
+                )
             if sampling_params.repetition_penalty != 1.0:
                 raise ValueError("sample-support capture requires repetition_penalty=1.0")
             if sampling_params.additional_kwargs:

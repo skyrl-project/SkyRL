@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from skycap.client import FinishResult
 from skycap.env_vars import (
     SKYCAP_EXPOSURE_STOP_GRACE,
     SKYCAP_START_EXPOSURE_TIMEOUT,
@@ -51,6 +52,7 @@ def build_backend(
     tokenizer: str | None = None,
     renderer: TokenRenderer | None = None,
     renderer_pool_size: int = 8,
+    processor_kwargs: Mapping[str, Any] | None = None,
     engine: VLLMEngine | None = None,
     model: str | None = None,
     max_model_len: int | None = None,
@@ -58,11 +60,13 @@ def build_backend(
     sampling_mask: bool = False,
     logprobs_mode: str = "processed_logprobs",
     use_raw_content: bool = False,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
 ) -> Backend:
     """What ``skycap serve`` and ``CaptureService`` run, from the options they share.
 
     Token mode renders with ``tokenizer`` through ``renderers``, or with ``renderer`` when one is given
-    (e.g. a test's). ``engine`` is the engine's wire, vLLM's by default.
+    (e.g. a test's). ``processor_kwargs`` configure a multimodal model's image processor, and must be the
+    engine's ``mm_processor_kwargs`` (``RenderersRenderer``). ``engine`` is the engine's wire, vLLM's by default.
     """
     if mode == "text":
         return TextBackend(upstream_url, api_key=api_key)
@@ -75,7 +79,16 @@ def build_backend(
     if renderer is None:
         from skycap.tokens.renderer import RenderersRenderer
 
-        renderer = RenderersRenderer(tokenizer, size=renderer_pool_size)
+        if processor_kwargs is not None and not isinstance(processor_kwargs, Mapping):
+            raise ValueError(
+                f"processor_kwargs must be a mapping (a JSON object), got {type(processor_kwargs).__name__}"
+            )
+        renderer = RenderersRenderer(
+            tokenizer,
+            size=renderer_pool_size,
+            processor_kwargs=processor_kwargs,
+            chat_template_kwargs=chat_template_kwargs,
+        )
     return TokensBackend(
         upstream_url,
         renderer,
@@ -114,6 +127,7 @@ class CaptureService:
         tokenizer: str | None = None,
         renderer: TokenRenderer | None = None,
         renderer_pool_size: int = 8,
+        processor_kwargs: Mapping[str, Any] | None = None,
         engine: VLLMEngine | None = None,
         model: str | None = None,
         max_model_len: int | None = None,
@@ -121,6 +135,7 @@ class CaptureService:
         sampling_mask: bool = False,
         logprobs_mode: str = "processed_logprobs",
         use_raw_content: bool = False,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
         record_dir: str | None = None,
         record_mirror: str | RecordMirror | None = None,
         record_mirror_config: Mapping[str, Any] | None = None,
@@ -140,6 +155,7 @@ class CaptureService:
             tokenizer=tokenizer,
             renderer=renderer,
             renderer_pool_size=renderer_pool_size,
+            processor_kwargs=processor_kwargs,
             engine=engine,
             model=model,
             max_model_len=max_model_len,
@@ -147,6 +163,7 @@ class CaptureService:
             sampling_mask=sampling_mask,
             logprobs_mode=logprobs_mode,
             use_raw_content=use_raw_content,
+            chat_template_kwargs=chat_template_kwargs,
         )
         self.server = CaptureServer(
             backend,
@@ -214,6 +231,26 @@ class CaptureService:
             return False
         self._thread = None
         return True
+
+    def finish(
+        self,
+        trajectory_id: str,
+        annotations: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        *,
+        paths: str = "all",
+    ) -> FinishResult:
+        """Finish a trajectory from this process, as ``POST /trajectories/{id}/finish`` would.
+
+        Runs on the server's loop, so any thread may call it. Returns once the trajectory is
+        ended and written; raises ``CaptureError`` as the route answers errors.
+        """
+        if self._loop is None:
+            raise RuntimeError("skycap is not running")
+        future = asyncio.run_coroutine_threadsafe(
+            self.server.finish_trajectory(trajectory_id, annotations, paths=paths), self._loop
+        )
+        return future.result(timeout)
 
     def _run(self) -> None:
         try:

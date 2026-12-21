@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
@@ -85,7 +86,7 @@ from skyrl.backends.skyrl_train.inference_servers.generate_wire import (
     load_packed_body,
 )
 from skyrl.backends.skyrl_train.utils.routed_experts import RoutedExpertIndices
-from skyrl.backends.skyrl_train.utils.sample_support import SampleSupport
+from skyrl.backends.skyrl_train.utils.sample_support import CompactSampleSupport
 from skyrl.backends.utils import convert_vllm_prompt_logprobs
 from skyrl.env_vars import (
     SKYRL_GENERATE_CONCURRENCY_PER_ENGINE,
@@ -261,7 +262,7 @@ class RemoteGenerateResult:
     response_logprobs: Optional[List[float]]
     stop_reason: str
     routed_experts: Optional[RoutedExpertIndices]
-    sample_support: Optional[SampleSupport]
+    sample_support: Optional[CompactSampleSupport]
 
 
 @dataclass
@@ -316,10 +317,14 @@ class RemoteGenerateClient:
     ) -> Any:
         """POST JSON with retries, optionally splicing packed arrays before parsing."""
         session = await self._get_session()
+        # Encode once, with orjson: a long-context request is ~100k+ token ids, which stdlib json (aiohttp's
+        # json=) encodes ~6x slower (~7 ms vs ~1.2 ms at 155k tokens), all on the client's single event loop.
+        data = orjson.dumps(json, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
+        headers = {"Content-Type": "application/json", **(headers or {})}
         last_exc: Optional[Exception] = None
         for attempt in range(_DATA_PLANE_RETRIES):
             try:
-                async with session.post(url, json=json, headers=headers) as resp:
+                async with session.post(url, data=data, headers=headers) as resp:
                     try:
                         raw = await resp.read()
                         body = load_packed_body(raw) if packed_side_channels else orjson.loads(raw)
@@ -364,10 +369,20 @@ class RemoteGenerateClient:
         return_routed_experts: bool = False,
         routed_experts_prompt_start: Optional[int] = None,
         return_sample_support: bool = False,
+        return_sample_support_logprobs: bool = False,
+        candidate_top_k: Optional[int] = None,
         mm_features: Optional[MultiModalFeatures] = None,
         cache_salt: Optional[str] = None,
     ) -> RemoteGenerateResult:
-        """Generate one raw-token completion with optional per-token replay metadata."""
+        """Generate one raw-token completion with optional per-token replay metadata.
+
+        ``return_sample_support_logprobs`` also returns each support member's sampler logprob.
+        ``candidate_top_k`` captures the plain top ``candidate_top_k`` instead of the sampler's own support.
+        """
+        if return_sample_support_logprobs and not return_sample_support:
+            raise ValueError("return_sample_support_logprobs requires return_sample_support=True")
+        if candidate_top_k is not None and not return_sample_support:
+            raise ValueError("candidate_top_k requires return_sample_support=True")
         if routed_experts_prompt_start is not None:
             if not return_routed_experts:
                 raise ValueError("routed_experts_prompt_start requires return_routed_experts=True")
@@ -390,6 +405,10 @@ class RemoteGenerateClient:
         }
         if return_sample_support:
             payload["return_sample_support"] = True
+        if return_sample_support_logprobs:
+            payload["return_sample_support_logprobs"] = True
+        if candidate_top_k is not None:
+            payload["candidate_top_k"] = candidate_top_k
         if mm_features:
             payload["features"] = mm_features
         # `cache_salt` is a top-level request field (forwarded to vLLM's TokensPrompt), not a sampling
@@ -428,7 +447,12 @@ class RemoteGenerateClient:
             packed_sample_support = choice.get(PackedField.ROLLOUT_SAMPLE_SUPPORT)
             if not isinstance(packed_sample_support, dict):
                 raise ValueError("/skyrl/v1/generate must return packed rollout_sample_support")
-            sample_support = decode_packed_sample_support(packed_sample_support)
+            packed_logprobs = None
+            if return_sample_support_logprobs:
+                packed_logprobs = choice.get(PackedField.ROLLOUT_SAMPLE_SUPPORT_LOGPROBS)
+                if not isinstance(packed_logprobs, dict):
+                    raise ValueError("/skyrl/v1/generate must return packed rollout_sample_support_logprobs")
+            sample_support = decode_packed_sample_support(packed_sample_support, packed_logprobs)
 
         return RemoteGenerateResult(
             raw_response=response,
@@ -515,6 +539,15 @@ class RemoteInferenceClient(InferenceEngineInterface):
     """Whether the engine may return the sampler's bounded top-k support per generated token.
     Capture is per-request: callers opt a batch in with ``InferenceEngineInput.return_sample_support``."""
 
+    enable_return_sample_support_logprobs: bool = False
+    """Whether captured support also carries each member's sampler logprob (score centering).
+    Requires ``enable_return_sample_support_set``."""
+
+    candidate_top_k: Optional[int] = None
+    """Capture the policy's plain top ``candidate_top_k`` tokens per position instead of the sampler's own
+    support, for an untruncated sampler (``generator.inference_engine.candidate_top_k``). Requires
+    ``enable_return_sample_support_set``."""
+
     uses_lora_weight_sync: bool = False
     """True when the trainer syncs LoRA adapters (rather than full/merged weights). When True,
     `sleep()` is forced to level=1: level=2 discards the base model from VRAM with no CPU backup,
@@ -526,6 +559,11 @@ class RemoteInferenceClient(InferenceEngineInterface):
 
     # Private fields excluded from repr for cleaner output
     _generate_client: Optional[RemoteGenerateClient] = field(default=None, repr=False)
+    # True from `sleep_with_frozen_requests` until `resume`. The inference engines then hold paused
+    # requests, and only `wake_for_weight_sync` and `resume_generation` can wake them.
+    _requests_frozen_asleep: bool = field(default=False, repr=False)
+    # Whether the last `sleep_with_frozen_requests` copied the KV cache to host memory.
+    _frozen_kv_offloaded: bool = field(default=True, repr=False)
     _world_size: Optional[Tuple[int, int]] = field(default=None, repr=False)
     _gen_sem: Optional[asyncio.Semaphore] = field(default=None, repr=False)
     _detok_sem: Optional[asyncio.Semaphore] = field(default=None, repr=False)
@@ -665,6 +703,8 @@ class RemoteInferenceClient(InferenceEngineInterface):
         return_sample_support = self.enable_return_sample_support_set and input_batch.get(
             "return_sample_support", False
         )
+        return_sample_support_logprobs = return_sample_support and self.enable_return_sample_support_logprobs
+        candidate_top_k = self.candidate_top_k if return_sample_support else None
         get_logprobs = sampling_params.get("logprobs") is not None
 
         # Two semaphores decouple the generate and detokenize stages:
@@ -681,33 +721,27 @@ class RemoteInferenceClient(InferenceEngineInterface):
         gen_sem, detok_sem = self._get_semaphores()
         batch_size = len(prompt_token_ids)
 
+        async def _generate_one(idx: int) -> Dict[str, Any]:
+            return await self._generate_single(
+                prompt_token_ids=prompt_token_ids[idx],
+                sampling_params=sampling_params,
+                session_id=session_ids[idx] if session_ids and idx < len(session_ids) else None,
+                mm_features=mm_features[idx] if mm_features and idx < len(mm_features) else None,
+                routed_experts_prompt_start=(
+                    routed_experts_prompt_starts[idx] if routed_experts_prompt_starts is not None else None
+                ),
+                return_sample_support=return_sample_support,
+                return_sample_support_logprobs=return_sample_support_logprobs,
+                candidate_top_k=candidate_top_k,
+                model=model,
+                cache_salt=cache_salt,
+            )
+
         async def _throttled_generate(idx: int) -> Dict[str, Any]:
             if gen_sem is None:
-                return await self._generate_single(
-                    prompt_token_ids=prompt_token_ids[idx],
-                    sampling_params=sampling_params,
-                    session_id=session_ids[idx] if session_ids and idx < len(session_ids) else None,
-                    mm_features=mm_features[idx] if mm_features and idx < len(mm_features) else None,
-                    routed_experts_prompt_start=(
-                        routed_experts_prompt_starts[idx] if routed_experts_prompt_starts is not None else None
-                    ),
-                    return_sample_support=return_sample_support,
-                    model=model,
-                    cache_salt=cache_salt,
-                )
+                return await _generate_one(idx)
             async with gen_sem:
-                return await self._generate_single(
-                    prompt_token_ids=prompt_token_ids[idx],
-                    sampling_params=sampling_params,
-                    session_id=session_ids[idx] if session_ids and idx < len(session_ids) else None,
-                    mm_features=mm_features[idx] if mm_features and idx < len(mm_features) else None,
-                    routed_experts_prompt_start=(
-                        routed_experts_prompt_starts[idx] if routed_experts_prompt_starts is not None else None
-                    ),
-                    return_sample_support=return_sample_support,
-                    model=model,
-                    cache_salt=cache_salt,
-                )
+                return await _generate_one(idx)
 
         async def _throttled_detokenize(token_ids: List[int]) -> str:
             if detok_sem is None:
@@ -744,6 +778,8 @@ class RemoteInferenceClient(InferenceEngineInterface):
         cache_salt: Optional[str] = None,
         routed_experts_prompt_start: Optional[int] = None,
         return_sample_support: bool = False,
+        return_sample_support_logprobs: bool = False,
+        candidate_top_k: Optional[int] = None,
     ) -> Dict[str, Any]:
         result = await self._get_generate_client().generate(
             prompt_token_ids=prompt_token_ids,
@@ -753,6 +789,8 @@ class RemoteInferenceClient(InferenceEngineInterface):
             return_routed_experts=self.enable_return_routed_experts,
             routed_experts_prompt_start=routed_experts_prompt_start,
             return_sample_support=return_sample_support,
+            return_sample_support_logprobs=return_sample_support_logprobs,
+            candidate_top_k=candidate_top_k,
             mm_features=mm_features,
             cache_salt=cache_salt,
         )
@@ -959,6 +997,22 @@ class RemoteInferenceClient(InferenceEngineInterface):
             "prompt_logprobs": result_prompt_logprobs,
             "topk_prompt_logprobs": result_topk_prompt_logprobs,
         }
+
+    async def score_tokens(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """POST a prefill-scoring request to ``/inference/v1/generate`` and return vLLM's response.
+
+        Same router, retries and generate cap as ``sample()``, but the caller owns the body, such as
+        ``sampling_params.prompt_logprob_token_ids``, which the Tinker-shaped ``sample()`` cannot carry.
+        The request is scored by the client's ``model_name`` (see ``_resolve_model``).
+        """
+        body = {**request, "model": self._resolve_model(None, "score_tokens")}
+        url = f"{self.proxy_url}/inference/v1/generate"
+        headers = {"Content-Type": "application/json"}
+        gen_sem, _ = self._get_semaphores()
+        if gen_sem is None:
+            return await self._post(url, json=body, headers=headers)
+        async with gen_sem:
+            return await self._post(url, json=body, headers=headers)
 
     async def chat_completion(
         self,
@@ -1187,7 +1241,8 @@ class RemoteInferenceClient(InferenceEngineInterface):
         session = await self._get_session()
         url = f"{server_url}{endpoint}"
         async with _control_plane_request(session, method, url, json=json, params=params) as resp:
-            body = await _read_json_body(resp) if resp.content_length else None
+            raw_body = await resp.read()
+            body = await _read_json_body(resp) if raw_body else None
             raise_for_status(resp, body)
             return server_url, {"status": resp.status, "body": body}
 
@@ -1244,7 +1299,9 @@ class RemoteInferenceClient(InferenceEngineInterface):
 
     async def resume(self) -> Dict[str, Any]:
         """Resume generation on all backends."""
-        return await self._call_all_servers("/resume")
+        ret = await self._call_all_servers("/resume")
+        self._requests_frozen_asleep = False
+        return ret
 
     async def pause_generation(self, clear_cache: bool = False) -> Dict[str, Any]:
         """Pause using keep mode."""
@@ -1276,11 +1333,10 @@ class RemoteInferenceClient(InferenceEngineInterface):
             )
             level = 1
         # vLLM's /sleep pauses the scheduler (default mode "abort") and, at level >= 1, resets
-        # the prefix cache including running requests. With routed-experts capture enabled
-        # (`enable_return_routed_experts`), vLLM 0.31 only allows that reset after a "keep"
-        # pause, so a plain /sleep fails with "AuxOutput Connector only supports resetting
-        # running requests after pause(mode='keep')". Abort in-flight requests explicitly
-        # first, then sleep in "keep" mode: the same end state for every engine config.
+        # the prefix cache including running requests. vLLM 0.31 rejected that reset with
+        # routed-experts capture (`enable_return_routed_experts`) unless paused in "keep" mode;
+        # vllm#59060 (in 0.32) lifted that. Abort in-flight requests explicitly first, then sleep
+        # in "keep" mode: the same end state for every engine config.
         await self.pause(mode=PauseMode.ABORT, clear_cache=False)
         params: Dict[str, Any] = {"level": str(level), "mode": PauseMode.KEEP.value}
         if tags:
@@ -1298,7 +1354,7 @@ class RemoteInferenceClient(InferenceEngineInterface):
         params = {"tags": tags} if tags else {}
         return await self._call_all_servers("/wake_up", params=params)
 
-    async def sleep_for_weight_sync(self, offload_kv: bool = True) -> Dict[str, Any]:
+    async def sleep_for_weight_sync(self, offload_kv: bool = True, offload_weights: bool = False) -> Dict[str, Any]:
         """Free GPU memory for weight sync while keeping in-flight requests frozen.
 
         Sleeps the allocator via ``/collective_rpc`` without touching the scheduler
@@ -1307,10 +1363,62 @@ class RemoteInferenceClient(InferenceEngineInterface):
         from it; set False to discard it (e.g. when the sync will reset it anyway).
         Pair with :meth:`wake_for_weight_sync`; the caller must KEEP-pause before and
         ``resume`` after.
+
+        The sleep discards the weights by default, because a full-weight sync sends every
+        parameter again. ``offload_weights=True`` copies them to host memory instead, and
+        the wake restores them. Set it when the sync sends LoRA adapters only.
         """
         return await self._call_all_servers(
             "/collective_rpc",
-            {"method": "skyrl_sleep_for_weight_sync", "kwargs": {"offload_kv": offload_kv}},
+            {
+                "method": "skyrl_sleep_for_weight_sync",
+                "kwargs": {"offload_kv": offload_kv, "offload_weights": offload_weights},
+            },
+        )
+
+    @property
+    def requests_frozen_asleep(self) -> bool:
+        """Whether the inference engines sleep with paused requests (see :meth:`sleep_with_frozen_requests`)."""
+        return self._requests_frozen_asleep
+
+    @property
+    def frozen_kv_offloaded(self) -> bool:
+        """Whether the last :meth:`sleep_with_frozen_requests` copied the KV cache to host memory.
+
+        When it is false, the inference engines discarded the KV cache. The weight sync must then
+        reset the prefix cache before the resume."""
+        return self._frozen_kv_offloaded
+
+    async def sleep_with_frozen_requests(self, offload_kv: bool = True) -> None:
+        """Pause the in-flight requests in the inference engines, then free the GPU memory.
+
+        Unlike :meth:`sleep`, this method aborts no request. The inference engine keeps each request
+        paused. ``offload_kv=True`` copies the key-value (KV) cache to host memory, so the requests
+        continue from it. ``offload_kv=False`` discards the KV cache. The weight sync must then reset
+        the prefix cache with ``reset_running_requests=True``, so that the inference engine prefills
+        the paused requests again. ``WorkerDispatch.save_weights_for_sampler`` rejects a weight sync
+        that does not (see :attr:`frozen_kv_offloaded`).
+        When the trainer syncs LoRA adapters only (``uses_lora_weight_sync``), the sleep also copies
+        the weights to host memory, because the sync does not send the base model again.
+
+        To wake, call ``wake_for_weight_sync(["weights"])``, send the weights,
+        call ``wake_for_weight_sync(["kv_cache"])``, then :meth:`resume_generation`.
+        ``WorkerDispatch.save_weights_for_sampler`` runs this sequence while
+        :attr:`requests_frozen_asleep` is true.
+        """
+        pause_start = time.perf_counter()
+        await self.pause_generation()
+        pause_seconds = time.perf_counter() - pause_start
+        sleep_start = time.perf_counter()
+        # A LoRA adapter sync does not send the base model again, so the sleep must keep it.
+        offload_weights = self.uses_lora_weight_sync
+        await self.sleep_for_weight_sync(offload_kv=offload_kv, offload_weights=offload_weights)
+        self._requests_frozen_asleep = True
+        self._frozen_kv_offloaded = offload_kv
+        logger.info(
+            f"Engines asleep with frozen requests: pause(keep) took {pause_seconds:.2f} s, "
+            f"allocator sleep (offload_kv={offload_kv}, offload_weights={offload_weights}) "
+            f"took {time.perf_counter() - sleep_start:.2f} s."
         )
 
     async def wake_for_weight_sync(self, tags: List[str]) -> Dict[str, Any]:
@@ -1336,8 +1444,37 @@ class RemoteInferenceClient(InferenceEngineInterface):
 
         Returns:
             Dict mapping server_url to response.
+
+        Raises:
+            RuntimeError: A server did not confirm the reset.
         """
-        return await self._call_all_servers("/reset_prefix_cache", {"reset_running_requests": reset_running_requests})
+        # Settle every reset before raising so none remain in flight on return.
+        with deadline.operation("/reset_prefix_cache"):
+            results = await asyncio.gather(
+                *[
+                    self._call_server(
+                        url,
+                        "/reset_prefix_cache",
+                        params={"reset_running_requests": str(reset_running_requests).lower()},
+                    )
+                    for url in self.server_urls
+                ],
+                return_exceptions=True,
+            )
+        responses = {}
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            url, response = result
+            responses[url] = response
+        failed_servers = [
+            url
+            for url, response in responses.items()
+            if not isinstance(response["body"], dict) or response["body"].get("success") is not True
+        ]
+        if failed_servers:
+            raise RuntimeError(f"Prefix cache reset failed on {failed_servers}")
+        return responses
 
     # ---------------------------
     # Weight Sync (control plane - fan-out)
@@ -1558,10 +1695,18 @@ class RemoteInferenceClient(InferenceEngineInterface):
     # Lifecycle
     # ---------------------------
 
-    async def teardown(self) -> None:
-        """Close HTTP session."""
+    async def close_http_session(self) -> None:
+        """Close the HTTP session bound to the running event loop, and nothing else.
+
+        The servers keep running and the client stays usable: its next request opens a new session. For callers
+        that must not stop anything, such as a frozen teacher closing a short-lived loop's session before training.
+        """
         if self._generate_client is not None:
             await self._generate_client.aclose()
+
+    async def teardown(self) -> None:
+        """Close HTTP session."""
+        await self.close_http_session()
 
     async def __aenter__(self) -> "RemoteInferenceClient":
         """Async context manager entry."""

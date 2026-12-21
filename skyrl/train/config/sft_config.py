@@ -24,7 +24,9 @@ from skyrl.train.config import (
     TorchProfilerConfig,
 )
 from skyrl.train.config.config import (
+    HFExportDtype,
     overrides_dict_to_dotlist,
+    validate_hf_export_dtype,
     validate_megatron_vlm_freeze,
 )
 
@@ -43,6 +45,20 @@ class TrainOnWhat(StrEnum):
 
     LAST_ASSISTANT_MESSAGE = "last_assistant_message"
     ALL_ASSISTANT_MESSAGES = "all_assistant_messages"
+
+
+class DatasetWeightUnit(StrEnum):
+    """Unit for ``train_dataset_weights`` when mixing multiple training datasets.
+
+    Members:
+        SAMPLES: Weights specify the relative probability of drawing an example from each source.
+        TOTAL_TOKENS: Weights target each source's share of non-padding tokens over many draws.
+            The trainer divides each weight by the source's mean sequence length after tokenization,
+            truncation, and filtering. Individual batches can have different token shares.
+    """
+
+    SAMPLES = "samples"
+    TOTAL_TOKENS = "total_tokens"
 
 
 # ---------------------------------------------------------------------------
@@ -175,9 +191,13 @@ class SFTConfig(BaseConfig):
     """Split to load for each entry of ``train_datasets`` (e.g. ``"train[:50000]"``). Must match
     ``train_datasets`` in length. Defaults to ``["train[:100]"]``."""
     train_dataset_weights: Optional[List[float]] = None
-    """Per-dataset sampling weights: the approximate per-batch ratio of samples drawn from each
-    dataset, independent of dataset sizes. Only supported with ``sampler="random"`` (custom
-    samplers receive ratios via ``sampler_kwargs``). Defaults to equal mixing (``1/N`` each)."""
+    """Relative target shares of samples or tokens across training datasets, independent of dataset sizes.
+    ``train_dataset_weight_unit`` selects the unit. The target applies over many draws.
+    Only supported with ``sampler="random"`` (custom samplers receive ratios via ``sampler_kwargs``).
+    Defaults to equal mixing (``1/N`` each)."""
+    train_dataset_weight_unit: DatasetWeightUnit = DatasetWeightUnit.SAMPLES
+    """Unit for ``train_dataset_weights``. See :class:`DatasetWeightUnit` for options.
+    Only supported with ``sampler="random"``."""
     pretokenized_dataset_paths: Optional[List[str]] = None
     """Local paths to *pretokenized* training datasets, each a file or
     directory holding parquet/JSONL/arrow files or a HF
@@ -242,6 +262,13 @@ class SFTConfig(BaseConfig):
     ckpt_interval: int = 0  # <= 0 -> no checkpointing
     enable_ray_gpu_monitor: bool = True
     """Enable background Ray GPU/RAM metrics collection and logging to wandb."""
+    log_mfu: bool = True
+    """Log model FLOPs utilization (MFU) metrics each step.
+
+    Logs ``train/mfu``, ``train/mfu_e2e``, ``train/model_tflops_per_gpu``, ``train/flops_per_token``
+    and, under full activation recompute, ``train/hfu_est``. Megatron only; not logged for LoRA or
+    with active MTP heads, and the utilization ratios are not logged for FP8 training or on GPUs
+    without a known peak."""
     max_ckpts_to_keep: int = -1
     """-1 to keep all checkpoints, N to keep only the last N."""
     resume_from: str = ""  # "" = no resume, "latest" = latest checkpoint, or path to global_step_N dir
@@ -251,6 +278,9 @@ class SFTConfig(BaseConfig):
     """Save HuggingFace-format weights every N steps. 0 = disabled."""
     export_path: str = ""
     """Directory for HF-format exports. Defaults to ckpt_path/hf_exports if empty."""
+    hf_export_dtype: Optional[HFExportDtype] = None
+    """Dtype of the floating-point weights in HF exports. ``None`` keeps the training dtype
+    (fp32 for FSDP full fine-tuning, bf16 for Megatron)."""
 
     seed: int = 42
 
@@ -352,9 +382,21 @@ _DEFAULT_EVAL_SPLIT = "validation"
 
 
 def _normalize_mixing_weights(cfg: SFTConfig, num_sources: int, sources_field: str) -> None:
-    """Validate ``train_dataset_weights`` against the active training source list
-    (``train_datasets`` or ``pretokenized_dataset_paths``), defaulting to equal
-    mixing for ``sampler="random"``."""
+    """Validate ``train_dataset_weights`` and ``train_dataset_weight_unit`` against the active
+    training source list (``train_datasets`` or ``pretokenized_dataset_paths``), defaulting to
+    equal mixing for ``sampler="random"``."""
+    try:
+        cfg.train_dataset_weight_unit = DatasetWeightUnit(cfg.train_dataset_weight_unit)
+    except ValueError as e:
+        valid = tuple(u.value for u in DatasetWeightUnit)
+        raise ValueError(
+            f"Unknown train_dataset_weight_unit '{cfg.train_dataset_weight_unit}'. Must be one of {valid}."
+        ) from e
+    if cfg.train_dataset_weight_unit != DatasetWeightUnit.SAMPLES and cfg.sampler != "random":
+        raise ValueError(
+            f"train_dataset_weight_unit='{cfg.train_dataset_weight_unit}' is only supported with "
+            f"sampler='random' (weighted mixing via DataMixingSampler), got sampler='{cfg.sampler}'."
+        )
     if cfg.train_dataset_weights is not None:
         if cfg.sampler != "random":
             raise ValueError(
@@ -569,6 +611,7 @@ def validate_sft_cfg(cfg: SFTConfig) -> None:
             raise ValueError(f"num_epochs must be > 0, got {cfg.num_epochs}")
     if not cfg.model.path:
         raise ValueError("model.path must be set")
+    validate_hf_export_dtype(cfg.hf_export_dtype)
     if cfg.dummy_run_full_ctx and cfg.dummy_run_max_steps <= 0:
         raise ValueError(f"dummy_run_max_steps must be > 0, got {cfg.dummy_run_max_steps}")
     if cfg.max_training_steps is not None and cfg.max_training_steps <= 0:
@@ -606,6 +649,7 @@ def validate_sft_cfg(cfg: SFTConfig) -> None:
                 f"total_world_size={total_world_size} "
                 f"(num_nodes={cfg.placement.num_nodes} * num_gpus_per_node={cfg.placement.num_gpus_per_node})."
             )
+        cfg.megatron_config.check_expert_grid(total_world_size, "megatron_config")
         # context parallel are not yet supported for megatron
         if cfg.megatron_config.context_parallel_size > 1:
             assert cfg.remove_microbatch_padding, "context parallel is only supported with remove_microbatch_padding"
@@ -614,6 +658,20 @@ def validate_sft_cfg(cfg: SFTConfig) -> None:
             f"found sequence_parallel_size={cfg.sequence_parallel_size}, ulysses style sequence "
             f"parallel is not supported for megatron"
         )
+        if cfg.log_mfu:
+            from skyrl.train.utils.mfu import mfu_support
+
+            mfu_warning = mfu_support(cfg.strategy, cfg.megatron_config, cfg.model.lora.rank).warning
+            if mfu_warning:
+                logger.warning(mfu_warning)
+
+    if cfg.megatron_config.optimizer_offload_to_disk.dir is not None:
+        from skyrl.backends.skyrl_train.utils.io.io import is_cloud_path
+
+        if cfg.strategy != "megatron":
+            raise ValueError("optimizer_offload_to_disk requires strategy='megatron'.")
+        if is_cloud_path(cfg.ckpt_path):
+            raise ValueError("optimizer_offload_to_disk requires a local ckpt_path.")
 
     validate_megatron_vlm_freeze(
         cfg.megatron_config,
@@ -699,6 +757,7 @@ def build_skyrl_config_for_sft(sft_cfg: SFTConfig) -> SkyRLTrainConfig:
 
     # Logging & checkpointing
     cfg.trainer.logger = sft_cfg.logger
+    cfg.trainer.log_mfu = sft_cfg.log_mfu
     cfg.trainer.project_name = sft_cfg.project_name
     cfg.trainer.run_name = sft_cfg.run_name
     cfg.trainer.tags = sft_cfg.tags
@@ -707,6 +766,7 @@ def build_skyrl_config_for_sft(sft_cfg: SFTConfig) -> SkyRLTrainConfig:
         cfg.trainer.ckpt_interval = sft_cfg.ckpt_interval
 
     # HF export
+    cfg.trainer.hf_export_dtype = sft_cfg.hf_export_dtype
     if sft_cfg.hf_save_interval > 0:
         cfg.trainer.hf_save_interval = sft_cfg.hf_save_interval
         if sft_cfg.export_path:

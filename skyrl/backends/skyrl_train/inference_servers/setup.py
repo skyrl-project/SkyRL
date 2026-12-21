@@ -1,8 +1,7 @@
 import copy
-import os
 from argparse import Namespace
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import ray
 from loguru import logger
@@ -19,7 +18,7 @@ from skyrl.train.utils.utils import (
     get_ray_pg_ready_with_timeout,
 )
 
-from .common import SERVER_PORT_STRIDE
+from .common import SERVER_PORT_STRIDE, VLLM_START_PORT
 from .remote_inference_client import RemoteInferenceClient
 from .server_group import ServerGroup
 from .utils import (
@@ -31,10 +30,6 @@ from .utils import (
 )
 from .vllm_router import VLLMRouter
 
-# Base port for the vLLM server group. Overridable because another service on the
-# host (e.g. a k8s LoadBalancer) can claim port 8000 and silently hijack /wake_up,
-# which then 404s from the other app.
-VLLM_START_PORT = int(os.environ.get("SKYRL_VLLM_START_PORT", 8000))
 # NOTE: We use the same base port for NIXL and Mooncake since they will not be
 # used together
 MOONCAKE_BOOTSTRAP_BASE_PORT = NIXL_SIDE_CHANNEL_BASE_PORT = 20_000
@@ -58,11 +53,22 @@ class InferenceServerSetup:
     decode_server_groups: List[ServerGroup] = field(default_factory=list)
 
 
+def _start_server_groups(groups, on_servers_launched):
+    """Start all groups in parallel, run ``on_servers_launched``, then wait for every server."""
+    refs = [ref for group in groups for ref in group.start(blocking=False)]
+    if on_servers_launched is not None:
+        on_servers_launched()
+    ray.get(refs)
+
+
 def create_inference_servers(
     ie_cfg: InferenceEngineConfig,
     cli_args: Namespace,
     log_path: str,
     placement_group=None,
+    *,
+    start_port: int = VLLM_START_PORT,
+    on_servers_launched: Optional[Callable[[], None]] = None,
 ) -> InferenceServerSetup:
     """Build server groups and router from config.
 
@@ -73,10 +79,16 @@ def create_inference_servers(
 
     Args:
         ie_cfg: Inference engine config.
-        cli_args: vLLM CLI args from :func:`build_vllm_cli_args`.
+        cli_args: vLLM CLI args from :func:`build_vllm_cli_args` (the policy)
+            or :func:`build_frozen_vllm_cli_args` (a frozen model).
         log_path: Log path for SkyRL logs
+        on_servers_launched: Optional driver work to submit after all start RPCs are in flight.
         placement_group: Optional resolved placement group for colocated
             training.  ``None`` when not colocated.
+        start_port: Base of the first server's port window. Each server owns
+            ``SERVER_PORT_STRIDE`` ports from its base, so a second deployment
+            on the same nodes must start past the first one's
+            ``num_engines * data_parallel_size`` windows.
 
     Returns:
         An :class:`InferenceServerSetup` with the router, URLs, and
@@ -123,7 +135,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=copy.deepcopy(prefill_cli_args),
                 num_servers=ie_cfg.data_parallel_size,
-                start_port=VLLM_START_PORT + i * servers_per_group * SERVER_PORT_STRIDE,
+                start_port=start_port + i * servers_per_group * SERVER_PORT_STRIDE,
                 placement_group=prefill_pg,
                 placement_group_bundle_offset=i * gpus_per_server * servers_per_group,
                 enable_dp=ie_cfg.data_parallel_size > 1,
@@ -145,7 +157,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=copy.deepcopy(decode_cli_args),
                 num_servers=ie_cfg.data_parallel_size,
-                start_port=VLLM_START_PORT + (num_prefill + i) * servers_per_group * SERVER_PORT_STRIDE,
+                start_port=start_port + (num_prefill + i) * servers_per_group * SERVER_PORT_STRIDE,
                 placement_group=decode_pg,
                 placement_group_bundle_offset=decode_bundle_offset + i * gpus_per_server * servers_per_group,
                 enable_dp=ie_cfg.data_parallel_size > 1,
@@ -162,16 +174,7 @@ def create_inference_servers(
             for i in range(num_decode)
         ]
 
-        # Start all prefill and decode groups in parallel (non-blocking)
-        all_refs = []
-        for g in prefill_server_groups:
-            all_refs.extend(g.start(blocking=False))
-
-        for g in decode_server_groups:
-            all_refs.extend(g.start(blocking=False))
-
-        # Wait for all servers to be ready in one shot
-        ray.get(all_refs)
+        _start_server_groups(prefill_server_groups + decode_server_groups, on_servers_launched)
 
         # Collect URLs — refs are already resolved so lazy property returns immediately
         prefill_urls = [info.url for g in prefill_server_groups for info in g.server_infos]
@@ -229,7 +232,7 @@ def create_inference_servers(
                 cli_args=cli_args,
                 num_servers=ie_cfg.data_parallel_size,
                 placement_group=placement_group,
-                start_port=VLLM_START_PORT + i * ie_cfg.data_parallel_size * SERVER_PORT_STRIDE,
+                start_port=start_port + i * ie_cfg.data_parallel_size * SERVER_PORT_STRIDE,
                 enable_dp=ie_cfg.data_parallel_size > 1,
                 distributed_executor_backend=ie_cfg.distributed_executor_backend,
                 placement_group_bundle_offset=i * gpus_per_server * ie_cfg.data_parallel_size,
@@ -239,13 +242,7 @@ def create_inference_servers(
             for i in range(ie_cfg.num_engines)
         ]
 
-        # Start all engine groups in parallel (non-blocking)
-        all_refs = []
-        for g in server_groups:
-            all_refs.extend(g.start(blocking=False))
-
-        # Wait for all servers to be ready in one shot
-        ray.get(all_refs)
+        _start_server_groups(server_groups, on_servers_launched)
 
         # Collect URLs — refs are already resolved so lazy property returns immediately
         server_urls = [info.url for g in server_groups for info in g.server_infos]
@@ -266,8 +263,53 @@ def build_new_inference_client(
     cfg: SkyRLTrainConfig,
     tokenizer,
     placement_group: Optional[ResolvedPlacementGroup] = None,
+    *,
+    on_servers_launched: Optional[Callable[[], None]] = None,
 ) -> Tuple[RemoteInferenceClient, InferenceServerSetup]:
-    """Build the new HTTP-based inference client and supporting state.
+    """Build the new HTTP-based inference client and supporting state for the policy.
+
+    :func:`build_new_inference_client_impl` with the policy's engine block, model path and vLLM args,
+    plus the policy-only client fields (tokenizer, capture and its width, score centering, LoRA sync).
+
+    Args:
+        cfg: SkyRL train config.
+        tokenizer: HF tokenizer for the policy model.
+        placement_group: Resolved placement group when colocated, ``None`` otherwise.
+
+    Returns:
+        Tuple of (client, server_setup); see :func:`build_new_inference_client_impl`.
+    """
+    ie_cfg = cfg.generator.inference_engine
+    return build_new_inference_client_impl(
+        ie_cfg,
+        model_path=cfg.trainer.policy.model.path,
+        log_path=cfg.trainer.log_path,
+        make_cli_args=lambda: build_vllm_cli_args(cfg),
+        placement_group=placement_group,
+        tokenizer=tokenizer,
+        on_servers_launched=on_servers_launched,
+        enable_return_routed_experts=ie_cfg.enable_return_routed_experts,
+        enable_return_sample_support_set=ie_cfg.enable_return_sample_support_set,
+        candidate_top_k=ie_cfg.candidate_top_k,
+        enable_return_sample_support_logprobs=(
+            ie_cfg.enable_return_sample_support_logprobs or cfg.trainer.algorithm.enable_score_centering
+        ),
+        uses_lora_weight_sync=_uses_lora_weight_sync(cfg),
+    )
+
+
+def build_new_inference_client_impl(
+    ie_cfg: InferenceEngineConfig,
+    *,
+    model_path: str,
+    log_path: str,
+    make_cli_args: Callable[[], Namespace],
+    placement_group: Optional[ResolvedPlacementGroup] = None,
+    start_port: int = VLLM_START_PORT,
+    on_servers_launched: Optional[Callable[[], None]] = None,
+    **client_kwargs: Any,
+) -> Tuple[RemoteInferenceClient, InferenceServerSetup]:
+    """Resolve a model's servers from its engine config and build the client that drives them.
 
     Resolves the ``(external_proxy_url, external_server_urls)`` matrix:
     both set means fully external (reuse both as-is); proxy only means
@@ -277,12 +319,22 @@ def build_new_inference_client(
     ``create_inference_servers``. Then builds the
     ``RemoteInferenceClient`` against the resolved endpoints.
 
+    Used for the policy by :func:`build_new_inference_client` and for a frozen model (a
+    distillation teacher) by ``skyrl.train.opd``, so both share one resolution and one client.
+
     Args:
-        cfg: SkyRL train config.
-        tokenizer: HF tokenizer for the policy model.
+        ie_cfg: The model's inference engine config.
+        model_path: HF id or path of the model. The client sends ``ie_cfg.served_model_name``
+            when set, else this.
+        log_path: Log path for SkyRL logs.
+        make_cli_args: Builds the vLLM CLI args (:func:`build_vllm_cli_args` or
+            :func:`build_frozen_vllm_cli_args`). Called only when servers are launched here.
         placement_group: Resolved placement group when colocated, ``None``
             otherwise. Passed through to ``create_inference_servers`` in
             the internal-servers branch; ignored on external branches.
+        start_port: Base of the first launched server's port window; see
+            :func:`create_inference_servers`.
+        **client_kwargs: Role-specific :class:`RemoteInferenceClient` fields.
 
     Returns:
         Tuple of (client, server_setup). ``server_setup.router`` is
@@ -290,7 +342,6 @@ def build_new_inference_client(
         empty when servers are external or when their PD branch is
         inactive.
     """
-    ie_cfg = cfg.generator.inference_engine
     external_proxy_url = ie_cfg.external_proxy_url
     external_server_urls = ie_cfg.external_server_urls
     has_external_proxy = external_proxy_url is not None
@@ -311,7 +362,7 @@ def build_new_inference_client(
     elif has_external_servers and not has_external_proxy:
         server_urls = list(external_server_urls)
         router_args = build_router_args(ie_cfg, server_urls=server_urls)
-        router = VLLMRouter(router_args, log_path=cfg.trainer.log_path)
+        router = VLLMRouter(router_args, log_path=log_path)
         proxy_url = router.start()
         logger.info(
             f"HTTP Inference: Created router over external servers - "
@@ -324,23 +375,21 @@ def build_new_inference_client(
                 "generator.inference_engine.run_engines_locally=false requires "
                 "external_proxy_url or external_server_urls."
             )
-        cli_args = build_vllm_cli_args(cfg)
         server_setup = create_inference_servers(
             ie_cfg,
-            cli_args,
-            log_path=cfg.trainer.log_path,
+            make_cli_args(),
+            log_path=log_path,
             placement_group=placement_group,
+            start_port=start_port,
+            on_servers_launched=on_servers_launched,
         )
 
     client = RemoteInferenceClient(
         proxy_url=server_setup.proxy_url,
         server_urls=server_setup.server_urls,
-        model_name=ie_cfg.served_model_name or cfg.trainer.policy.model.path,
-        enable_return_routed_experts=ie_cfg.enable_return_routed_experts,
-        enable_return_sample_support_set=ie_cfg.enable_return_sample_support_set,
-        uses_lora_weight_sync=_uses_lora_weight_sync(cfg),
+        model_name=ie_cfg.served_model_name or model_path,
         data_parallel_size=ie_cfg.data_parallel_size,
-        tokenizer=tokenizer,
+        **client_kwargs,
     )
 
     return client, server_setup

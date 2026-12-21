@@ -12,6 +12,7 @@ import pathlib
 import pytest
 
 from skyrl.train.config import (
+    DatasetWeightUnit,
     SFTConfig,
     build_skyrl_config_for_sft,
 )
@@ -154,6 +155,14 @@ class TestTopLevelOverrides:
         cfg = _sft_cfg_from_overrides(["language_model_only=true"])
         skyrl_cfg = build_skyrl_config_for_sft(cfg)
         assert skyrl_cfg.trainer.policy.language_model_only is True
+
+    def test_hf_export_dtype_bridges_to_trainer(self):
+        skyrl_cfg = build_skyrl_config_for_sft(_sft_cfg_from_overrides([]))
+        assert skyrl_cfg.trainer.hf_export_dtype is None
+
+        cfg = _sft_cfg_from_overrides(["hf_save_interval=10", "hf_export_dtype=bfloat16"])
+        skyrl_cfg = build_skyrl_config_for_sft(cfg)
+        assert skyrl_cfg.trainer.hf_export_dtype == "bfloat16"
 
     def test_fused_lm_head_logprob_bridges_to_trainer(self):
         skyrl_cfg = build_skyrl_config_for_sft(_sft_cfg_from_overrides([]))
@@ -471,6 +480,62 @@ class TestMultiDatasetValidation:
         with pytest.raises(ValueError, match="only supported with sampler='random'"):
             _normalize_dataset_cfg(cfg)
 
+    def test_weight_unit_defaults_to_samples(self):
+        cfg = _sft_cfg_from_overrides(["train_datasets=[a,b]", "train_dataset_splits=[s,s]"])
+        validate_sft_cfg(cfg)
+        assert cfg.train_dataset_weight_unit == DatasetWeightUnit.SAMPLES
+
+    def test_weight_unit_total_tokens_accepted(self):
+        cfg = _sft_cfg_from_overrides(
+            [
+                "train_datasets=[a,b]",
+                "train_dataset_splits=[s,s]",
+                "train_dataset_weights=[0.8,0.2]",
+                "train_dataset_weight_unit=total_tokens",
+            ]
+        )
+        validate_sft_cfg(cfg)
+        assert cfg.train_dataset_weight_unit == DatasetWeightUnit.TOTAL_TOKENS
+        assert cfg.train_dataset_weights == pytest.approx([0.8, 0.2])
+
+    def test_weight_unit_total_tokens_accepted_for_pretokenized(self):
+        cfg = _sft_cfg_from_overrides(
+            [
+                "pretokenized_dataset_paths=[/tmp/a,/tmp/b]",
+                "train_dataset_weight_unit=total_tokens",
+            ]
+        )
+        validate_sft_cfg(cfg)
+        assert cfg.train_dataset_weight_unit == DatasetWeightUnit.TOTAL_TOKENS
+        assert cfg.train_dataset_weights == pytest.approx([0.5, 0.5])
+
+    def test_invalid_weight_unit_rejected(self):
+        with pytest.raises(ValueError, match="not a valid DatasetWeightUnit"):
+            _sft_cfg_from_overrides(
+                [
+                    "train_datasets=[a,b]",
+                    "train_dataset_splits=[s,s]",
+                    "train_dataset_weight_unit=bytes",
+                ]
+            )
+        cfg = _sft_cfg_from_overrides(["train_datasets=[a,b]", "train_dataset_splits=[s,s]"])
+        cfg.train_dataset_weight_unit = "bytes"
+        with pytest.raises(ValueError, match="Unknown train_dataset_weight_unit"):
+            validate_sft_cfg(cfg)
+
+    @pytest.mark.parametrize("sampler", ["sequential", "custom"])
+    def test_weight_unit_total_tokens_requires_random_sampler(self, sampler):
+        cfg = _sft_cfg_from_overrides(
+            [
+                "train_datasets=[a,b]",
+                "train_dataset_splits=[s,s]",
+                "train_dataset_weight_unit=total_tokens",
+                f"sampler={sampler}",
+            ]
+        )
+        with pytest.raises(ValueError, match="only supported with sampler='random'"):
+            validate_sft_cfg(cfg)
+
     def test_eval_names_default_collision_rejected(self):
         cfg = _sft_cfg_from_overrides(["eval_datasets=[a/b,a/b]", "eval_dataset_splits=[s1,s2]"])
         with pytest.raises(ValueError, match="names collide"):
@@ -501,6 +566,36 @@ class TestMultiDatasetValidation:
     def test_eval_interval_requires_eval_datasets(self):
         cfg = _sft_cfg_from_overrides(["eval_interval=5"])
         with pytest.raises(ValueError, match="requires eval_datasets"):
+            validate_sft_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (["strategy=fsdp"], "requires strategy='megatron'"),
+        (["ckpt_path=s3://bucket/ckpts"], "local ckpt_path"),
+    ],
+)
+def test_optimizer_offload_to_disk_rejects_settings_it_cannot_honor(overrides, match):
+    cfg = _sft_cfg_from_overrides(["megatron_config.optimizer_offload_to_disk.dir=/tmp/state", *overrides])
+
+    with pytest.raises(ValueError, match=match):
+        validate_sft_cfg(cfg)
+
+
+@pytest.mark.parametrize("ep, valid", [(1, True), (2, True), (8, False)])
+def test_megatron_expert_grid_must_divide_the_world_size(ep, valid):
+    """Megatron's expert grid (pp * ep * etp) must divide the GPUs like the dense one, for a dense model too."""
+    cfg = _sft_cfg_from_overrides(
+        ["strategy=megatron", "placement.num_gpus_per_node=2", f"megatron_config.expert_model_parallel_size={ep}"]
+    )
+
+    if valid:
+        validate_sft_cfg(cfg)
+    else:
+        with pytest.raises(
+            ValueError, match=r"divisible by Megatron's expert grid \(pp \* ep \* etp\) 8\. megatron_config\."
+        ):
             validate_sft_cfg(cfg)
 
 

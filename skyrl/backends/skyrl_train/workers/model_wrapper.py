@@ -10,7 +10,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import transformers
-from flash_attn.bert_padding import pad_input, unpad_input
 from loguru import logger
 from packaging.version import Version
 from peft import LoraConfig, TaskType, get_peft_model
@@ -23,17 +22,24 @@ from transformers import (
     BitsAndBytesConfig,
 )
 
-from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
-    canonical_token_metadata_layout,
-)
+from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
 from skyrl.backends.skyrl_train.distributed.ulysses.utils import (
     gather_outputs_and_unpad,
     ulysses_pad_and_slice_inputs,
 )
 from skyrl.backends.skyrl_train.training_batch import TensorList
-from skyrl.backends.skyrl_train.utils.packed_tensor import PackedTensor
-from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_NO_ROW
+from skyrl.backends.skyrl_train.utils.lora_targets import (
+    resolve_critic_lora_target_modules,
+    resolve_lora_target_modules,
+)
+from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import MemberWeight
+from skyrl.backends.skyrl_train.utils.sample_support import (
+    SAMPLE_SUPPORT_NO_ROW,
+    SCORE_CENTERING_SCORES_KEY,
+    PackedSampleSupport,
+)
 from skyrl.backends.skyrl_train.utils.sample_support_replay import (
+    SampleSupportScores,
     missing_sample_support_message,
     sample_support_row_ids_in_batch_positions,
     score_aligned_sample_support,
@@ -42,6 +48,21 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
     chunked_entropy_from_logits,
     logprobs_from_logits,
 )
+
+try:
+    from flash_attn.bert_padding import pad_input, unpad_input
+except ImportError as e:
+    # flash-attn is CUDA/ROCm-only. On XPU, transformers loads FA2 from the kernels hub
+    # (kernels-community/flash-attn2), whose builds for torch >= 2.13 no longer ship
+    # bert_padding, so use transformers' identical helpers. These are private transformers
+    # APIs that match bert_padding under the transformers<=5.16.1 pin; recheck on bumps.
+    logger.info(f"flash_attn.bert_padding unavailable ({e}); using transformers' padding helpers")
+    from transformers.modeling_flash_attention_utils import (
+        _pad_input as pad_input,
+    )
+    from transformers.modeling_flash_attention_utils import (
+        _unpad_input as unpad_input,
+    )
 
 
 @dataclass(frozen=True)
@@ -56,11 +77,11 @@ class _SampleSupportChannels:
         cls,
         sequences: torch.Tensor,
         attention_mask: torch.Tensor,
-        sample_support: PackedTensor,
+        sample_support: PackedSampleSupport,
         loss_mask: torch.Tensor,
     ) -> "_SampleSupportChannels":
         """Place channels in canonical ``[batch, seq_len]`` positions."""
-        layout = canonical_token_metadata_layout(attention_mask)
+        layout = TokenLayout.build(attention_mask, packed=False, tp_size=1)
         target_loss_mask = torch.zeros_like(sequences, dtype=torch.bool)
         target_loss_mask[:, sequences.shape[1] - loss_mask.shape[1] :] = loss_mask.to(torch.bool)
         return cls(
@@ -132,6 +153,8 @@ class HFModelWrapper(nn.Module):
         lora_init_method="kaiming",
         target_modules=None,
         exclude_modules=None,
+        train_attn=True,
+        train_mlp=True,
         device_map=None,
         temperature=1.0,
         use_liger_kernel=False,
@@ -220,6 +243,10 @@ class HFModelWrapper(nn.Module):
                     quantization_config=nf4_config,
                     torch_dtype=torch.bfloat16 if bf16 else torch.float32,
                     device_map=device_map,
+                    # transformers >=5.26 swaps in Hub kernels (Liger RMSNorm, rotary) by default. Only this
+                    # rank-0 path would get them, not the meta-init ranks, so the ranks would compute with
+                    # different numerics. Keep the plain torch modules on every rank.
+                    use_kernels=False,
                 )
 
             # gpt oss
@@ -249,11 +276,12 @@ class HFModelWrapper(nn.Module):
             if lora_rank > 0:
                 # https://github.com/huggingface/peft/issues/137
                 self.model.enable_input_require_grads()
+                resolved_target_modules = resolve_lora_target_modules(self.model, target_modules, train_attn, train_mlp)
                 lora_config = LoraConfig(
                     task_type=TaskType.CAUSAL_LM,
                     r=lora_rank,
                     lora_alpha=lora_alpha,
-                    target_modules=target_modules,
+                    target_modules=resolved_target_modules,
                     exclude_modules=exclude_modules,
                     lora_dropout=lora_dropout,
                     bias="none",
@@ -313,13 +341,20 @@ class HFModelWrapper(nn.Module):
         pixel_values: Optional[TensorList] = None,
         image_grid_thw: Optional[TensorList] = None,
         mm_token_type_ids: Optional[torch.Tensor] = None,
-        sample_support: Optional[PackedTensor] = None,
+        sample_support: Optional[PackedSampleSupport] = None,
         loss_mask: Optional[torch.Tensor] = None,
         enable_sample_support_replay: bool = False,
+        centering_weight: Optional[MemberWeight] = None,
     ) -> torch.Tensor:
-        """Returns action log probs"""
+        """Returns action log probs.
+
+        With ``centering_weight`` (sample-support replay only), ``output`` also holds the
+        canonical-position ``SampleSupportScores`` under ``SCORE_CENTERING_SCORES_KEY``.
+        """
         has_image_inputs = pixel_values is not None or image_grid_thw is not None
         support_channels = None
+        if centering_weight is not None and not enable_sample_support_replay:
+            raise ValueError("score centering requires sample-support replay")
         if enable_sample_support_replay:
             if sample_support is None:
                 raise ValueError(missing_sample_support_message("FSDP"))
@@ -426,6 +461,7 @@ class HFModelWrapper(nn.Module):
                 tp_group=None,
                 compute_entropy=compute_entropy,
                 entropy_requires_grad=compute_entropy and entropy_requires_grad,
+                centering_weight=centering_weight,
             )
             log_probs = support_scores.logprobs
             support_entropy = support_scores.entropy
@@ -451,6 +487,22 @@ class HFModelWrapper(nn.Module):
             return values
 
         log_probs = to_canonical_batch_positions(log_probs)
+        if centering_weight is not None:
+            output[SCORE_CENTERING_SCORES_KEY] = SampleSupportScores(
+                logprobs=log_probs,
+                entropy=None,
+                # Carry the mask through float-only gather and unpadding operations.
+                valid_mask=to_canonical_batch_positions(support_scores.valid_mask.to(log_probs.dtype)) > 0,
+                centering_term=to_canonical_batch_positions(support_scores.centering_term),
+                centering_term_negative=(
+                    None
+                    if support_scores.centering_term_negative is None
+                    else to_canonical_batch_positions(support_scores.centering_term_negative)
+                ),
+                sampler_logprobs=to_canonical_batch_positions(support_scores.sampler_logprobs),
+                support_tv=to_canonical_batch_positions(support_scores.support_tv),
+                sampler_mass=to_canonical_batch_positions(support_scores.sampler_mass),
+            )
 
         if compute_entropy:
             if support_entropy is not None:
@@ -606,6 +658,8 @@ def get_llm_for_sequence_regression(
     target_modules=None,
     exclude_modules=None,
     lora_dropout=0,
+    train_attn: bool = True,
+    train_mlp: bool = True,
     use_flash_attention_2=False,
     init_value_head: bool = False,
     value_head_prefix="value_head",
@@ -667,16 +721,18 @@ def get_llm_for_sequence_regression(
             torch_dtype=torch.bfloat16 if bf16 else torch.float32,
             quantization_config=nf4_config,
             device_map=device_map,
+            use_kernels=False,  # see HFModelWrapper: Hub kernels would apply only on the from_pretrained rank
             **kwargs,
         )
 
     # LoRA
     if lora_rank > 0:
         model.enable_input_require_grads()
+        targets = resolve_critic_lora_target_modules(model, target_modules, train_attn, train_mlp, value_head_prefix)
         lora_config = LoraConfig(
             r=lora_rank,
             lora_alpha=lora_alpha,
-            target_modules=target_modules,
+            target_modules=targets,
             exclude_modules=exclude_modules,
             lora_dropout=lora_dropout,
             bias="none",

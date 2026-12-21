@@ -1,8 +1,10 @@
 """Transformer layer with Manifold-Constrained Hyper-Connections (mHC), MoE sub-layers included.
 
-megatron-core's own ``HyperConnectionTransformerLayer`` rejects MoE MLP submodules (mHC + MoE is
-only reachable there by wrapping MoE as a ``HybridStack`` layer). This one supports dense *and*
-MoE MLPs, which GLM-5.3-Flash needs (mHC on every block, MoE in all but the first layer).
+GLM-5.3-Flash needs mHC on every block, with a MoE MLP in all but the first layer. This layer was
+written when megatron-core's own ``HyperConnectionTransformerLayer`` rejected MoE MLP submodules.
+Since NVIDIA/Megatron-LM#7521 megatron-core's layer accepts them; ``patches/megatron/README.md``
+says what is left to check before this layer is replaced by it. This layer chunks the MLP/MoE in
+eval forwards as well (``run_mlp``), and it does not implement mHC activation recompute.
 
 The n residual streams travel between layers as ``[s, b, n * hidden_size]``;
 ``TransformerBlock`` owns the block-boundary expand (replication) and contract (unweighted mean)
@@ -28,10 +30,6 @@ from megatron.core.transformer.transformer_layer import (
 )
 from megatron.core.utils import make_viewless_tensor
 from torch import Tensor
-
-from skyrl.backends.skyrl_train.patches.megatron.mcore_ext.hyper_connection import (
-    RMSNormInputHyperConnectionModule,
-)
 
 
 class HyperConnectionTransformerLayer(TransformerLayer):
@@ -91,14 +89,9 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         # ``mlp_hyper_connection`` specs; ``TransformerLayerSubmodules`` has no such slots, so
         # build them directly. Their parameters are fp32-marked, so the cast below only applies
         # to anything a future variant may add in the activation dtype.
-        hyper_connection_cls = (
-            RMSNormInputHyperConnectionModule
-            if getattr(config, "mhc_norm_eps_inside_sqrt", False)
-            else HyperConnectionModule
-        )
         with torch.device(torch.cuda.current_device()):
-            self.self_attention_hyper_connection = hyper_connection_cls(config=config, layer_number=self.layer_number)
-            self.mlp_hyper_connection = hyper_connection_cls(config=config, layer_number=self.layer_number)
+            self.self_attention_hyper_connection = HyperConnectionModule(config=config, layer_number=self.layer_number)
+            self.mlp_hyper_connection = HyperConnectionModule(config=config, layer_number=self.layer_number)
         if config.params_dtype is not None:
             convert_module_to_dtype_except_fp32_marked(self.self_attention_hyper_connection, config.params_dtype)
             convert_module_to_dtype_except_fp32_marked(self.mlp_hyper_connection, config.params_dtype)
@@ -180,15 +173,8 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         pre_mlp_layernorm_output, moe_padding_mask, moe_input_ids, moe_unflatten_mbs = self._maybe_unflatten_for_moe(
             pre_mlp_layernorm_output, padding_mask, input_ids, packed_seq_params
         )
-        # Also in eval mode (megatron-core chunks only in training): eval and logprob forwards see the
-        # same per-rank routing spikes, and without chunking they ran out of memory first.
-        # Token ids are only consumed by hash-routed MoE layers, as in ``TransformerLayer._forward_mlp``.
-        mlp_output_with_bias = chunked_mlp(
-            self.mlp,
-            pre_mlp_layernorm_output,
-            moe_padding_mask,
-            self.config.mlp_chunks_for_training,
-            input_ids=moe_input_ids if self.is_moe_layer else None,
+        mlp_output_with_bias = run_mlp(
+            self, pre_mlp_layernorm_output, moe_padding_mask, moe_input_ids, packed_seq_params
         )
         if moe_unflatten_mbs is not None:
             mlp_output, mlp_bias = mlp_output_with_bias
@@ -209,30 +195,30 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         return output, None
 
 
-def chunked_mlp(
-    mlp,
+def run_mlp(
+    layer: TransformerLayer,
     hidden_states: Tensor,
     padding_mask: Optional[Tensor],
-    num_chunks: int,
-    input_ids: Optional[Tensor] = None,
+    input_ids: Optional[Tensor],
+    packed_seq_params,
 ):
-    """Run ``mlp`` over ``num_chunks`` sequence chunks of ``hidden_states`` ([s, b, h]).
+    """Run ``layer.mlp`` on ``hidden_states`` ([s, b, h]), in ``mlp_chunks_for_training`` chunks if set.
 
-    megatron-core's ``TransformerLayer._forward_mlp`` does this for ``mlp_chunks_for_training``; this
-    layer replaces that method, so it does it here. MLP and MoE outputs are per token, so the result
-    is unchanged; with MoE, only one chunk's routed tokens are dispatched at a time, which bounds the
-    dispatch / expert / combine buffers on ranks whose experts receive far more than their share
-    under real routing.
+    megatron-core's ``TransformerLayer._run_mlp`` chunks the MLP/MoE in training forwards only. The
+    layers that call this function replace ``_forward_mlp``, and they chunk in eval forwards as well:
+    eval and logprob forwards see the same per-rank routing spikes as training, and without chunking
+    they ran out of memory first. The chunking itself, with its router replay (R3) per chunk, is
+    megatron-core's ``TransformerLayer._run_mlp_in_chunks`` (NVIDIA/Megatron-LM#8463).
+
+    The MoE keyword arguments are the ones ``TransformerLayer._run_mlp`` passes: token ids are only
+    consumed by hash-routed MoE layers, and ``packed_seq_params`` by the router and the dispatcher.
     """
-    num_chunks = min(num_chunks, hidden_states.shape[0])
-    if num_chunks <= 1:
-        kwargs = {"input_ids": input_ids} if input_ids is not None else {}
-        return mlp(hidden_states, padding_mask=padding_mask, **kwargs)
-    masks = padding_mask.chunk(num_chunks, dim=-1) if padding_mask is not None else [None] * num_chunks
-    # input_ids is [b, s] while hidden_states is [s, b, h], so it is chunked along dim 1.
-    id_chunks = input_ids.chunk(num_chunks, dim=1) if input_ids is not None else [None] * num_chunks
-    outputs = [
-        mlp(chunk, padding_mask=mask, **({"input_ids": ids} if ids is not None else {}))
-        for chunk, mask, ids in zip(hidden_states.chunk(num_chunks, dim=0), masks, id_chunks)
-    ]
-    return torch.cat([out for out, _ in outputs], dim=0), outputs[0][1]
+    num_chunks = layer.config.mlp_chunks_for_training
+    if num_chunks > 1:
+        return layer._run_mlp_in_chunks(hidden_states, padding_mask, input_ids, packed_seq_params, num_chunks)
+    moe_kwargs = {}
+    if layer.is_moe_layer:
+        if input_ids is not None:
+            moe_kwargs["input_ids"] = input_ids
+        moe_kwargs["packed_seq_params"] = packed_seq_params
+    return layer.mlp(hidden_states, padding_mask=padding_mask, **moe_kwargs)

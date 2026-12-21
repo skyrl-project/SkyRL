@@ -10,9 +10,44 @@ What to check and which tests to run when bumping a pinned dependency.
   so check each patch against the new source.
 - Rebase onto `main` before you run GPU CI. A stale base causes failures unrelated to the bump.
 
+## torch
+
+Every CUDA extension wheel is built for one torch version, so these move together with torch in
+`pyproject.toml`:
+- the `torch` pins in the `fsdp` and `megatron` extras, the `override-dependencies` entry, and
+  `torchvision` (each torchvision release supports one torch minor)
+- `flash-attn` (the combined FA2+FA4 wheel) and its `flash-attn-4` companion, both from the same
+  `NovaSky-AI/skyrl-wheels` release
+- `mamba-ssm`, `causal-conv1d` and the three Transformer Engine packages from Astral's index. TE's three
+  packages all come from Astral: its `transformer-engine-torch` pins Astral's TE core.
+- `fast-hadamard-transform` and `flash-mla`, plus the `torch` pin in 
+ `fast-hadamard-transform`'s build dependencies
+
+The new TE-torch build means a torch bump needs the full Transformer Engine test matrix below,
+including the B200 MXFP8 rows.
+
+torch also pins an exact `nvidia-cudnn-cu13`. The Megatron image has no system cuDNN, so torch and
+Transformer Engine load only the wheel's copy. When a host has another cuDNN that the dynamic loader can
+find, cuDNN's sublibraries resolve to it and the first cuDNN op fails with
+`CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`.
+`tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_megatron_vlm_init.py::test_vlm_sft_hf_parity`
+(a `Conv3d` through cuDNN) exercises this.
+
+Transformer Engine searches for the cuDNN wheel only under `sysconfig.get_path("purelib")`. Under
+`uv run --with`, that is an overlay env without the wheel, so on a host with no system cuDNN the TE import
+fails with `cudnn shared object not found.` TEMPORARY until TE searches `sys.path`:
+`skyrl/backends/skyrl_train/patches/cudnn/preload.py` then sets `CUDNN_HOME` to the wheel and preloads it.
+`tests/tinker/skyrl_train/test_create_model_retry_megatron.py` (run by
+`ci/gpu_ci_run_tinker_skyrl_backend.sh`, which uses `--with`) exercises this.
+
 ## Megatron-related bumps
 
 For megatron-core and megatron-bridge, follow `skyrl/backends/skyrl_train/patches/megatron/README.md`.
+
+For megatron-core, megatron-bridge **and vLLM** bumps, run the GLM-5.3-Flash roundtrip rows vs vLLM and
+compare them with the measured values in that README's
+[Reference values](../../skyrl/backends/skyrl_train/patches/megatron/README.md#reference-values) table,
+then add a column for the bump.
 
 ## Transformer Engine
 

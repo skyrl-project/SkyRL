@@ -29,6 +29,12 @@ def test_single_role_does_not_create_colocated_gpu_pool(runtime_role):
     assert config.trainer.placement.colocate_all is False
 
 
+def test_build_config_rejects_mtp():
+    overrides = MegatronBackendOverrides(**{"trainer.mtp.enabled": True})
+    with pytest.raises(ValueError, match="trainer.mtp.enabled=true is not supported on the Tinker backend yet"):
+        _build_skyrl_train_config("Qwen/Qwen3-0.6B", overrides)
+
+
 def test_inference_runtime_starts_without_trainer_dispatch():
     backend = object.__new__(SkyRLTrainBackend)
     backend.base_model = "Qwen/Qwen3-0.6B"
@@ -88,6 +94,7 @@ def test_inference_runtime_unload_preserves_other_model_aliases():
     backend.config = MegatronBackendOverrides(runtime_role="inference")
     backend._model_ids_to_role = {"model-a": "policy", "model-b": "policy"}
     backend._model_metadata = {"model-a": Mock(), "model-b": Mock()}
+    backend._adam_params_checked = set()
     inference_client = object()
     backend._inference_engine_client = inference_client
 

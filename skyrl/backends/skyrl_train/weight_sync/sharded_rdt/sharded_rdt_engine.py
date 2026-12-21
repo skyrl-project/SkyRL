@@ -52,10 +52,11 @@ NOTE: vLLM natively has the same RDT engine in >=0.29. However, we retain this
 in SkyRL for faster iteration on improvements.
 """
 
+import functools
 import time
 from dataclasses import dataclass, field
 from math import prod
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -164,6 +165,14 @@ class _ProcItem:
     slot: int
 
 
+class _Drafter(NamedTuple):
+    """A spec-decode drafter synced in the target's sessions (see ``skyrl_set_draft_model``)."""
+
+    model: torch.nn.Module
+    unshared: torch.nn.Module  # its modules not shared with the target, which bake, reload and finalize with it
+    config: Any  # its model config
+
+
 @dataclass
 class SkyRLShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     """Initialization info for the sharded RDT backend."""
@@ -216,6 +225,12 @@ class SkyRLShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     the engine cuts each group's baked copies into one chunk per distinct class
     present and routes each chunk to that class's owner. Derived by the trainer
     from ``WeightSource.held_names()``."""
+
+    producer_lane: list[int] = field(default_factory=list)
+    """Per producer (index into ``trainer_actor_names``), its lane
+    (``sharded_rdt_common.plan_producer_lanes``), one entry per producer.
+    Deployment ``d`` reads from lane ``d % num_lanes``; the producers derive the
+    same lane count from the same table."""
 
     num_consumers: int = 0
     """Total consumer count across the fleet, for M:N routing. Authoritative when
@@ -300,7 +315,8 @@ class SkyRLShardedRDTWeightTransferEngine(
     # deferred work before finalize. Declarative: nothing reads the flag.
     defers_processing = True
     # The baked replay plan is a function of one concrete model's parameter
-    # layout, so a separate draft model cannot reuse it.
+    # layout, so a separate draft session cannot reuse it. A spec-decode drafter
+    # syncs in the target's own sessions instead (skyrl_set_draft_model).
     supports_draft_weight_update = False
 
     def __init__(
@@ -339,12 +355,17 @@ class SkyRLShardedRDTWeightTransferEngine(
         # fused module share one entry; replay dedups. A live name absent here
         # fails the plan build.
         self._name_to_plan: dict[str, list[_Scatter]] = {}
+        # leaf module -> [(param_name, fn)]: the post-load transforms of params
+        # whose loader is a ``composed_weight_loader`` (see _composed_post_fn).
+        self._post_load_fns: dict[Any, list[tuple[str, Any]]] = {}
         # name -> (dtype_name, shape) for every init name; the bake builds its
         # lazies from this.
         self._name_meta: dict[str, tuple[str, list[int]]] = {}
         # Names whose copy_ fired during the bake. Unbaked names not here never
         # move data (e.g. non-local EP experts), so receive_weights skips them.
         self._live_names: set[str] = set()
+        # The spec-decode drafter, from skyrl_set_draft_model.
+        self._draft: "_Drafter | None" = None
 
         # ---- Consumer-side pre-registered receive buffers ----------------------
         # One persistent 1-D buffer per dtype per ring slot, STORAGE-registered with
@@ -391,6 +412,17 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._quant_thread: Any | None = None
         self._quant_stream: Any | None = None
         self._proc_error: BaseException | None = None
+
+    def skyrl_set_draft_model(self, draft_model: torch.nn.Module, draft_model_config: Any) -> None:
+        """Sync a spec-decode drafter in the target's sessions, before ``init_transfer_engine``.
+
+        The trainer's plan carries the MTP layers next to the target's, and the target's
+        ``load_weights`` skips them. The bake hands every name the target leaves unloaded to the
+        drafter's ``load_weights``, which picks its own layers out of a full checkpoint the same way at
+        engine load. Only the drafter's own modules are reloaded: the embedding and LM head it shares
+        with the target already reload with the target.
+        """
+        self._draft = _Drafter(draft_model, _unshared_submodules(draft_model, self.model), draft_model_config)
 
     def init_transfer_engine(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> None:
         """Resolve producers and run the one-time bake.
@@ -488,24 +520,7 @@ class SkyRLShardedRDTWeightTransferEngine(
             raise RuntimeError("Sharded RDT engine requires a trainer producer: set " "init_info.trainer_actor_names.")
 
         consumer_id = self._resolve_consumer_id(init_info)
-        name_owner_class = list(init_info.name_owner_class or [])
-        if name_owner_class and len(name_owner_class) != len(init_info.names):
-            raise RuntimeError(
-                f"Sharded RDT engine: {len(name_owner_class)} owner-class entries " f"for {len(init_info.names)} names."
-            )
-        router = RdtRouter(
-            len(producer_names),
-            self._num_consumers(),
-            list(init_info.owner_sets) or None,
-            name_owner_class or None,
-            list(init_info.names),
-            list(init_info.group_lens),
-            # Carve the block per deployment so every replica's worker w pulls
-            # each name from the same producer, which is what lets that producer
-            # serve all of them from one slot.
-            workers_per_replica=self._workers_per_replica(init_info),
-        )
-        router.validate()
+        router = self._build_router(init_info)
 
         # A fresh router per init, never appended to: every owner index is a
         # position in these lists, so a second init_transfer_engine must not
@@ -545,12 +560,37 @@ class SkyRLShardedRDTWeightTransferEngine(
         router.bind(actors, methods, consumer_id)
         self._router = router
         logger.info(
-            "Sharded RDT engine (consumer %d) bound to all %d producers " "(batched method %r, %d owner class(es))",
+            "Sharded RDT engine (consumer %d) bound to all %d producers "
+            "(batched method %r, %d owner class(es), %d lane(s))",
             consumer_id,
             len(producer_names),
             init_info.produce_method_name,
             len(init_info.owner_sets) or 1,
+            router.num_lanes,
         )
+
+    def _build_router(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> RdtRouter:
+        """The validated, unbound router for this fleet's wire data."""
+        name_owner_class = list(init_info.name_owner_class or [])
+        if name_owner_class and len(name_owner_class) != len(init_info.names):
+            raise RuntimeError(
+                f"Sharded RDT engine: {len(name_owner_class)} owner-class entries " f"for {len(init_info.names)} names."
+            )
+        router = RdtRouter(
+            len(init_info.trainer_actor_names),
+            self._num_consumers(),
+            list(init_info.owner_sets) or None,
+            name_owner_class or None,
+            list(init_info.names),
+            list(init_info.group_lens),
+            # Carve the block per deployment so every replica's worker w pulls
+            # each name from the same producer, which is what lets that producer
+            # serve all of them from one slot.
+            workers_per_replica=self._workers_per_replica(init_info),
+            producer_lane=list(init_info.producer_lane),
+        )
+        router.validate()
+        return router
 
     def _workers_per_replica(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> int:
         """Consumers per inference deployment, assuming a uniform fleet.
@@ -666,17 +706,39 @@ class SkyRLShardedRDTWeightTransferEngine(
 
         with torch.device(self.device):
             initialize_layerwise_reload(self.model)
+            if self._draft is not None:
+                initialize_layerwise_reload(self._draft.unshared)
 
     def finish_weight_update(self) -> None:
         """Drain the deferred pull/process pipeline (so every layer is fully
         loaded) before finalizing the layerwise reload."""
+        from vllm.model_executor.layers.attention import is_deferred_attention_layer
         from vllm.model_executor.model_loader.reload import (
             finalize_layerwise_reload,
+        )
+
+        from skyrl.backends.skyrl_train.patches.vllm.patch_moe_kernel_constants import (
+            restore_moe_kernel_constants,
         )
 
         self.drain_pending()
         with torch.device(self.device):
             finalize_layerwise_reload(self.model, self.model_config)
+            if self._draft is not None:
+                finalize_layerwise_reload(self._draft.unshared, self._draft.config)
+                # The finalize walks ``unshared`` only. A drafter attention layer that holds a module of the
+                # target (get_rope caches one rotary embedding per process) is not in it, so re-derive what it
+                # computes from its synced weights here, as the finalize does for the layers it reaches:
+                # absorbed MLA's W_UK_T / W_UV from kv_b_proj (GLM-5.3, DeepSeek-V3.2).
+                reached = {id(m) for m in self._draft.unshared.modules()}
+                for layer in self._draft.model.modules():
+                    if id(layer) not in reached and is_deferred_attention_layer(layer):
+                        layer.process_weights_after_loading(self._draft.config.dtype)
+            # A sleep for the sync (offload_kv_for_weight_sync) zeroes MoE kernel
+            # constants that no reload rebuilds.
+            restore_moe_kernel_constants(self.model)
+            if self._draft is not None:
+                restore_moe_kernel_constants(self._draft.model)
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
         """Receive one update. Unlike the base, does NOT issue a per-update
@@ -847,23 +909,31 @@ class SkyRLShardedRDTWeightTransferEngine(
             init_info.dtype_names,
             init_info.shapes,
         )
+        self._post_load_fns.clear()
         self._name_meta = {n: (d, s) for n, d, s in zip(names, dtype_names, shapes)}
         if not names:
             return
 
-        model = self.model
         recorder = BakeSink()
+        # (modules to reload, the model whose load_weights consumes the names): the target first; then the
+        # drafter's own modules, over the names the target left unloaded (see skyrl_set_draft_model).
+        passes = [(self.model, self.model)]
+        if self._draft is not None:
+            passes.append((self._draft.unshared, self._draft.model))
 
         _t0 = time.perf_counter()
         with torch.device(self.device):
-            # Meta-restore params + save kernel tensors (we bypass the loader
-            # wrapping it installs, below).
-            initialize_layerwise_reload(model)
-            # Stamp the *original* loaders (bypassing online_process_loader), so
-            # the single load pass runs the loaders on meta and records via the
-            # fake's copy_ — with no inline _layerwise_process, no deferral.
-            self._install_recording_stamps(model, recorder)
-            model.load_weights(self._build_fake_weights(names, recorder, self.device))
+            for reload_root, loader in passes:
+                loaded = set(recorder.copied_names)
+                pass_names = names if loader is self.model else [n for n in names if n not in loaded]
+                # Meta-restore params + save kernel tensors (we bypass the loader
+                # wrapping it installs, below).
+                initialize_layerwise_reload(reload_root)
+                # Stamp the *original* loaders (bypassing online_process_loader), so
+                # the single load pass runs the loaders on meta and records via the
+                # fake's copy_ — with no inline _layerwise_process, no deferral.
+                self._install_recording_stamps(reload_root, recorder)
+                loader.load_weights(self._build_fake_weights(pass_names, recorder, self.device))
             # Keep only fully-loaded modules (copied numel >= loadable size, the
             # test online_process_loader uses): a partial module leaves unwritten
             # regions that finalize would init, so baking it scatters garbage.
@@ -879,7 +949,28 @@ class SkyRLShardedRDTWeightTransferEngine(
                     # Every name of the module shares ONE list, so identity
                     # dedups them back to one module at plan time.
                     self._name_to_plan[c.src[0]] = copies
-            self._restore_after_dry_run(model)
+            for reload_root, _loader in passes:
+                self._restore_after_dry_run(reload_root)
+        if self._draft is not None:
+            # A drafter module the plan writes nothing into (no MTP layers, or an unshared embedding or LM head whose
+            # names the target consumed) would keep drafting with its boot weights. Checked per module that owns
+            # params, as the copies are recorded. A FusedMoE under EP still writes its local experts. Buffers need no
+            # data, nor does an attention layer's KV-cache scales: a quantized KV cache makes them params, kept at
+            # their defaults when the checkpoint has none.
+            kv_scales = ("q_scale", "k_scale", "v_scale", "prob_scale")
+            path = {m: n for n, m in self._draft.model.named_modules()}
+            unloaded = [
+                path[m]
+                for m in self._draft.unshared.modules()
+                if any(n not in kv_scales for n, _ in m.named_parameters(recurse=False))
+                and m not in recorder.copies_by_layer
+            ]
+            if unloaded:
+                raise RuntimeError(
+                    f"Sharded RDT: the trainer's plan loads nothing into the spec-decode drafter's {unloaded}, which "
+                    "would keep drafting with their boot weights. Train the policy's MTP head (trainer.mtp), and "
+                    "share any module the target also loads."
+                )
 
         # Names whose copy_ fired during the bake. Names not in here no-op for
         # this worker (e.g. foreign-EP experts) and are skipped; live names that
@@ -887,6 +978,13 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._live_names = set(recorder.copied_names)
 
         n_groups = len({id(g) for g in self._name_to_plan.values()})
+        if self._post_load_fns:
+            logger.info(
+                "Sharded RDT: %d param(s) carry a composed post-load transform, re-applied after "
+                "each sync's scatter (e.g. %s)",
+                sum(len(v) for v in self._post_load_fns.values()),
+                next(f"{type(m).__name__}.{n}" for m, v in self._post_load_fns.items() for n, _ in v),
+            )
         logger.info(
             "Sharded RDT dry-run baked %d/%d names into %d leaf modules " "(%d live) in %.3fs",
             len(self._name_to_plan),
@@ -941,6 +1039,12 @@ class SkyRLShardedRDTWeightTransferEngine(
                     continue
                 # Bypass online_process_loader: stamp the *original* loader.
                 original = _get_original_loader(tensor)
+                # Reload metadata can retain a prior bake's recording stamp.
+                while hasattr(original, "_rdt_stamp_inner"):
+                    original = original._rdt_stamp_inner
+                post_fn = _composed_post_fn(original)
+                if post_fn is not None:
+                    self._post_load_fns.setdefault(module, []).append((name, post_fn))
                 tensor.weight_loader = _make_stamp(module, name, original)
 
     def _restore_after_dry_run(self, model: torch.nn.Module) -> None:
@@ -1389,6 +1493,13 @@ class SkyRLShardedRDTWeightTransferEngine(
             for layer in layers:
                 info = LAYERWISE_INFO.get(layer)
                 assert info is not None  # completed leaf module is set up for reload
+                # The replay copies checkpoint bytes and never runs the loader, so
+                # a composed loader's post-step must be re-run here, once the
+                # module's last scatter has landed -- exactly what
+                # ``composed_loader`` does after its inner copy.
+                for pname, fn in self._post_load_fns.get(layer, ()):
+                    param = getattr(layer, pname)
+                    param.data.copy_(fn(param))
                 quant_method = getattr(layer, "quant_method", None)
                 if isinstance(quant_method, QuantizeMethodBase):
                     if hasattr(layer, "_already_called_process_weights_after_loading"):
@@ -1443,6 +1554,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._router = None
         # Drop strong references to baked modules so the model can be freed.
         self._name_to_plan.clear()
+        self._post_load_fns.clear()
         self._name_meta.clear()
         self._live_names.clear()
         # Drop the cached plan (holds _Scatter refs to the baked layers).
@@ -1450,6 +1562,82 @@ class SkyRLShardedRDTWeightTransferEngine(
         # Release the receive buffers (their NIXL registration is pinned for the
         # process lifetime; freeing the tensors just drops our strong refs).
         self._dest_buffers = [{} for _ in range(self._ring_depth)]
+
+
+def _composed_post_fn(loader: Any) -> Any:
+    """The post-load transform of a vLLM ``composed_weight_loader``, or None.
+
+    ``composed_weight_loader(loader, fn)`` runs ``loader`` and then
+    ``param.data.copy_(fn(param))`` -- Mamba2 loads ``A`` this way, as
+    ``-exp(A_log)``. During the bake ``param`` is a meta tensor, not a
+    ``FakeRDTTensor``, so ``fn`` records nothing: only the inner copy of the raw
+    checkpoint slice is baked. Replaying that alone lands ``A_log`` in ``A``,
+    which silently breaks every SSM layer (positive ``A``: the state grows instead
+    of decaying, and generations stop terminating). ``fn`` is recovered from the
+    closure so the replay can re-apply it.
+
+    Recognition is by identity against a probe built from the installed vLLM (see
+    ``_composed_loader_probe``), not by function or variable name, so a rename
+    upstream cannot quietly bring the bug back.
+    """
+    code, fn_cell = _composed_loader_probe()
+    if getattr(loader, "__code__", None) is not code:
+        return None
+    return loader.__closure__[fn_cell].cell_contents
+
+
+@functools.lru_cache(maxsize=None)
+def _composed_loader_probe() -> "tuple[Any, int]":
+    """``(code object, closure index of fn)`` of the installed vLLM's composed loaders.
+
+    Found by composing two sentinels and locating the sentinel ``fn`` in the
+    result's closure. Raises if vLLM no longer builds composed loaders as a
+    closure over ``fn``: this engine could then no longer see their post-load
+    transforms, and baking anyway would silently corrupt every param loaded that
+    way. Fail loudly instead.
+    """
+    from vllm.model_executor.model_loader.weight_utils import composed_weight_loader
+
+    def sentinel_loader(param, loaded_weight):  # pragma: no cover - never called
+        return None
+
+    def sentinel_fn(x):  # pragma: no cover - never called
+        return x
+
+    probe = composed_weight_loader(sentinel_loader, sentinel_fn)
+    code = getattr(probe, "__code__", None)
+    cells = [c.cell_contents for c in (getattr(probe, "__closure__", None) or ())]
+    fn_cell = next((i for i, c in enumerate(cells) if c is sentinel_fn), None)
+    if code is None or fn_cell is None:
+        raise RuntimeError(
+            "Sharded RDT: vLLM's composed_weight_loader no longer returns a closure over its "
+            f"post-load fn (got {type(probe).__name__}), so the bake cannot recover the transforms "
+            "it applies after loading (e.g. Mamba2's A = -exp(A_log)). Update _composed_post_fn "
+            "for this vLLM before using sharded_rdt."
+        )
+    return code, fn_cell
+
+
+def _unshared_submodules(model: torch.nn.Module, other: torch.nn.Module) -> torch.nn.ModuleList:
+    """The largest submodules of ``model`` that contain no module of ``other``, in one container.
+
+    Layerwise reload puts a module's params on meta until it is reloaded, so reloading the drafter
+    as a whole would also take down the embedding and LM head it shares with the target.
+    """
+    shared = {id(module) for module in other.modules()}
+
+    @functools.cache
+    def is_clean(module: torch.nn.Module) -> bool:
+        return id(module) not in shared and all(is_clean(child) for child in module.children())
+
+    def pick(module: torch.nn.Module) -> list:
+        if is_clean(module):
+            return [module]
+        if id(module) in shared:
+            return []
+        return [m for child in module.children() for m in pick(child)]
+
+    return torch.nn.ModuleList(pick(model))
 
 
 def _plan_digest(keys_per_chunk: list) -> str:

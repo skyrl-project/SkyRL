@@ -96,8 +96,13 @@ class _Engine(SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, _VllmLikeEngine)
     pass
 
 
+class _ListSource(list):
+    """A list of (name, tensor) pairs with an instance ``__dict__``, as real sources have:
+    ``build_trainer_engine`` seeds the cached ``metadata`` there around vLLM's NCCL/IPC init."""
+
+
 def _source(*names):
-    return [(name, torch.zeros(1)) for name in names]
+    return _ListSource((name, torch.zeros(1)) for name in names)
 
 
 class TestDraftSessionMixin:
@@ -231,9 +236,11 @@ class TestBuildTrainerEngineDraftSource:
         assert seen["draft_factory_args"] == []
         assert seen["engine"].skyrl_draft_source is None
 
-    def test_sharded_rdt_refuses_before_rendezvous(self, monkeypatch):
-        with pytest.raises(ValueError, match="sharded_rdt cannot sync the spec-decode drafter"):
-            self._build(monkeypatch, {"method": "mtp"}, weight_sync_backend="sharded_rdt")
+    def test_sharded_rdt_builds_no_draft_source(self, monkeypatch):
+        """Its plan carries the MTP layers, which its engines bake into the drafter."""
+        seen = self._build(monkeypatch, {"method": "mtp"}, weight_sync_backend="sharded_rdt")
+        assert seen["draft_factory_args"] == []
+        assert seen["engine"].skyrl_draft_source is None
 
 
 class TestMegatronDraftParams:
@@ -293,7 +300,11 @@ class TestFilteredMegatronWeightSource:
 
         bridge = _Bridge()
         source = MegatronWeightSource(bridge, object(), torch.bfloat16, param_filter=is_megatron_draft_param)
-        assert [m.name for m in source.metadata()] == [n for n, _ in source]
-        assert [n for n, _ in source] == ["embedding.word_embeddings.weight", "mtp.layers.0.a", "mtp.layers.0.b"]
+        assert [m.name for m in source.metadata] == [n for n, _ in source.iter_full()]
+        assert [n for n, _ in source.iter_full()] == [
+            "embedding.word_embeddings.weight",
+            "mtp.layers.0.a",
+            "mtp.layers.0.b",
+        ]
         # One export call per pass keeps every group_key's tasks together.
         assert all(len(args) == 3 for args in bridge.tasks_args)

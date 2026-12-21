@@ -8,6 +8,7 @@ Automatically handles GPU placement:
 The trainer interacts with the worker dispatch if all models are always on GPU.
 """
 
+import asyncio
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -17,6 +18,7 @@ from ray import ObjectRef
 
 from skyrl.backends.skyrl_train.distributed.dispatch import (
     MeshDispatch,
+    OrderedRefs,
     WorkerOutput,
 )
 from skyrl.backends.skyrl_train.training_batch import (
@@ -83,11 +85,26 @@ class WorkerDispatch:
             name: GPUState(model_on_gpu=True, optimizer_on_gpu=(name != "ref")) for name in self._actor_groups.keys()
         }
 
+    @property
+    def _dp_balance_tokens(self) -> bool:
+        """True when ``trainer.balance_dp_tokens`` is on.
+
+        With False, dispatch, staging and output collection behave exactly as they did before
+        the token-balanced split existed.
+        """
+        trainer_cfg = getattr(getattr(self, "cfg", None), "trainer", None)
+        return getattr(trainer_cfg, "balance_dp_tokens", False) is True
+
     def register_actor_group(self, model: str, actor_group: PPORayActorGroup) -> None:
         self._actor_groups[model] = actor_group
         # Not initialized yet -- callers register, then call init_model(), which
         # records the model as resident.
         self._gpu_state[model] = GPUState(model_on_gpu=False, optimizer_on_gpu=False)
+
+    def unregister_actor_group(self, model: str) -> None:
+        """Undo ``register_actor_group``, e.g. after the model failed to initialize. Does not stop its workers."""
+        self._actor_groups.pop(model, None)
+        self._gpu_state.pop(model, None)
 
     # ------------------------------------------------------------------
     # Multi-LoRA: per-model adapter swap orchestration.
@@ -284,10 +301,14 @@ class WorkerDispatch:
         if loss_fn_config is not None:
             kwargs["loss_fn_config"] = loss_fn_config
 
-        refs = self._actor_groups[model].async_run_ray_method("mesh", "forward", data=data, **kwargs)
+        refs = self._actor_groups[model].async_run_ray_method(
+            "mesh", "forward", data=data, dp_balance_tokens=self._dp_balance_tokens, **kwargs
+        )
         results = deadline.ray_get(refs, "forward")
 
-        return WorkerOutput.cat(self._actor_groups[model].actor_infos, results)
+        return WorkerOutput.cat(
+            self._actor_groups[model].actor_infos, results, sample_order=getattr(refs, "sample_order", None)
+        )
 
     def forward_from_staged(
         self,
@@ -335,14 +356,16 @@ class WorkerDispatch:
             **kwargs,
         )
         results = deadline.ray_get(refs, "forward")
-        return WorkerOutput.cat(self._actor_groups[model].actor_infos, results)
+        return WorkerOutput.cat(
+            self._actor_groups[model].actor_infos, results, sample_order=getattr(chunk_refs, "sample_order", None)
+        )
 
     def stage_data(
         self,
         model: str,
         data: TrainingInputBatch,
         mini_batch_boundaries: List[Tuple[int, int]],
-    ) -> List[List[ObjectRef]]:
+    ) -> List[OrderedRefs]:
         """Pre-stage mini-batch chunks in the Ray object store.
 
         Call this once before the training loop so that all serialization is
@@ -355,10 +378,13 @@ class WorkerDispatch:
                 The i-th mini-batch is data[mini_batch_boundaries[i][0]:mini_batch_boundaries[i][1]].
 
         Returns:
-            ``result[i][dp_rank]`` - ObjectRef for mini-batch *i*, DP rank *dp_rank*.
+            ``result[i][dp_rank]`` - ObjectRef for mini-batch *i*, DP rank *dp_rank*. Each
+            ``result[i]`` carries the sample order of mini-batch *i*.
         """
         dp_size = self._actor_groups[model].actor_infos[0].rank.dp_size
-        return MeshDispatch.stage_chunks(dp_size, data, mini_batch_boundaries)
+        return MeshDispatch.stage_chunks(
+            dp_size, data, mini_batch_boundaries, dp_balance_tokens=self._dp_balance_tokens
+        )
 
     def forward_backward(
         self,
@@ -399,12 +425,16 @@ class WorkerDispatch:
         if loss_fn_config is not None:
             kwargs["loss_fn_config"] = loss_fn_config
 
-        refs = self._actor_groups[model].async_run_ray_method("mesh", "forward_backward", data, **kwargs)
+        refs = self._actor_groups[model].async_run_ray_method(
+            "mesh", "forward_backward", data, dp_balance_tokens=self._dp_balance_tokens, **kwargs
+        )
         statuses = deadline.ray_get(refs, "forward_backward")
 
         self._save_memory_snapshot(model, "forward_backward")
 
-        return WorkerOutput.cat(self._actor_groups[model].actor_infos, statuses)
+        return WorkerOutput.cat(
+            self._actor_groups[model].actor_infos, statuses, sample_order=getattr(refs, "sample_order", None)
+        )
 
     def forward_backward_from_staged(
         self,
@@ -450,7 +480,9 @@ class WorkerDispatch:
         statuses = deadline.ray_get(refs, "forward_backward")
 
         self._save_memory_snapshot(model, "forward_backward")
-        return WorkerOutput.cat(self._actor_groups[model].actor_infos, statuses)
+        return WorkerOutput.cat(
+            self._actor_groups[model].actor_infos, statuses, sample_order=getattr(chunk_refs, "sample_order", None)
+        )
 
     def optim_step(self, model: str, model_id: Optional[str] = None) -> Optional[float]:
         """Run optimizer step. For single-tenant training, the model should already be on GPU from forward_backward.
@@ -469,17 +501,31 @@ class WorkerDispatch:
         self._save_memory_snapshot(model, "optim_step")
         return grad_norms[0]
 
-    def set_lr(self, model: str, learning_rate: float, model_id: Optional[str] = None) -> None:
-        """Set learning rate for model's optimizer.
+    def mtp_grad_norm(self, model: str) -> Optional[float]:
+        """The MTP heads' own pre-clip grad norm from the last ``optim_step``, for the ``mtp_grad_norm`` metric.
 
-        This directly updates the optimizer's param_groups on all workers,
-        bypassing the scheduler. Useful for external learning rate schedules.
+        The separate grad clip (``mtp/grad_clip.py``) stores it on each worker's optimizer, and every rank holds
+        the same value (a collective reduction), so rank 0's is returned; ``optim_step`` itself returns the
+        policy's norm. None after a step skipped on inf/nan grads.
+        """
+        refs = self._actor_groups[model].async_run_ray_method("pass_through", "mtp_grad_norm")
+        return deadline.ray_get(refs, "mtp_grad_norm")[0]
+
+    def set_optimizer_hparams(self, model: str, adam_params, model_id: Optional[str] = None) -> None:
+        """Apply the request's AdamParams to the model's optimizer on all workers.
+
+        lr, betas, eps and weight_decay are written into the optimizer's param groups
+        (replacing the scheduler-managed lr), and grad_clip_norm becomes the per-step
+        clip. Directly updates the param_groups, bypassing the scheduler; useful for
+        external optimization schedules (e.g. from Tinker).
         """
         self._ensure_on_gpu(model, need_optimizer=True, need_model=False)
         self.ensure_active_adapter(model, model_id)
         deadline.ray_get(
-            self._actor_groups[model].async_run_ray_method("pass_through", "set_lr", learning_rate=learning_rate),
-            "set_lr",
+            self._actor_groups[model].async_run_ray_method(
+                "pass_through", "set_optimizer_hparams", adam_params=adam_params
+            ),
+            "set_optimizer_hparams",
         )
 
     def set_algorithm_config(self, model: str, **kwargs) -> None:
@@ -568,6 +614,59 @@ class WorkerDispatch:
             logger.warning(f"[profiler] dump_profiler_summary dispatch for {model} failed: {e}")
             return None
 
+    def get_device_name(self, model: str) -> str:
+        """Returns the CUDA device name of ``model``'s first worker, or ``""`` if the call fails."""
+        actor = self._actor_groups[model]._actor_handlers[0]
+        try:
+            return deadline.ray_get(actor.get_device_name.remote(), "get_device_name")
+        except deadline.StepTimeoutError:
+            raise
+        except Exception as e:
+            logger.warning(f"[mfu] get_device_name dispatch for {model} failed: {e}")
+            return ""
+
+    def pop_train_compute_seconds(self, model: str) -> Optional[float]:
+        """Returns the slowest worker's seconds in ``forward_backward`` and ``optim_step``.
+
+        Counts time since the previous call and resets every worker's count. Returns None when the
+        backend doesn't track it or the call fails; this is telemetry.
+        """
+        if model not in self._actor_groups:
+            return None
+        refs = self._actor_groups[model].async_run_ray_method("pass_through", "pop_train_compute_seconds")
+        try:
+            seconds = [s for s in deadline.ray_get(refs, "pop_train_compute_seconds") if s is not None]
+        except deadline.StepTimeoutError:
+            raise
+        except Exception as e:
+            logger.warning(f"[mfu] pop_train_compute_seconds dispatch for {model} failed: {e}")
+            return None
+        return max(seconds) if seconds else None
+
+    def model_flops(
+        self, model: str, num_seqs: int, seqlen_sum: int, seqlen_squared_sum: int
+    ) -> Optional[Dict[str, float]]:
+        """Returns the forward + backward model FLOPs of a batch with these per-document statistics.
+
+        Every rank holds the same model config, so only the first worker is asked. Returns None
+        when the backend can't estimate FLOPs or the call fails; this is telemetry.
+        """
+        if model not in self._actor_groups:
+            return None
+        actor = self._actor_groups[model]._actor_handlers[0]
+        try:
+            return deadline.ray_get(
+                actor.model_flops.remote(
+                    num_seqs=num_seqs, seqlen_sum=seqlen_sum, seqlen_squared_sum=seqlen_squared_sum
+                ),
+                "model_flops",
+            )
+        except deadline.StepTimeoutError:
+            raise
+        except Exception as e:
+            logger.warning(f"[mfu] model_flops dispatch for {model} failed: {e}")
+            return None
+
     def _save_memory_snapshot(self, model: str, tag: str) -> None:
         """Save memory snapshot on workers."""
         deadline.ray_get(
@@ -577,23 +676,35 @@ class WorkerDispatch:
             "save_memory_snapshot",
         )
 
-    def save_checkpoint(self, model: str, ckpt_dir: str, tokenizer=None, model_id: Optional[str] = None) -> None:
-        """Save checkpoint for model."""
+    def save_checkpoint(self, model: str, ckpt_dir: str, tokenizer=None, model_id: Optional[str] = None) -> bool:
+        """Save checkpoint for model.
+
+        Returns ``True`` if the checkpoint is complete when this returns. Returns ``False`` if part
+        of the write continues in the background.
+        """
         self._ensure_on_gpu(model, need_optimizer=True, need_model=True)
         self.ensure_active_adapter(model, model_id)
 
-        deadline.ray_get(
+        complete = deadline.ray_get(
             self._actor_groups[model].async_run_ray_method(
                 "pass_through", "save_checkpoint", ckpt_dir=ckpt_dir, tokenizer=tokenizer
             ),
             "save_checkpoint",
         )
+        return all(complete)
 
     def finalize_pending_saves(self, model: str) -> None:
         """Block until any in-flight async checkpoint write for ``model`` completes."""
         deadline.ray_get(
             self._actor_groups[model].async_run_ray_method("pass_through", "finalize_pending_saves"),
             "finalize_pending_saves",
+        )
+
+    def release_optimizer_state_files(self, model: str) -> None:
+        """Delete ``model``'s optimizer state files at the end of training (no-op unless it keeps any)."""
+        deadline.ray_get(
+            self._actor_groups[model].async_run_ray_method("pass_through", "release_optimizer_state_files"),
+            "release_optimizer_state_files",
         )
 
     def load_checkpoint(
@@ -741,9 +852,12 @@ class WorkerDispatch:
             self.empty_cache("policy")
             return
 
-        is_sleeping = await self._inference_engine_client.is_sleeping()
-        if not is_sleeping:
-            await self._inference_engine_client.sleep()
+        # Engines that hold frozen requests already freed the GPU memory. `sleep()` would abort
+        # those requests, so do not call it for them.
+        if not self._engines_hold_frozen_requests():
+            is_sleeping = await self._inference_engine_client.is_sleeping()
+            if not is_sleeping:
+                await self._inference_engine_client.sleep()
 
         offload_optimizer = self.cfg.trainer.policy.optimizer_config.offload_after_step
         self._ensure_on_gpu(
@@ -769,6 +883,34 @@ class WorkerDispatch:
             "policy",
             offload_optimizer=self.cfg.trainer.policy.optimizer_config.offload_after_step,
             offload_model=True,
+        )
+
+    def _engines_hold_frozen_requests(self) -> bool:
+        """True while the colocated inference engines sleep with paused requests.
+
+        See ``RemoteInferenceClient.sleep_with_frozen_requests``. Other client classes do not have
+        the attribute. The comparison with ``True`` keeps a mock client, whose attributes are all
+        truthy, on the default path."""
+        return self.colocate_all and getattr(self._inference_engine_client, "requests_frozen_asleep", False) is True
+
+    def _assert_frozen_requests_have_a_kv_cache_source(self) -> None:
+        """Reject a weight sync that would resume frozen requests on an empty KV cache.
+
+        ``sleep_with_frozen_requests(offload_kv=False)`` discards the KV cache. The paused requests
+        are then correct only when the weight sync resets the prefix cache, so that the inference
+        engine prefills them again. The condition is the one of ``Worker._should_reset_prefix_cache``.
+        The comparison with ``False`` keeps a mock client on the default path."""
+        if getattr(self._inference_engine_client, "frozen_kv_offloaded", True) is not False:
+            return
+        fully_async_cfg = self.cfg.trainer.fully_async
+        resets_prefix_cache = self.cfg.generator.inference_engine.enable_prefix_caching and (
+            not fully_async_cfg.enabled or fully_async_cfg.clear_kv_cache_on_weight_sync
+        )
+        assert resets_prefix_cache, (
+            "The inference engines sleep with frozen requests and discarded the KV cache "
+            "(offload_kv=False), but this weight sync does not reset the prefix cache. The paused requests "
+            "would continue on an empty KV cache. Set trainer.fully_async.clear_kv_cache_on_weight_sync=true "
+            "with generator.inference_engine.enable_prefix_caching=true, or sleep with offload_kv=True."
         )
 
     def _is_lora_no_merge(self) -> bool:
@@ -798,8 +940,19 @@ class WorkerDispatch:
 
         adapter_only_sync = self.colocate_all and self._is_lora_no_merge()
 
-        def _broadcast_and_finish() -> None:
+        def _transfer() -> None:
+            self._broadcast_to_inference_engines(self._inference_engine_client, model_id=model_id)
+            self._finish_weight_sync(adapter_only_sync=adapter_only_sync)
+
+        async def _broadcast_and_finish() -> None:
             """The weight transfer proper, timed on its own.
+
+            The transfer blocks on ``ray.get`` for the whole broadcast, so it runs in a
+            worker thread: on the event loop it would stall every coroutine sharing the
+            loop (the fully-async generators) and expire their timeouts. A cancellation
+            waits for the transfer to finish before propagating (chained to the transfer's
+            error, if any), so the enclosing resume bracket never resumes generation onto
+            partially transferred weights.
 
             ``last_weight_sync_seconds`` is surfaced as
             ``timing/sync_weights_only_transfer`` via :meth:`get_timing_metrics`,
@@ -807,8 +960,17 @@ class WorkerDispatch:
             enclosing pause/resume bracket too.
             """
             start = time.perf_counter()
-            self._broadcast_to_inference_engines(self._inference_engine_client, model_id=model_id)
-            self._finish_weight_sync(adapter_only_sync=adapter_only_sync)
+            with deadline.operation("broadcast_to_inference_engines"):
+                transfer = asyncio.ensure_future(asyncio.to_thread(_transfer))
+                cancelled = False
+                while not transfer.done():
+                    try:
+                        await asyncio.wait({transfer})
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError() from transfer.exception()
+                transfer.result()
             self.last_weight_sync_seconds = time.perf_counter() - start
 
         # Sync weights to inference engine
@@ -816,9 +978,20 @@ class WorkerDispatch:
         # Make the requested adapter live on every worker before broadcasting
         # — otherwise we'd export some other tenant's LoRA weights to vLLM.
         self.ensure_active_adapter("policy", model_id, require_model_resident=not adapter_only_sync)
-        if self.colocate_all:
+        if self._engines_hold_frozen_requests():
+            # The partial-rollout trainer froze the in-flight requests and slept the allocator
+            # (`sleep_with_frozen_requests`). Wake the allocator directly, so the scheduler stays
+            # paused until the KV cache is back. If the transfer fails, keep the engines asleep and
+            # the requests paused: the trainer model is still on the shared GPUs, and the error
+            # ends the run.
+            self._assert_frozen_requests_have_a_kv_cache_source()
+            await self._inference_engine_client.wake_for_weight_sync(tags=["weights"])
+            await _broadcast_and_finish()
+            await self._inference_engine_client.wake_for_weight_sync(tags=["kv_cache"])
+            await self._inference_engine_client.resume_generation()
+        elif self.colocate_all:
             await self._inference_engine_client.wake_up(tags=["weights"])
-            _broadcast_and_finish()
+            await _broadcast_and_finish()
             await self._inference_engine_client.wake_up(tags=["kv_cache"])
         else:
             strategy = self.cfg.trainer.strategy
@@ -826,8 +999,24 @@ class WorkerDispatch:
             if is_lora and not (
                 strategy == "megatron" and self.cfg.trainer.policy.megatron_config.lora_config.merge_lora
             ):
-                # in-place lora case (mostly for multi-tenant training) - no need to pause - can just rely on load_lora_adapter to swap adapter in place
-                _broadcast_and_finish()
+                if self.cfg.generator.inference_engine.data_parallel_size > 1:
+                    # Under data parallelism the DP ranks step in lockstep; pause first so every rank is idle.
+                    # - memory sync: the update is a collective RPC on every vLLM worker. A rank that enters the
+                    #   weight receive stops stepping, and a rank still in a generation step then blocks in the DP
+                    #   all-reduce forever (and the sync never completes).
+                    # - disk sync: each DP rank swaps the adapter whenever its own load_lora_adapter lands, so with
+                    #   expert parallelism a single forward can mix old and new adapter weights across ranks.
+                    # TODO: this pauses every adapter's generation on each tenant's sync; consider an engine-side
+                    # swap at a common DP step instead of a global pause.
+                    await self._inference_engine_client.pause_generation()
+                    async with cleanup_preserving_primary(
+                        self._inference_engine_client.resume_generation, "resume_generation"
+                    ):
+                        await _broadcast_and_finish()
+                else:
+                    # in-place lora case (mostly for multi-tenant training) on a single DP rank - no need to pause -
+                    # can just rely on load_lora_adapter to swap adapter in place
+                    await _broadcast_and_finish()
             elif self.cfg.generator.inference_engine.offload_kv_for_weight_sync:
                 # Sleep the engine to free GPU memory during the sync (wake weights,
                 # broadcast, wake KV cache) so gpu_memory_utilization can run higher.
@@ -843,9 +1032,14 @@ class WorkerDispatch:
                         self._inference_engine_client.resume_generation, "resume_generation"
                     ):
                         await self._inference_engine_client.sleep_for_weight_sync(offload_kv=offload_kv)
-                        await self._inference_engine_client.wake_for_weight_sync(tags=["weights"])
-                        _broadcast_and_finish()
-                        await self._inference_engine_client.wake_for_weight_sync(tags=["kv_cache"])
+                        # Wake the KV cache even if the sync fails, so the resume above never
+                        # schedules the frozen requests onto a sleeping KV cache.
+                        async with cleanup_preserving_primary(
+                            lambda: self._inference_engine_client.wake_for_weight_sync(tags=["kv_cache"]),
+                            "wake_for_weight_sync(kv_cache)",
+                        ):
+                            await self._inference_engine_client.wake_for_weight_sync(tags=["weights"])
+                            await _broadcast_and_finish()
                 else:
                     # Synchronous trainer: generation is complete at sync time, so there
                     # are no in-flight requests to preserve. A plain sleep (discards KV,
@@ -855,20 +1049,20 @@ class WorkerDispatch:
                         lambda: self._inference_engine_client.wake_up(tags=["kv_cache"]), "wake_up(kv_cache)"
                     ):
                         await self._inference_engine_client.wake_up(tags=["weights"])
-                        _broadcast_and_finish()
+                        await _broadcast_and_finish()
             else:
                 # Non-colocated single tenant: pause generation to prevent in-flight requests from
                 # reading partially-updated weights during the NCCL broadcast.
                 if self.cfg.generator.inference_engine.weight_sync_backend == "delta":
                     # Delta disk sync performs publish/fetch before pausing and
                     # pauses internally only around the final reload.
-                    _broadcast_and_finish()
+                    await _broadcast_and_finish()
                 else:
                     await self._inference_engine_client.pause_generation()
                     async with cleanup_preserving_primary(
                         self._inference_engine_client.resume_generation, "resume_generation"
                     ):
-                        _broadcast_and_finish()
+                        await _broadcast_and_finish()
 
         # Advance the policy version so prefix-cache salting isolates blocks from the previous weights
         # (see `GeneratorConfig.use_cache_salt`).
