@@ -63,15 +63,7 @@ The agent is given a maximum of 6 turns to generate a valid SQL query with the c
 
 ## Data Preparation
 
-First, follow the data preparation instructions (see `\<skyrl-sql-data\>` section) to download the dataset, as well as the database files (note that
-the database files are quite large - around 50GB in total). We reproduce the commands here:
-
-```bash
-hf download NovaSky-AI/SkyRL-SQL-653-data-newfmt --local-dir $HOME/data/sql --repo-type dataset
-hf download seeklhy/OmniSQL-datasets data.zip --repo-type dataset --local-dir <path_to_file.zip>
-unzip <path_to_file.zip>
-
-```
+Follow the [SkyRL-SQL recipe](../recipes/skyrl-sql#data-preparation) to download the dataset and databases and prepare `train_nonempty.parquet` for `run_skyrl_sql.sh`.
 
 ## Training Configuration
 
@@ -106,7 +98,7 @@ uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_base \
     generator.use_conversation_multi_turn=false \
 
     #### data configuration
-    data.train_data="['$DATA_DIR/train.parquet']" \
+    data.train_data="['$DATA_DIR/train_nonempty.parquet']" \
     data.val_data="['$DATA_DIR/validation.parquet']" \
 
     #### Placement configuration - note since we set use_kl_loss=false below, we don't need to use a ref model
