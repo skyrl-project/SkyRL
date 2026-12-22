@@ -29,6 +29,7 @@ from skyrl.train.utils.utils import (
     _validate_expert_nvfp4_cfg,
     prepare_runtime_environment,
     validate_cfg,
+    validate_generator_cfg,
     validate_inference_engine_cfg,
     validate_megatron_cfg,
     validate_optimizer_offload_to_disk_cfg,
@@ -50,6 +51,55 @@ def _make_validated_test_config():
     cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
     cfg.trainer.critic_mini_batch_size = cfg.trainer.train_batch_size
     return cfg
+
+
+def test_vlm_lora_requires_explicit_tower_support(monkeypatch):
+    monkeypatch.setattr(train_utils, "check_is_vlm", lambda _: True)
+    cfg = _make_validated_test_config()
+    cfg.trainer.strategy = "fsdp"
+    cfg.trainer.policy.model.lora.rank = 8
+    cfg.generator.max_input_length = cfg.trainer.max_prompt_length
+
+    with pytest.raises(ValueError, match=r"engine_init_kwargs.enable_tower_connector_lora=true"):
+        validate_generator_cfg(cfg)
+
+
+def test_vlm_lora_accepts_explicit_tower_support(monkeypatch):
+    monkeypatch.setattr(train_utils, "check_is_vlm", lambda _: True)
+    cfg = _make_validated_test_config()
+    cfg.trainer.strategy = "fsdp"
+    cfg.trainer.policy.model.lora.rank = 8
+    cfg.generator.max_input_length = cfg.trainer.max_prompt_length
+    cfg.generator.inference_engine.engine_init_kwargs["enable_tower_connector_lora"] = True
+
+    validate_generator_cfg(cfg)
+
+
+def test_vlm_lora_pd_requires_tower_support_on_both_roles(monkeypatch):
+    monkeypatch.setattr(train_utils, "check_is_vlm", lambda _: True)
+    cfg = _make_validated_test_config()
+    cfg.trainer.strategy = "fsdp"
+    cfg.trainer.policy.model.lora.rank = 8
+    cfg.generator.max_input_length = cfg.trainer.max_prompt_length
+    ie_cfg = cfg.generator.inference_engine
+    ie_cfg.enable_pd = True
+    ie_cfg.num_engines = 2
+    ie_cfg.num_prefill = 1
+    for role in ("prefill", "decode"):
+        setattr(
+            ie_cfg,
+            f"{role}_init_kwargs",
+            {"kv_transfer_config": {"kv_connector": "NixlConnector"}, "enable_tower_connector_lora": True},
+        )
+
+    validate_generator_cfg(cfg)
+
+    for role in ("prefill", "decode"):
+        kwargs = getattr(ie_cfg, f"{role}_init_kwargs")
+        del kwargs["enable_tower_connector_lora"]
+        with pytest.raises(ValueError, match=rf"{role}_init_kwargs.enable_tower_connector_lora=true"):
+            validate_generator_cfg(cfg)
+        kwargs["enable_tower_connector_lora"] = True
 
 
 # Helper dataclasses for testing
@@ -180,6 +230,13 @@ def test_trainer_config_rejects_invalid_vocab_entropy_chunking(field_name, value
         TrainerConfig(**{field_name: value})
 
 
+def test_trainer_config_hf_export_dtype():
+    assert TrainerConfig().hf_export_dtype is None
+    assert TrainerConfig(hf_export_dtype="bfloat16").hf_export_dtype == "bfloat16"
+    with pytest.raises(ValueError, match="hf_export_dtype"):
+        TrainerConfig(hf_export_dtype="bf16")
+
+
 def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
     monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
@@ -187,6 +244,20 @@ def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     env_vars = prepare_runtime_environment(example_dummy_config())
 
     assert env_vars["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] == "1"
+
+
+@pytest.mark.parametrize("value", ["0", None])
+def test_runtime_env_forwards_the_libfabric_shm_workaround(monkeypatch, value):
+    """FI_EFA_ENABLE_SHM_TRANSFER=0 (issue 2850) must reach the Ray workers that create a NIXL agent."""
+    monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
+    if value is None:
+        monkeypatch.delenv("FI_EFA_ENABLE_SHM_TRANSFER", raising=False)
+    else:
+        monkeypatch.setenv("FI_EFA_ENABLE_SHM_TRANSFER", value)
+
+    env_vars = prepare_runtime_environment(example_dummy_config())
+
+    assert env_vars.get("FI_EFA_ENABLE_SHM_TRANSFER") == value
 
 
 def test_runtime_env_supports_fsdp_without_megatron_configs(monkeypatch):
@@ -685,6 +756,77 @@ def test_sample_support_capture_rejects_unsupported_sampling_modifiers(override,
                 override,
             ]
         )
+
+
+def test_candidate_capture_sets_its_own_width_under_untruncated_sampling():
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "generator.inference_engine.enable_return_sample_support_set=true",
+            "generator.inference_engine.candidate_top_k=16",
+            "generator.sampling_params.top_k=-1",
+        ]
+    )
+    assert cfg.generator.inference_engine.candidate_top_k == 16
+    with pytest.raises(ValueError, match="top_k > 1"):
+        SkyRLTrainConfig.from_cli_overrides(
+            ["generator.inference_engine.enable_return_sample_support_set=true", "generator.sampling_params.top_k=-1"]
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "generator.sampling_params.top_k=50",
+        "generator.sampling_params.top_p=0.95",
+        "generator.sampling_params.min_p=0.05",
+    ],
+)
+def test_candidate_capture_rejects_a_truncated_sampler(override):
+    with pytest.raises(ValueError, match="candidate_top_k needs an untruncated sampler"):
+        SkyRLTrainConfig.from_cli_overrides(
+            [
+                "generator.inference_engine.enable_return_sample_support_set=true",
+                "generator.inference_engine.candidate_top_k=16",
+                override,
+            ]
+        )
+
+
+@pytest.mark.parametrize("width", [1, 0, -4])
+def test_candidate_capture_rejects_a_width_of_one_or_less(width):
+    with pytest.raises(ValueError, match="candidate_top_k must be greater than 1"):
+        SkyRLTrainConfig.from_cli_overrides(
+            [
+                "generator.inference_engine.enable_return_sample_support_set=true",
+                f"generator.inference_engine.candidate_top_k={width}",
+            ]
+        )
+
+
+def test_candidate_capture_rejects_sample_support_replay():
+    with pytest.raises(ValueError, match="unset candidate_top_k"):
+        SkyRLTrainConfig.from_cli_overrides(
+            [
+                "trainer.algorithm.enable_sample_support_replay=true",
+                "generator.inference_engine.enable_return_sample_support_set=true",
+                "generator.inference_engine.candidate_top_k=16",
+                "generator.sampling_params.top_k=8",
+            ]
+        )
+
+
+def test_member_logprobs_require_support_capture():
+    with pytest.raises(ValueError, match="enable_return_sample_support_logprobs requires"):
+        SkyRLTrainConfig.from_cli_overrides(["generator.inference_engine.enable_return_sample_support_logprobs=true"])
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "generator.inference_engine.enable_return_sample_support_set=true",
+            "generator.inference_engine.candidate_top_k=16",
+            "generator.inference_engine.enable_return_sample_support_logprobs=true",
+            "generator.sampling_params.top_k=-1",
+        ]
+    )
+    assert cfg.generator.inference_engine.enable_return_sample_support_logprobs is True
 
 
 def test_routed_expert_capture_rejects_the_vision_language_generator():
@@ -1782,11 +1924,12 @@ def _cp2_megatron_config():
     return cfg
 
 
-def test_megatron_validation_refuses_mtp_with_cp():
+def test_megatron_validation_refuses_distribution_mtp_with_cp():
     cfg = _cp2_megatron_config()
     cfg.trainer.mtp.enabled = True
+    cfg.trainer.mtp.loss_type = "distribution"
 
-    with pytest.raises(ValueError, match="mtp.enabled=true is not supported with context_parallel_size > 1"):
+    with pytest.raises(ValueError, match="'distribution' does not support context_parallel_size > 1"):
         train_utils.validate_megatron_cfg(cfg)
 
 

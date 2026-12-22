@@ -39,7 +39,7 @@ from megatron.core.utils import make_viewless_tensor
 from torch import Tensor
 
 from skyrl.backends.skyrl_train.patches.megatron.mcore_ext.mhc_transformer_layer import (
-    chunked_mlp,
+    run_mlp,
 )
 from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.modules import (
     Qwen4ExpFinalMixer,
@@ -170,7 +170,7 @@ class Qwen4ExpTransformerLayer(TransformerLayer):
         mlp_in, moe_padding_mask, _, moe_unflatten_mbs = self._maybe_unflatten_for_moe(
             mlp_in, padding_mask, None, packed_seq_params
         )
-        mlp_out, mlp_bias = chunked_mlp(self.mlp, mlp_in, moe_padding_mask, self.config.mlp_chunks_for_training)
+        mlp_out, mlp_bias = run_mlp(self, mlp_in, moe_padding_mask, None, packed_seq_params)
         if moe_unflatten_mbs is not None:
             mlp_out = self._maybe_reflatten_from_moe(mlp_out, packed_seq_params, moe_unflatten_mbs)
         if mlp_bias is not None:

@@ -20,13 +20,12 @@ from megatron.bridge.models.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
     GatedMLPMapping,
+    HCAlphaMapping,
     ReplicatedMapping,
 )
 from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
     DeepSeekV4Bridge,
     _dsv4_use_mxfp4_export,
-    _HCAlphaMapping,
-    _HCAlphaSecondaryMapping,
 )
 from megatron.bridge.models.deepseek.deepseek_v4_hybrid_provider import (
     DeepSeekV4HybridModelProvider,
@@ -219,14 +218,9 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
             mappings = [
                 ReplicatedMapping(f"{prefix}.mapping_proj.weight", f"{ck}.hc_{kind}_fn"),
                 ReplicatedMapping(f"{prefix}.bias", f"{ck}.hc_{kind}_base"),
-                _HCAlphaMapping(
-                    megatron_pre=f"{prefix}.alpha_pre",
-                    megatron_post=f"{prefix}.alpha_post",
-                    megatron_res=f"{prefix}.alpha_res",
-                    hf_param=f"{ck}.hc_{kind}_scale",
-                ),
-                _HCAlphaSecondaryMapping(f"{prefix}.alpha_post", f"{ck}.hc_{kind}_scale", 1),
-                _HCAlphaSecondaryMapping(f"{prefix}.alpha_res", f"{ck}.hc_{kind}_scale", 2),
+                HCAlphaMapping(f"{prefix}.alpha_pre", f"{ck}.hc_{kind}_scale", 0),
+                HCAlphaMapping(f"{prefix}.alpha_post", f"{ck}.hc_{kind}_scale", 1),
+                HCAlphaMapping(f"{prefix}.alpha_res", f"{ck}.hc_{kind}_scale", 2),
             ]
             return mappings
 

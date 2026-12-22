@@ -18,6 +18,7 @@ from skyrl.backends.skyrl_train.training_batch import (
     PACKED_BATCH_FIELD_TYPES,
     TensorList,
 )
+from skyrl.backends.skyrl_train.utils.device import device_module, device_type
 from skyrl.backends.skyrl_train.utils.packed_tensor import PackedTensor
 from skyrl.backends.skyrl_train.utils.sample_support import PackedSampleSupport
 
@@ -89,10 +90,13 @@ class Experience:
     # Per-row sub-sequence lengths for sequence packing (one 1-D int tensor per
     # packed row); ``None`` when packing is off.
     sub_seq_lengths: Optional[TensorList] = None
+    real_sample_mask: Optional[Bool[torch.Tensor, "batch"]] = None  # noqa: F821
 
     @torch.no_grad()
     def to_device(self, device: torch.device) -> None:
         self.sequences = to(self.sequences, device)
+        if self.real_sample_mask is not None:
+            self.real_sample_mask = self.real_sample_mask.to(device)
         if self.action_log_probs is not None:
             self.action_log_probs = to(self.action_log_probs, device)
         if self.base_action_log_probs is not None:
@@ -126,6 +130,8 @@ class Experience:
 
     def pin_memory(self):
         self.sequences = pin_memory(self.sequences)
+        if self.real_sample_mask is not None:
+            self.real_sample_mask = self.real_sample_mask.pin_memory()
         if self.action_log_probs is not None:
             self.action_log_probs = pin_memory(self.action_log_probs)
         if self.base_action_log_probs is not None:
@@ -351,7 +357,9 @@ class NaiveReplayBuffer(ABC):
         self.limit = limit
         self.cpu_offload = cpu_offload
         self.target_device = (
-            torch.device(f"cuda:{torch.cuda.current_device()}") if torch.cuda.is_available() else torch.device("cpu")
+            torch.device(f"{device_type()}:{device_module().current_device()}")
+            if device_module().is_available()
+            else torch.device("cpu")
         )
         self.items: List[BufferItem] = []
 

@@ -27,6 +27,7 @@ from peft.utils.save_and_load import get_peft_model_state_dict
 from torch.distributed import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh
 
+from skyrl.backends.skyrl_train.utils.device import device_module, device_type
 from skyrl.train.config import FSDPConfig
 
 if version.parse(torch.__version__) >= version.parse("2.6"):
@@ -49,8 +50,8 @@ else:
 
 def init_fn(x: torch.nn.Module):
     if torch.distributed.get_rank() != 0:
-        x = x.to_empty(device=torch.cuda.current_device(), recurse=False)
-        torch.cuda.empty_cache()
+        x = x.to_empty(device=device_module().current_device(), recurse=False)
+        device_module().empty_cache()
     return x
 
 
@@ -75,12 +76,12 @@ def offload_fsdp2_model_to_cpu(model, empty_cache: bool = True):
                 module._buffers[key] = torch.empty(buf.shape, dtype=buf.dtype, device="cpu")
     model.to("cpu", non_blocking=True)
     if empty_cache:
-        torch.cuda.empty_cache()
+        device_module().empty_cache()
 
 
 @torch.no_grad()
 def load_fsdp2_model_to_gpu(model):
-    device = torch.cuda.current_device()
+    device = device_module().current_device()
     model.to(device, non_blocking=True)
 
 
@@ -122,9 +123,9 @@ def _sync_non_persistent_buffers(model: torch.nn.Module, loaded_sd: dict):
             if buf is None:
                 continue
             if dist.get_rank() == 0:
-                src = buf.detach().cuda()
+                src = buf.detach().to(device_type())
             else:
-                src = torch.empty(buf.shape, dtype=buf.dtype, device="cuda")
+                src = torch.empty(buf.shape, dtype=buf.dtype, device=device_type())
             dist.broadcast(src, src=0)
             module._buffers[key] = src.cpu()
 
@@ -206,6 +207,39 @@ def fsdp2_get_full_state_dict(model: torch.nn.Module, cpu_offload=True, rank0_on
     return state_dict
 
 
+def fsdp2_get_full_state_dict_in_dtype(model: torch.nn.Module, dtype: torch.dtype) -> dict:
+    """Full state dict on rank 0's CPU, with floating-point tensors cast to ``dtype`` on the GPU.
+
+    Unlike ``fsdp2_get_full_state_dict``, which copies the stored (e.g. fp32) tensors to CPU, this
+    gathers one tensor at a time, casts it on the GPU, and only then copies it to rank 0's CPU, so the
+    device-to-host copy and rank 0's host memory scale with ``dtype``. GPU memory holds one unsharded
+    tensor at a time. Must be called on all ranks; returns an empty dict on the other ranks.
+    """
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+    from torch.distributed.tensor import DTensor
+
+    # Sharded state dict: same keys as the full one, but nothing is gathered or copied yet.
+    sharded = get_model_state_dict(model, options=StateDictOptions(full_state_dict=False, cpu_offload=False))
+    device = torch.device("cuda", torch.cuda.current_device())
+    is_rank_0 = dist.get_rank() == 0
+    state_dict = {}
+    for name, tensor in sharded.items():
+        if isinstance(tensor, DTensor):
+            # A CPU-offloaded model keeps its shards on CPU; the all-gather needs them on the GPU.
+            full = tensor.to(device).full_tensor()
+        else:
+            full = tensor.to(device)
+        if full.is_floating_point():
+            full = full.to(dtype)
+        if is_rank_0:
+            state_dict[name] = full.cpu()
+        del full
+    return state_dict
+
+
 def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
     """model: AutoModelForCausalLM"""
     assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
@@ -246,17 +280,17 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
         parameters = list(parameters)
     grads = [p.grad for p in parameters if p.grad is not None]
     total_norm = _get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
-    total_norm = total_norm.to(torch.cuda.current_device(), non_blocking=True)
+    total_norm = total_norm.to(device_module().current_device(), non_blocking=True)
     _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
     return total_norm
 
 
 def create_device_mesh(world_size, fsdp_size):
     if fsdp_size < 0 or fsdp_size >= world_size:
-        device_mesh = init_device_mesh("cuda", mesh_shape=(world_size,), mesh_dim_names=["fsdp"])
+        device_mesh = init_device_mesh(device_type(), mesh_shape=(world_size,), mesh_dim_names=["fsdp"])
     else:
         device_mesh = init_device_mesh(
-            "cuda", mesh_shape=(world_size // fsdp_size, fsdp_size), mesh_dim_names=["ddp", "fsdp"]
+            device_type(), mesh_shape=(world_size // fsdp_size, fsdp_size), mesh_dim_names=["ddp", "fsdp"]
         )
     return device_mesh
 
@@ -355,7 +389,7 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
                 for param_name, param in sub_lora_params.items()
             }
             lora_params.update(sub_lora_params)
-            torch.cuda.empty_cache()
+            device_module().empty_cache()
     return lora_params
 
 
@@ -369,5 +403,5 @@ def collect_lora_params(module) -> OrderedDict:
         name: param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
         for name, param in lora_params.items()
     }
-    torch.cuda.empty_cache()
+    device_module().empty_cache()
     return lora_params

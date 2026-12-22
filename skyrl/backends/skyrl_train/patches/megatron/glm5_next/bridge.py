@@ -28,6 +28,16 @@ from skyrl.backends.skyrl_train.patches.megatron.glm5_next.provider import (
 # Sinkhorn epsilon hard-coded in megatron-core's HyperConnectionModule (``_MHC_SINKHORN_EPS``).
 _MCORE_MHC_EPS = 1e-6
 
+# megatron-bridge registers its own ``GLM53FlashBridge`` (a VLM wrapper over ``HybridModel``,
+# NVIDIA-NeMo/Megatron-Bridge#6044) for this architecture under the transformers class, and
+# AutoBridge prefers a class entry to a class-name entry. Register under the same key, so that
+# this bridge replaces it (the registry keeps the last registration).
+# ``MegatronWorker.init_configs`` checks the result.
+try:
+    from transformers import Glm5NextForConditionalGeneration as _HF_SOURCE
+except ImportError:  # transformers without the glm5_next classes: remote-code checkpoints
+    _HF_SOURCE = "Glm5NextForConditionalGeneration"
+
 
 class HyperConnectionScaleMapping(MegatronParamMapping):
     """Map the HF ``hc_*_scale`` tensor ([3] = [alpha_pre, alpha_post, alpha_res]) to Megatron's
@@ -101,7 +111,7 @@ class HyperConnectionScaleSliceMapping(MegatronParamMapping):
 
 
 @MegatronModelBridge.register_bridge(
-    source="Glm5NextForConditionalGeneration",
+    source=_HF_SOURCE,
     target=GPTModel,
     provider=Glm5NextModelProvider,
     model_type="glm5_next",
@@ -214,8 +224,12 @@ class Glm5NextBridge(MegatronModelBridge):
         provider.enable_mhc_connections = bool(getattr(text_config, "mhc", True))
         provider.mhc_num_residual_streams = text_config.hc_mult
         provider.mhc_sinkhorn_iterations = text_config.hc_sinkhorn_iters
-        provider.mhc_norm_eps = text_config.rms_norm_eps
+        # megatron-core's mHC input norm uses ``layernorm_epsilon`` when the epsilon is inside the sqrt.
         provider.mhc_norm_eps_inside_sqrt = True
+        if provider.layernorm_epsilon != text_config.rms_norm_eps:
+            raise ValueError(
+                f"layernorm_epsilon={provider.layernorm_epsilon} differs from rms_norm_eps={text_config.rms_norm_eps}."
+            )
         if text_config.hc_eps != _MCORE_MHC_EPS:
             raise ValueError(f"hc_eps={text_config.hc_eps} differs from megatron-core's mHC epsilon {_MCORE_MHC_EPS}.")
         return provider

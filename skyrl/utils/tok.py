@@ -7,11 +7,46 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+# Arguments that say where the tokenizer was loaded from; the config is loaded from the same place.
+_CONFIG_LOCATION_KWARGS = ("subfolder", "revision", "token", "cache_dir", "local_files_only", "trust_remote_code")
+
+
+def _ensure_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs) -> None:
+    """Sets the pad token, if the tokenizer has none, to its EOS token, else to the first of the model
+    config's EOS ids that is in the tokenizer's vocabulary (some models define their stop token only in
+    config.json). Padded positions are masked out, so any real token works."""
+    if tokenizer.pad_token_id is not None:
+        return
+    if tokenizer.eos_token_id is not None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+        tokenizer.pad_token = tokenizer.eos_token
+        return
+    config_kwargs = {k: tokenizer_kwargs[k] for k in _CONFIG_LOCATION_KWARGS if k in tokenizer_kwargs}
+    try:
+        config = AutoConfig.from_pretrained(model_name_or_path, **config_kwargs)
+    except (OSError, ValueError):
+        config = None
+    eos = getattr(config, "eos_token_id", None)
+    if eos is None and config is not None:
+        eos = getattr(config.get_text_config(), "eos_token_id", None)
+    eos_ids = [] if eos is None else list(eos) if isinstance(eos, (list, tuple)) else [eos]
+    for pad_id in eos_ids:
+        pad_token = tokenizer.convert_ids_to_tokens(pad_id)
+        if pad_token is not None:
+            tokenizer.pad_token_id = pad_id
+            tokenizer.pad_token = pad_token
+            return
+    raise ValueError(
+        f"{model_name_or_path!r} defines no pad token and no EOS token in its tokenizer, and no EOS token id "
+        "in its model config that the tokenizer knows, so batches cannot be padded. Set `pad_token` in its "
+        "tokenizer_config.json."
+    )
+
 
 def get_tokenizer(model_name_or_path, **tokenizer_kwargs) -> AutoTokenizer:
     """Gets tokenizer for the given base model with the given parameters
 
-    Sets the pad token ID to EOS token ID if `None`"""
+    Sets the pad token ID to EOS token ID if `None`; else to the model config's ``eos_token_id``"""
     tokenizer_kwargs.setdefault("trust_remote_code", True)
     try:
         tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, **tokenizer_kwargs)
@@ -22,9 +57,7 @@ def get_tokenizer(model_name_or_path, **tokenizer_kwargs) -> AutoTokenizer:
         # eagerly calls get_vocab() and crashes. Fall back to the fast tokenizer.
         tokenizer_kwargs.pop("use_fast", None)
         tokenizer = PreTrainedTokenizerFast.from_pretrained(model_name_or_path, **tokenizer_kwargs)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
-        tokenizer.pad_token = tokenizer.eos_token
+    _ensure_pad_token(tokenizer, model_name_or_path, tokenizer_kwargs)
     return tokenizer
 
 
@@ -44,10 +77,8 @@ def check_is_vlm(model_config_or_path) -> bool:
 def get_processor(model_name_or_path, **tokenizer_kwargs) -> AutoProcessor:
     """Gets processor for the given base model with the given parameters
 
-    Sets the pad token ID to EOS token ID if `None`"""
+    Sets the pad token ID to EOS token ID if `None`; else to the model config's ``eos_token_id``"""
     tokenizer_kwargs.setdefault("trust_remote_code", True)
     processor = AutoProcessor.from_pretrained(model_name_or_path, **tokenizer_kwargs)
-    if processor.tokenizer.pad_token_id is None:
-        processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
-        processor.tokenizer.pad_token = processor.tokenizer.eos_token
+    _ensure_pad_token(processor.tokenizer, model_name_or_path, tokenizer_kwargs)
     return processor

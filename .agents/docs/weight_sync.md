@@ -34,7 +34,7 @@ skyrl/backends/skyrl_train/weight_sync/
 └── sharded_rdt/            # the sharded_rdt (NIXL pull) backend; __init__ is import-free
     ├── rdt_send.py             # its WeightSources + build_rdt_trainer_init_info
     ├── sharded_rdt_base.py     # GroupedWeightSource + layerwise_groups (the two RDT-only channels)
-    ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL
+    ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL; warns on a libfabric < 2.6.0amzn1.0 (issue 2850)
     ├── sharded_rdt_trainer.py  # vendored: trainer engine + the _RDTProducerServer sidecar
     ├── sharded_rdt_engine.py   # vendored: consumer engine (runs in the vLLM worker)
     ├── sharded_rdt_common.py   # vendored: RdtRouter, op-chain allowlist, buffer sizing
@@ -404,7 +404,9 @@ publishes bytes to `sync_dir` and the receiver pulls them.
 full model, XORs it against the new weights to get a per-tensor patch, zstd-compresses each
 patch, and writes them as safetensors payload files plus a `manifest.json` under
 `<sync_dir>/delta-<version:08d>/`. Unchanged tensors are omitted. Payload files roll over at
-`max_file_size_in_gb`.
+`max_file_size_in_gb`; each finished file is written and uploaded on a background thread (at most
+two in flight) while the next one fills, and all uploads finish before the manifest is written.
+`publish_num_workers` (default `min(32, cpu_count)`) threads do the XOR, checksum and zstd.
 
 **Fetch (receiver, before pause).** A control-plane operation the other backends do not have:
 `SkyrlWeightSyncClient.fetch_weights` → `/fetch_weights` on every server, driven by
@@ -460,8 +462,10 @@ Three source flavors, chosen by `make_megatron_weight_source` / `make_fsdp_weigh
   skips). Without it every rank materializes the whole model under PP; this is the actual
   OOM fix, measured on Qwen3-32B at tp4/pp2 (70.56 GiB) and tp8/pp2 (73.06 GiB) of 79.18.
 - `RdtMegatronWeightSource` — the whole-model fallback, taken on four conditions
-  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings or MTP; grouped-export
-  archs; `etp != 1`; dense at `pp == 1`).
+  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings; grouped-export
+  archs; `etp != 1`; dense at `pp == 1`). An MTP layer does not demote the source. A model
+  with MTP tasks whose source demotes has no fallback, because the plain source is not
+  group-contiguous with MTP: `make_megatron_weight_source` raises `MtpSourceError`.
 
 **PP/EP locality cannot be shared with the push backends.** It needs per-rank ownership,
 so only a pull backend can consume a PP-local source: NCCL broadcasts from rank 0, IPC
@@ -480,6 +484,12 @@ Three kinds of process: the **trainer ranks** (each builds a `WeightSource` and 
 rank (pinned to that rank's GPU, sharing its memory over CUDA IPC — this is the NIXL serve
 surface), and the **consumers** (a `ShardedRDTWeightTransferEngine` inside each vLLM
 worker).
+
+`sharded_rdt` requires Ray >= 2.58.0 (`RDT_MIN_RAY_VERSION`, checked by
+`check_ray_rdt_version()` on the trainer and in each consumer). Ray 2.57 and older have a
+race in `RDTManager.set_tensor_transport_metadata_and_trigger_queued_operations`: the set
+call can arrive before the register call, and the sidecar crashes with SIGSEGV during the
+initial sync. Ray 2.58 fixes it (ray-project/ray#64558).
 
 Init is **eager**, in `init_weight_sync_state`, not deferred to the first send: rank 0
 would otherwise block in the inference-side init RPC while the other ranks spin in gather
@@ -565,6 +575,28 @@ count, with the pack work flat too. Sharing alone would be 12/22/40 -- at R>1 mo
 of a producer's ring count comes from distinct worker indices, not from replicas
 of one, which is what the overlay fixes.
 
+### Lanes: spreading deployments over trainer copies
+
+The overlay alone sends worker w of every deployment to the same producer, so a
+name the trainer holds once per data-parallel copy (an EP rank's experts) is
+served by one copy while the others idle. Lanes add trainer copies as a routing
+axis:
+
+- `GroupedWeightSource.trainer_copy()` returns `TrainerCopy(copy_rank, num_copies)`.
+  Megatron's stacked source uses the smaller of the DP×CP and expert-DP groups;
+  whole-model sources (FSDP, `RdtMegatronWeightSource`) make every rank a copy.
+- `_resolve_ownership` all-gathers the copies with the ownership masks, and
+  `plan_producer_lanes` picks `num_lanes`: the largest value that divides
+  `num_copies`, is at most the deployment count, and keeps at least
+  `workers_per_replica` owners of every gather group in each lane (so no producer
+  gains serve rings). Otherwise one lane, which is the routing above.
+- Copy `k` is in lane `k % num_lanes`; deployment `d` pulls only from lane
+  `d % num_lanes`. The trainer ships `producer_lane` (one entry per producer) to the
+  consumers and the sidecars; both derive the lane count (`count_lanes`) and the share
+  group (`share_group_of` = worker index within the lane) from that one table.
+- Inconsistent copies, a lane with no owner of some name, or more lanes than
+  deployments raise at init.
+
 `_RDTProducerServer` carries a **stall watchdog** (`stall_timeout_s`, default 300s,
 `SKYRL_RDT_STALL_TIMEOUT_S`). Without it, a consumer that stops pulling mid-sync never
 sends its `free_group` signals, the three waits block forever, and every trainer rank
@@ -601,7 +633,7 @@ receive path needs no SkyRL wrapper.
 vLLM's MTP drafter is a separate model that the main model's load never touches, and
 colocated sleep at level 2 discards its weights. Every supported speculative method (MTP)
 drafts from the policy checkpoint, so under `speculative_config` each sync runs **two
-sessions**: the main model, then the drafter.
+sessions**: the main model, then the drafter. `sharded_rdt` is the exception (below).
 
 - `/start_draft_weight_update` retargets the worker's receive engine at the drafter
   (`set_weight_update_target`) for one session; `/finish_weight_update` restores it. The
@@ -613,8 +645,16 @@ sessions**: the main model, then the drafter.
   `self.source` swapped for `skyrl_draft_source`, over the same transport.
 - `delta`: the published checkpoint already carries the MTP head, so the trainer re-applies
   the same version inside the pause.
-- `sharded_rdt`: unsupported. Its pull plan targets one model, so `build_trainer_engine`
-  and config validation refuse it.
+- `sharded_rdt`: no draft session; the drafter syncs in the target's. The trainer's plan
+  carries the MTP layer as one more group (`MegatronStackedWeightSource` keys its experts by
+  the HF layer the bridge maps it to). At server start each worker hands its drafter to the
+  receive engine (`inference_servers/draft_model.attach_draft_model`, over `collective_rpc`, ->
+  `skyrl_set_draft_model`); the bake gives the
+  names the target's `load_weights` skipped to the drafter's, and the drafter's own modules
+  reload and finalize alongside the target's. The source refuses a model whose bridge exports
+  copies of the embedding and LM head under the MTP layer's name (DeepSeek-V3, GLM-4.7-Flash:
+  `model.layers.<N>.embed_tokens.weight`, `...shared_head.head.weight`), because they stream
+  outside the MTP group (`MtpAliasNameError`).
 
 The draft source is `MegatronPolicyWorkerBase._build_draft_weight_source`: a
 `MegatronWeightSource` filtered to the MTP block plus the embedding and output layer. The
@@ -631,10 +671,28 @@ Non-colocated normally keeps the engine fully awake and does `pause_generation �
 
 The fully-async path is driven entirely from SkyRL — no vLLM patch. It deliberately avoids the `/sleep`+`/wake_up` HTTP endpoints (which route through `EngineCore.sleep`, force-clearing the prefix cache and preempting every running request at level ≥ 1). Instead it drives the per-worker `CuMemAllocator` directly via two `NewInferenceWorkerWrap` methods invoked over `/collective_rpc`:
 
-- `skyrl_sleep_for_weight_sync(offload_kv)` — `allocator.sleep(offload_tags=("runtime", "cudagraph", "kv_cache") if offload_kv else ("runtime", "cudagraph"))`: **discards** the weights pool (the broadcast overwrites every parameter on wake) and either offloads the KV cache to CPU or discards it. The `runtime` (KV-init state) and `cudagraph` pools, new in vLLM 0.32.0, are always offloaded like upstream `CuMemBackend.suspend` does: any wake remaps them, so discarding them crashes the next forward with an illegal memory access. Model buffers live in the weights pool and are NOT covered by the parameter broadcast (e.g. non-persistent rotary `inv_freq`), so they are saved to CPU here and restored on wake — mirroring `GPUWorker.sleep(level=2)`. All GPU memory is freed regardless. The scheduler is untouched, so KEEP-paused requests stay frozen with valid block tables.
+- `skyrl_sleep_for_weight_sync(offload_kv, offload_weights=False)` — `allocator.sleep(offload_tags=("runtime", "cudagraph", "kv_cache") if offload_kv else ("runtime", "cudagraph"))`, plus `"weights"` when `offload_weights`: by default **discards** the weights pool (the broadcast overwrites every parameter on wake) and either offloads the KV cache to CPU or discards it. `offload_weights=True` offloads the weights pool to CPU instead; the colocated frozen path (below) sets it for a LoRA adapter sync, which does not send the base model again. The client always sends `offload_weights` explicitly. The `runtime` (KV-init state) and `cudagraph` pools, new in vLLM 0.32.0, are always offloaded like upstream `CuMemBackend.suspend` does: any wake remaps them, so discarding them crashes the next forward with an illegal memory access. Model buffers live in the weights pool and are NOT covered by the parameter broadcast (e.g. non-persistent rotary `inv_freq`), so they are saved to CPU here and restored on wake — mirroring `GPUWorker.sleep(level=2)`. All GPU memory is freed regardless. The scheduler is untouched, so KEEP-paused requests stay frozen with valid block tables.
 - `skyrl_wake_for_weight_sync(tags)` — `torch.cuda.empty_cache()` (release the broadcast's transient buffers so cumem can remap the KV pool) then `allocator.wake_up(tags)`, which remaps to the **same virtual addresses** and copies CPU→GPU so block tables remain valid. On the `weights` wake it restores the saved buffers; on the `kv_cache` wake it re-inits fp8 KV scales. Does not resume the scheduler (the client does that via `/resume`).
 
 Validated in `validate_inference_engine_cfg`. vLLM-version coupled (mirrors `GPUWorker.sleep`/`wake_up` and the `CuMemAllocator` API) — re-verify on vLLM bumps via the GPU weight-sync test.
+
+## Frozen-request sync for colocated partial rollout
+
+`PartialRolloutRayPPOTrainer` (`skyrl/train/partial_rollout_trainer.py`, `colocate_all=true`) reuses the same KEEP pause and allocator methods as the fully-async path above, so that in-flight requests stay paused through training on the shared GPUs and resume under the new weights. It is the same pause/resume, held longer: the engines must free the GPUs for training without aborting the in-flight requests:
+
+1. **Pause** — the trainer's `_before_training_step` calls `RemoteInferenceClient.sleep_with_frozen_requests(offload_kv)`: `pause_generation()` (KEEP) then `sleep_for_weight_sync(offload_kv, offload_weights=uses_lora_weight_sync)`. It sets `requests_frozen_asleep=True` and records `frozen_kv_offloaded=offload_kv`. The trainer passes `offload_kv = not clear_kv_cache_on_weight_sync`.
+2. **Train** — the trainer model trains on the freed GPUs, and the step's checkpoint (if any) is written while the engines still sleep (`_checkpoint_before_weight_sync` returns True).
+3. **Sync** — `save_weights_for_sampler` first runs `_prepare_for_weight_sync`, which does **not** call `sleep()` while `_engines_hold_frozen_requests()` is true: `sleep()` goes through `/sleep`, which aborts the paused requests. It then takes its frozen branch: `_assert_frozen_requests_have_a_kv_cache_source()` → `wake_for_weight_sync(["weights"])` → broadcast → `wake_for_weight_sync(["kv_cache"])` → `resume_generation()`. `resume()` clears `requests_frozen_asleep`.
+
+KV cache of the paused requests:
+
+- `offload_kv=True` (`clear_kv_cache_on_weight_sync=false`): the KV pool goes to host memory during training and comes back at the same virtual addresses. Requests resume with no prefill, on KV computed by the older weights. The host needs memory for the KV pools of all engines.
+- `offload_kv=False` (`clear_kv_cache_on_weight_sync=true`): the KV pool is discarded. The paused requests are then correct only because the broadcast resets the prefix cache with `reset_running_requests=True` (`Worker._reset_prefix_cache_task`), which moves them back to waiting so the engine prefills them with the new weights. `_assert_frozen_requests_have_a_kv_cache_source` rejects a sync that would discard KV without that reset, using the condition of `Worker._should_reset_prefix_cache` (prefix caching on, and under fully-async `clear_kv_cache_on_weight_sync`). The trainer also requires `enable_prefix_caching` at init.
+- The reset runs inside the broadcast, while the KV pool is still asleep. That is safe because vLLM's `Scheduler.reset_prefix_cache` only changes scheduler and block-pool metadata (it frees block IDs and clears the block-hash maps) and never touches KV tensors. Re-verify on vLLM bumps with the GPU test `test_frozen_sleep_that_discards_kv_survives_the_prefix_cache_reset`.
+
+Failure handling: if the broadcast fails, the frozen branch leaves the engines asleep and the requests paused, and the error propagates. It does not wake the KV cache or resume onto a half-synced model while the trainer still holds the GPUs; the run ends on that error.
+
+`_engines_hold_frozen_requests()` reads `requests_frozen_asleep` with `is True`, and `_assert_frozen_requests_have_a_kv_cache_source()` reads `frozen_kv_offloaded` with `is not False`, on purpose: other client classes lack these attributes, and the dispatch tests' mock clients have truthy attributes that would otherwise take the frozen branch.
 
 ## Convention: vLLM imports
 
@@ -690,17 +748,20 @@ The CPU tests do **not** import `NewInferenceWorkerWrap`. Any change to the work
 |--------|-----|
 | A `WeightSource` (`sources.py` or `rdt_send.py`) | `test_sources.py` + `test_sharded_rdt_source.py` (CPU), GPU `test_weight_sync.py`, and — for Megatron — GPU `test_megatron_weight_source.py` |
 | RDT ownership (`held_names`, PP/EP locality, `_qkv_index_device_ctx`) | `test_sharded_rdt_ownership.py` (CPU) — run under **both** the `fsdp` and `megatron` extras; the QKV cases only execute under `megatron`. It imports `skyrl` at module scope on purpose: `disable_flash_attn_cute()` must run before anything reaches megatron-bridge |
+| Lanes (`trainer_copy`, `plan_producer_lanes`, `RdtRouter` lane routing, share groups) | `test_sharded_rdt_lanes.py` (CPU, torch only) + `test_sharded_rdt_producer.py::TestResolveLanes` / `TestLaneShareGroups` + `test_sharded_rdt_ownership.py::TestMegatronTrainerCopy` |
 | `control_plane.py`, especially the init rewrites | `test_control_plane.py` (CPU) **and** GPU `test_weight_sync.py` |
 | `weight_senders.py` / a trainer engine | `test_weight_senders.py` (CPU) **and** GPU `test_weight_sync.py` |
 | `register.py` (either factory) | `test_registration.py` (CPU) — it *resolves* each entry, not just membership |
 | `weight_receivers.py` (receive side) | GPU `test_weight_sync.py` — it runs inside the vLLM worker. The LoRA staging branch is also covered on CPU by `test_lora_receive.py` against a stand-in engine |
 | Draft session (`draft_session`, `SkyrlDraftSessionMixin`, `_build_draft_weight_source`) | `test_draft_session.py` (CPU) **and** GPU `megatron/test_mtp_weight_sync.py` |
+| The `sharded_rdt` drafter (`draft_model.attach_draft_model`, `skyrl_set_draft_model`, the drafter pass of the bake) | `test_sharded_rdt_draft.py` (CPU only) |
 | The LoRA target (`lora_target.py`, the LoRA source, `patch_lora_in_memory.py`) | `test_lora_target.py` + `test_lora_receive.py` + `test_sources.py::TestLoraAdapterWeightSource` (CPU), then GPU `test_lora.py -k megatron_adapter` (disk and memory, colocated and not; the memory rows assert nothing was written to `lora_sync_path`) |
 | `NewInferenceWorkerWrap` | GPU `test_weight_sync.py` (CPU tests will not catch regressions) |
 | Delta publish / manifest / payload format | `test_delta_checkpoint.py` **and** GPU `test_delta_weight_sync_e2e.py` |
 | `LocalCheckpointStore` (fetch, replay, apply, cache keys) | `test_delta_checkpoint.py` |
 | `DeltaWeightTransferEngine` (receive side) | GPU `test_delta_weight_sync_e2e.py` only — it runs inside the vLLM worker |
 | Who pauses / resets the prefix cache | `test_prefix_cache_reset.py` **and** `distributed/test_worker_dispatch.py` |
+| Frozen-request colocated sync (`sleep_with_frozen_requests`, the frozen branch of `save_weights_for_sampler`, `_prepare_for_weight_sync`) | `inference_servers/test_remote_inference_client_frozen_sleep.py` + `distributed/test_worker_dispatch.py` (CPU) **and** GPU `gpu_ci/test_offload_kv_weight_sync.py` |
 | `DeltaWeightSyncConfig` defaults or validation | `tests/train/test_config.py` |
 | Serialized FP8 (`fp8/` specs, exclusions, wire formats) | `tests/backends/skyrl_train/weight_sync/fp8/` (CPU; `test_fp8_exclusions_vllm.py` runs SkyRL's exclude list through vLLM's matching and needs the vllm extra) **and** GPU `megatron/test_megatron_models.py -m b200 -k mxfp8` (or `-m h100 -k full_fp8` on Hopper) |
 

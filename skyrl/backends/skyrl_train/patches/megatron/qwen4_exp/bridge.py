@@ -1,4 +1,5 @@
-"""Hugging Face <-> Megatron bridge for Qwen3.8-Flash-Next (``Qwen4ExpForConditionalGeneration``).
+"""Hugging Face <-> Megatron bridge for Qwen3.8-Flash-Next (``Qwen4ExpForConditionalGeneration``) and
+Qwen4 (``Qwen4MoeForConditionalGeneration``, which transformers subclasses from it).
 
 Only the language model is bridged (``model.language_model.*`` and ``lm_head``). Not bridged:
 
@@ -25,8 +26,8 @@ from megatron.bridge.models.conversion.utils import moe_experts_stored_packed
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.qwen.qwen35_bridge import (
     Qwen35MoEBridge,
-    _apply_qwen35_common_config,
-    _apply_qwen35_moe_config,
+    _qwen35_common_config_kwargs,
+    _qwen35_moe_config_kwargs,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 
@@ -45,6 +46,7 @@ _PLE = (
     "conv1d.weight",
 )
 _INDEXER = ("index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight")
+_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
 # Qwen3.5 mappings that do not exist in Qwen4Exp (no pre-norms, no final norm).
 _DROPPED_MEGATRON_PARAMS = (
     "decoder.final_layernorm.weight",
@@ -78,14 +80,15 @@ class Qwen4ExpBridge(MegatronModelBridge):
         text = hf_config.text_config
         provider = super().provider_bridge(hf_pretrained)
 
-        # transformers renames the dense-indexed attention layers to ``qwen_sparse_attention`` on
-        # load; megatron-bridge's Qwen3.5 helpers only know ``full_attention``.
+        # transformers renames the dense-indexed attention layers on load (``qwen_sparse_attention``,
+        # ``indexed_attention`` from 5.18); megatron-bridge's Qwen3.5 helpers only know ``full_attention``.
         qwen35_text = copy.copy(text)
-        qwen35_text.layer_types = [
-            "full_attention" if t == "qwen_sparse_attention" else t for t in (text.layer_types or [])
-        ]
-        _apply_qwen35_common_config(provider, qwen35_text)
-        _apply_qwen35_moe_config(provider, qwen35_text)
+        qwen35_text.layer_types = ["full_attention" if t in _QSA_LAYER_TYPES else t for t in (text.layer_types or [])]
+        for name, value in {
+            **_qwen35_common_config_kwargs(qwen35_text),
+            **_qwen35_moe_config_kwargs(qwen35_text),
+        }.items():
+            setattr(provider, name, value)
         provider.position_embedding_type = "rope"
         rope = getattr(text, "rope_parameters", None) or {}
         provider.rotary_base = rope.get("rope_theta", provider.rotary_base)
@@ -147,3 +150,18 @@ class Qwen4ExpBridge(MegatronModelBridge):
                 ReplicatedMapping(f"{layer}.self_attention.indexer.{name}", f"{hf_layer}.self_attn.indexer.{name}")
             )
         return MegatronMappingRegistry(*mappings)
+
+
+@MegatronModelBridge.register_bridge(
+    source="Qwen4MoeForConditionalGeneration",
+    target=GPTModel,
+    provider=Qwen4ExpModelProvider,
+    model_type="qwen4_moe",
+)
+class Qwen4MoeBridge(Qwen4ExpBridge):
+    """Megatron Bridge for Qwen4 (``qwen4_moe``, e.g. ``Qwen/Qwen4-35B-A3B``).
+
+    transformers defines ``Qwen4Moe*`` as subclasses of ``Qwen4Exp*`` with the same modules and
+    checkpoint layout, so the Qwen4Exp mapping applies unchanged. The MTP head is not bridged here
+    either (see the module docstring).
+    """

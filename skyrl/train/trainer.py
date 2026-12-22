@@ -3,6 +3,7 @@ import math
 import os
 import shutil
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -11,7 +12,7 @@ import numpy as np
 import torch
 from jaxtyping import Float
 from loguru import logger
-from ray.util.placement_group import placement_group
+from ray.util.placement_group import placement_group, remove_placement_group
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
@@ -27,12 +28,14 @@ from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     get_sampling_params_for_backend,
 )
 from skyrl.backends.skyrl_train.training_batch import (
-    TensorList,
     TrainingInputBatch,
     pad_training_input_batch,
 )
 from skyrl.backends.skyrl_train.utils import ppo_utils
 from skyrl.backends.skyrl_train.utils.io import io
+from skyrl.backends.skyrl_train.utils.loss_normalization import (
+    MinibatchLossNormalization,
+)
 from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     off_policy_correction_enabled,
 )
@@ -54,10 +57,10 @@ from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.dataset import PromptDataset
 from skyrl.train.dataset.preprocess import (
+    RowCollation,
     compute_prompt_boundaries,
     compute_prompt_mini_batch_boundaries,
-    convert_prompts_responses_to_batch_tensors,
-    make_router_padding_mask,
+    rows_to_training_input,
 )
 from skyrl.train.evaluate import evaluate
 from skyrl.train.generators.base import (
@@ -102,6 +105,200 @@ from skyrl.train.utils.trainer_utils import (
 from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_example
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
+
+
+def start_model_groups(
+    cfg, colocate_pg, pad_token_id, total_training_steps, PolicyWorker, CriticWorker, RefWorker, startup
+):
+    """Initialize training actors independently of the sampler and its router."""
+
+    def new_group(*args, **kwargs):
+        group = PPORayActorGroup(*args, **kwargs)
+        startup.callback(group.shutdown)
+        return group
+
+    pg = None
+
+    use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
+
+    if cfg.trainer.placement.colocate_all:
+        num_policy_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
+        num_critic_gpus = cfg.trainer.placement.critic_num_gpus_per_node * cfg.trainer.placement.critic_num_nodes
+        num_ref_gpus = cfg.trainer.placement.ref_num_gpus_per_node * cfg.trainer.placement.ref_num_nodes
+        ie_cfg = cfg.generator.inference_engine
+        num_rollout_gpus = (
+            ie_cfg.num_engines * ie_cfg.tensor_parallel_size * ie_cfg.pipeline_parallel_size * ie_cfg.data_parallel_size
+        )
+        assert (
+            num_policy_gpus == num_rollout_gpus
+        ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
+        pg = colocate_pg
+
+        policy_model = new_group(
+            cfg.trainer,
+            cfg.trainer.placement.policy_num_nodes,
+            cfg.trainer.placement.policy_num_gpus_per_node,
+            PolicyWorker,
+            pg=pg,
+            num_gpus_per_actor=0.2 if pg else 1,
+            colocate_all=True,
+            sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+            record_memory=cfg.trainer.policy.record_memory,
+        )
+        if use_ref_model:
+            assert (
+                num_policy_gpus == num_ref_gpus
+            ), "num_policy_gpus and num_ref_gpus must be the same when colocating policy and ref model"
+            ref_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.ref_num_nodes,
+                cfg.trainer.placement.ref_num_gpus_per_node,
+                RefWorker,
+                pg=pg,
+                num_gpus_per_actor=0.2 if pg else 1,
+                colocate_all=True,
+                sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+            )
+        else:
+            ref_model = None
+
+        if cfg.trainer.critic.model.path:
+            assert (
+                num_policy_gpus == num_critic_gpus
+            ), "num_policy_gpus and num_critic_gpus must be the same when colocating policy and critic model"
+            critic_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.critic_num_nodes,
+                cfg.trainer.placement.critic_num_gpus_per_node,
+                CriticWorker,
+                pg=pg,
+                num_gpus_per_actor=0.2,
+                colocate_all=True,
+                sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
+            )
+        else:
+            critic_model = None
+
+    else:
+        if cfg.trainer.placement.colocate_policy_ref and use_ref_model:
+            assert (
+                cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
+                and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
+            ), "num_nodes and num_gpus_per_node must be the same when colocate policy and ref model."
+
+            bundles = [
+                {
+                    "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                    "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                }
+                for _ in range(cfg.trainer.placement.policy_num_nodes)
+            ]
+            raw_pg = placement_group(bundles, strategy="PACK")
+            get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
+            startup.callback(remove_placement_group, raw_pg)
+            pg = ResolvedPlacementGroup(raw_pg)
+
+        policy_model = new_group(
+            cfg.trainer,
+            cfg.trainer.placement.policy_num_nodes,
+            cfg.trainer.placement.policy_num_gpus_per_node,
+            PolicyWorker,
+            pg=pg,
+            num_gpus_per_actor=0.75 if pg else 1,
+            colocate_all=False,
+            sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+        )
+        if use_ref_model:
+            ref_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.ref_num_nodes,
+                cfg.trainer.placement.ref_num_gpus_per_node,
+                RefWorker,
+                pg=pg,
+                num_gpus_per_actor=0.25 if pg else 1,
+                colocate_all=False,
+                sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+            )
+            if pg is not None:
+                # The shared policy/ref placement group `pg` is set only when colocate_policy_ref is enabled
+                logger.info(
+                    "Colocating policy and ref on the same GPUs across "
+                    f"{cfg.trainer.placement.policy_num_nodes} node(s)."
+                )
+        else:
+            ref_model = None
+
+        if cfg.trainer.critic.model.path:
+            critic_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.critic_num_nodes,
+                cfg.trainer.placement.critic_num_gpus_per_node,
+                CriticWorker,
+                num_gpus_per_actor=1,
+                colocate_all=False,
+                sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
+            )
+        else:
+            critic_model = None
+
+    policy_steps_per_train_batch = (
+        cfg.trainer.train_batch_size // cfg.trainer.policy_mini_batch_size * cfg.trainer.update_epochs_per_batch
+    )
+    critic_steps_per_train_batch = 0
+    if cfg.trainer.critic.model.path:
+        critic_steps_per_train_batch = (
+            cfg.trainer.train_batch_size // cfg.trainer.critic_mini_batch_size * cfg.trainer.update_epochs_per_batch
+        )
+    policy_num_training_steps = (
+        total_training_steps * policy_steps_per_train_batch if total_training_steps is not None else None
+    )
+    critic_num_training_steps = (
+        total_training_steps * critic_steps_per_train_batch if total_training_steps is not None else None
+    )
+    refs = []
+    if not cfg.trainer.placement.colocate_all:
+        if ref_model is not None:
+            refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
+        refs.extend(
+            policy_model.async_init_model(
+                cfg.trainer.policy.model.path,
+                num_training_steps=policy_num_training_steps,
+            )
+        )
+        if cfg.trainer.critic.model.path:
+            refs.extend(
+                critic_model.async_init_model(
+                    cfg.trainer.critic.model.path,
+                    num_training_steps=critic_num_training_steps,
+                )
+            )
+    else:
+        if ref_model is not None:
+            deadline.ray_get(ref_model.async_init_model(cfg.trainer.ref.model.path), "init_ref_model")
+            ref_model.offload_to_cpu()
+        deadline.ray_get(
+            policy_model.async_init_model(
+                cfg.trainer.policy.model.path,
+                num_training_steps=policy_num_training_steps,
+            ),
+            "init_policy_model",
+        )
+        deadline.ray_get(
+            policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", pad_token_id),
+            "set_pad_token_id",
+        )
+        policy_model.offload_to_cpu()
+        if cfg.trainer.critic.model.path:
+            deadline.ray_get(
+                critic_model.async_init_model(
+                    cfg.trainer.critic.model.path,
+                    num_training_steps=critic_num_training_steps,
+                ),
+                "init_critic_model",
+            )
+            critic_model.offload_to_cpu()
+
+    return policy_model, critic_model, ref_model, refs
 
 
 class RayPPOTrainer:
@@ -158,6 +355,9 @@ class RayPPOTrainer:
         self.ref_model: Optional[PPORayActorGroup] = None
         # used for checkpoint cleanup
         self._node_ids: Optional[List[str]] = None
+        # Step whose async checkpoint write is still in flight: its `latest` marker is
+        # written only once the write is finalized (see `_commit_pending_checkpoint`).
+        self._pending_ckpt_step: Optional[int] = None
 
         self.dynamic_sampling_state: Optional[DynamicSamplingState] = None
 
@@ -653,11 +853,9 @@ class RayPPOTrainer:
                 self.save_models()
                 logger.info("Saved final model.")
 
-        # Drain any in-flight async checkpoint write before teardown. Unconditional:
-        # a save may have happened outside the periodic path. No-op when nothing is pending.
-        self.dispatch.finalize_pending_saves("policy")
-        if self.has_critic:
-            self.dispatch.finalize_pending_saves("critic")
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
 
         await self.finalize_metrics("success")
         if self._ray_gpu_monitor is not None:
@@ -721,201 +919,32 @@ class RayPPOTrainer:
         return entries[:kept_prompts]
 
     def build_models(self, PolicyWorker, CriticWorker, RefWorker):
-        """
-        Initialize the actors for training, and handle colocation logic
-        """
-        cfg = self.cfg
-        pg = None
-
-        use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
-
-        if cfg.trainer.placement.colocate_all:
-            num_policy_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
-            num_critic_gpus = cfg.trainer.placement.critic_num_gpus_per_node * cfg.trainer.placement.critic_num_nodes
-            num_ref_gpus = cfg.trainer.placement.ref_num_gpus_per_node * cfg.trainer.placement.ref_num_nodes
-            ie_cfg = cfg.generator.inference_engine
-            num_rollout_gpus = (
-                ie_cfg.num_engines
-                * ie_cfg.tensor_parallel_size
-                * ie_cfg.pipeline_parallel_size
-                * ie_cfg.data_parallel_size
-            )
-            assert (
-                num_policy_gpus == num_rollout_gpus
-            ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
-            pg = self.colocate_pg
-
-            policy_model = PPORayActorGroup(
-                cfg.trainer,
-                cfg.trainer.placement.policy_num_nodes,
-                cfg.trainer.placement.policy_num_gpus_per_node,
+        """Initialize the training actors and connect them to inference."""
+        with ExitStack() as startup:
+            groups = start_model_groups(
+                self.cfg,
+                self.colocate_pg,
+                self.tokenizer.pad_token_id,
+                self.total_training_steps,
                 PolicyWorker,
-                pg=pg,
-                num_gpus_per_actor=0.2 if pg else 1,
-                colocate_all=True,
-                sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
-                record_memory=cfg.trainer.policy.record_memory,
+                CriticWorker,
+                RefWorker,
+                startup,
             )
-            if use_ref_model:
-                assert (
-                    num_policy_gpus == num_ref_gpus
-                ), "num_policy_gpus and num_ref_gpus must be the same when colocating policy and ref model"
-                ref_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.ref_num_nodes,
-                    cfg.trainer.placement.ref_num_gpus_per_node,
-                    RefWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.2 if pg else 1,
-                    colocate_all=True,
-                    sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
-                )
-            else:
-                ref_model = None
+            self._attach_model_groups(*groups)
+            startup.pop_all()
 
-            if cfg.trainer.critic.model.path:
-                assert (
-                    num_policy_gpus == num_critic_gpus
-                ), "num_policy_gpus and num_critic_gpus must be the same when colocating policy and critic model"
-                critic_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.critic_num_nodes,
-                    cfg.trainer.placement.critic_num_gpus_per_node,
-                    CriticWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.2,
-                    colocate_all=True,
-                    sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
-                )
-            else:
-                critic_model = None
-
-        else:
-            if cfg.trainer.placement.colocate_policy_ref and use_ref_model:
-                assert (
-                    cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
-                    and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
-                ), "num_nodes and num_gpus_per_node must be the same when colocate policy and ref model."
-
-                bundles = [
-                    {
-                        "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
-                        "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
-                    }
-                    for _ in range(cfg.trainer.placement.policy_num_nodes)
-                ]
-                raw_pg = placement_group(bundles, strategy="PACK")
-                get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
-                pg = ResolvedPlacementGroup(raw_pg)
-
-            policy_model = PPORayActorGroup(
-                cfg.trainer,
-                cfg.trainer.placement.policy_num_nodes,
-                cfg.trainer.placement.policy_num_gpus_per_node,
-                PolicyWorker,
-                pg=pg,
-                num_gpus_per_actor=0.75 if pg else 1,
-                colocate_all=False,
-                sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
-            )
-            if use_ref_model:
-                ref_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.ref_num_nodes,
-                    cfg.trainer.placement.ref_num_gpus_per_node,
-                    RefWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.25 if pg else 1,
-                    colocate_all=False,
-                    sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
-                )
-                if pg is not None:
-                    # The shared policy/ref placement group `pg` is set only when colocate_policy_ref is enabled
-                    logger.info(
-                        "Colocating policy and ref on the same GPUs across "
-                        f"{cfg.trainer.placement.policy_num_nodes} node(s)."
-                    )
-            else:
-                ref_model = None
-
-            if cfg.trainer.critic.model.path:
-                critic_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.critic_num_nodes,
-                    cfg.trainer.placement.critic_num_gpus_per_node,
-                    CriticWorker,
-                    num_gpus_per_actor=1,
-                    colocate_all=False,
-                    sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
-                )
-            else:
-                critic_model = None
-
-        policy_steps_per_train_batch = (
-            cfg.trainer.train_batch_size // cfg.trainer.policy_mini_batch_size * cfg.trainer.update_epochs_per_batch
-        )
-        critic_steps_per_train_batch = 0
-        if cfg.trainer.critic.model.path:
-            critic_steps_per_train_batch = (
-                cfg.trainer.train_batch_size // cfg.trainer.critic_mini_batch_size * cfg.trainer.update_epochs_per_batch
-            )
-        policy_num_training_steps = (
-            self.total_training_steps * policy_steps_per_train_batch if self.total_training_steps is not None else None
-        )
-        critic_num_training_steps = (
-            self.total_training_steps * critic_steps_per_train_batch if self.total_training_steps is not None else None
-        )
-        if not cfg.trainer.placement.colocate_all:
-            refs = []
-            if ref_model is not None:
-                refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
-            refs.extend(
-                policy_model.async_init_model(
-                    cfg.trainer.policy.model.path,
-                    num_training_steps=policy_num_training_steps,
-                )
-            )
-            if cfg.trainer.critic.model.path:
-                refs.extend(
-                    critic_model.async_init_model(
-                        cfg.trainer.critic.model.path,
-                        num_training_steps=critic_num_training_steps,
-                    )
-                )
-            deadline.ray_get(refs, "init_models")
+    def _attach_model_groups(self, policy_model, critic_model, ref_model, init_refs):
+        if not self.colocate_all:  # colocated startup waits for each model and sets the pad token itself
+            deadline.ray_get(init_refs, "init_models")
             deadline.ray_get(
                 policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id),
                 "set_pad_token_id",
             )
-        else:
-            if ref_model is not None:
-                deadline.ray_get(ref_model.async_init_model(cfg.trainer.ref.model.path), "init_ref_model")
-                ref_model.offload_to_cpu()
-            deadline.ray_get(
-                policy_model.async_init_model(
-                    cfg.trainer.policy.model.path,
-                    num_training_steps=policy_num_training_steps,
-                ),
-                "init_policy_model",
-            )
-            deadline.ray_get(
-                policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id),
-                "set_pad_token_id",
-            )
-            policy_model.offload_to_cpu()
-            if cfg.trainer.critic.model.path:
-                deadline.ray_get(
-                    critic_model.async_init_model(
-                        cfg.trainer.critic.model.path,
-                        num_training_steps=critic_num_training_steps,
-                    ),
-                    "init_critic_model",
-                )
-                critic_model.offload_to_cpu()
 
-        self.policy_model: PPORayActorGroup = policy_model
-        self.critic_model: Optional[PPORayActorGroup] = critic_model
-        self.ref_model: Optional[PPORayActorGroup] = ref_model
+        self.policy_model = policy_model
+        self.critic_model = critic_model
+        self.ref_model = ref_model
 
         # Create unified dispatch that manages all actor groups
         self.dispatch = WorkerDispatch(
@@ -939,6 +968,17 @@ class RayPPOTrainer:
         self.dispatch.init_weight_sync_state(self.inference_engine_client)
         logger.info("Initialized weight sync state for policy model and inference engines.")
 
+    def _row_collation(self) -> RowCollation:
+        """How generated rows become a padded training batch."""
+        algorithm = self.cfg.trainer.algorithm
+        off_policy_correction = algorithm.off_policy_correction
+        return RowCollation(
+            pad_token_id=self.tokenizer.pad_token_id,
+            max_seq_len=algorithm.max_seq_len,
+            require_rollout_logprobs=off_policy_correction.tis_ratio_type is not None
+            or off_policy_correction.sequence_mask_metric is not None,
+        )
+
     def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
         """Converts lists to a padded batch of tensors for training
 
@@ -950,83 +990,9 @@ class RayPPOTrainer:
             training_input (TrainingInputBatch): Padded batch of tensors for training. It preserves the
                 order of `generator_output` and hence `uids`.
         """
-        # 1. Extract generator output fields.
-        prompt_ids: List[List[int]] = generator_output["prompt_token_ids"]
-        response_ids: List[List[int]] = generator_output["response_ids"]
-        rewards: List[List[float]] = generator_output["rewards"]
-        loss_masks: List[List[int]] = generator_output["loss_masks"]
-
-        logprobs: Optional[List[List[float]]] = generator_output.get("rollout_logprobs", None)
-        rollout_expert_indices = generator_output.get("rollout_expert_indices", None)
-        rollout_sample_support = generator_output.get("rollout_sample_support", None)
-
-        pixel_values = generator_output.get("pixel_values", None)
-        image_grid_thw = generator_output.get("image_grid_thw", None)
-        if pixel_values is not None:
-            assert (
-                pixel_values is not None and image_grid_thw is not None
-            ), "Both pixel_values and image_grid_thw must exist for multi-modal inputs"
-            assert len(pixel_values) == len(
-                image_grid_thw
-            ), "Number of pixel values should match number of image grid thw"
-            pixel_values = TensorList(pixel_values)
-            image_grid_thw = TensorList(image_grid_thw)
-
-        # 2. Convert to tensors.
-        (
-            sequences_tensor,
-            attention_masks_tensor,
-            response_masks_tensor,
-            rewards_tensor,
-            loss_masks_tensor,
-            rollout_logprobs_tensor,
-            rollout_expert_indices_tensor,
-            rollout_sample_support_tensor,
-        ) = convert_prompts_responses_to_batch_tensors(
-            self.tokenizer.pad_token_id,
-            prompt_ids,
-            response_ids,
-            rewards,
-            loss_masks,
-            logprobs,
-            rollout_expert_indices,
-            rollout_sample_support,
-            max_seq_len=self.cfg.trainer.algorithm.max_seq_len,
-        )
-        router_padding_mask = None
-        if rollout_expert_indices is not None:
-            router_padding_mask = make_router_padding_mask(
-                attention_masks_tensor,
-                [len(indices) for indices in rollout_expert_indices],
-            )
-
-        # sanity check for off_policy_correction
-        off_policy_correction = self.cfg.trainer.algorithm.off_policy_correction
-        tis_ratio_type = off_policy_correction.tis_ratio_type
-        sequence_mask_metric = off_policy_correction.sequence_mask_metric
-        if tis_ratio_type is not None or sequence_mask_metric is not None:
-            assert (
-                rollout_logprobs_tensor is not None
-            ), "expected non-null rollout logprobs tensor when off_policy_correction is enabled"
-            assert rollout_logprobs_tensor.shape == loss_masks_tensor.shape, "Logprobs should look like responses"
-
-        # 3. Create training input batch.
-        training_input = TrainingInputBatch(
-            {
-                "sequences": sequences_tensor,  # Full trajectories (padded and concatenated prompts and responses)
-                "attention_mask": attention_masks_tensor,
-                "response_mask": response_masks_tensor,
-                "rewards": rewards_tensor,
-                "loss_mask": loss_masks_tensor,
-                "rollout_logprobs": rollout_logprobs_tensor,
-                "rollout_expert_indices": rollout_expert_indices_tensor,
-                "router_padding_mask": router_padding_mask,
-                SAMPLE_SUPPORT_FIELD: rollout_sample_support_tensor,
-                "pixel_values": pixel_values,
-                "image_grid_thw": image_grid_thw,
-            },
-        )
-        training_input.metadata = {"uids": uids}
+        # 1-3. Collate the rows into a padded batch.
+        training_input = rows_to_training_input(generator_output, self._row_collation())
+        training_input.metadata["uids"] = uids
         if generator_output.get("is_last_step", None) is not None:
             training_input.metadata["is_last_step"] = generator_output["is_last_step"]
 
@@ -1047,14 +1013,16 @@ class RayPPOTrainer:
             )
 
         # 5. Record metadata and metrics.
-        training_input.metadata["response_length"] = response_masks_tensor.shape[1]
-        batch_num_seq, batch_padded_seq_len = sequences_tensor.shape
+        training_input.metadata["response_length"] = training_input["response_mask"].shape[1]
+        batch_num_seq, batch_padded_seq_len = training_input["sequences"].shape
         logger.info(f"batch_num_seq: {batch_num_seq}, batch_padded_seq_len: {batch_padded_seq_len}")
         batch_metrics = {
             "generate/batch_num_seq": batch_num_seq,
             "generate/batch_padded_seq_len": batch_padded_seq_len,
         }
         # Add metrics for sample support replay if enabled
+        rollout_sample_support_tensor = training_input[SAMPLE_SUPPORT_FIELD]
+        rollout_sample_support = generator_output.get(SAMPLE_SUPPORT_FIELD)
         if rollout_sample_support_tensor is not None:
             # Rows without captured support (padding, masked tokens) are excluded.
             support_sizes = rollout_sample_support_tensor.row_lengths
@@ -1069,6 +1037,7 @@ class RayPPOTrainer:
                     }
                 )
         self.all_metrics.update(batch_metrics)
+        response_ids = generator_output["response_ids"]
         training_input.metadata["avg_response_length"] = sum(
             len(sample_response_ids) for sample_response_ids in response_ids
         ) / len(response_ids)
@@ -1199,7 +1168,7 @@ class RayPPOTrainer:
                     zero_variance_filter(
                         rewards,
                         uids,
-                        loss_masks=generator_output["loss_masks"],
+                        num_loss_tokens=[sum(mask) for mask in generator_output["loss_masks"]],
                         tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
                     )
                 )
@@ -1582,22 +1551,23 @@ class RayPPOTrainer:
         self,
         data: TrainingInputBatch,
         mini_batch_boundaries: List[Tuple[int, int]],
+        normalizations: List[MinibatchLossNormalization],
         prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
     ) -> TrainingInputBatch:
         advantages = data["advantages"]
-        response_mask = data["response_mask"]
 
-        # Step 1: Z-score normalization (if enabled)
+        # Step 1: Z-score normalization over the real response tokens (if enabled)
         if self.cfg.trainer.algorithm.advantage_batch_normalize:
+            response_mask = data["response_mask"] * data.real_sample_mask[:, None]
             num_actions = response_mask.sum()
-            mean = advantages.mean()
+            mean = (advantages * response_mask).sum() / num_actions.clamp(min=1)
             std = ((advantages - mean).pow(2) * response_mask).sum()
             rstd = (std / num_actions).clamp(min=1e-8).rsqrt()
             data["advantages"] = (advantages - mean) * rstd
 
         # Step 2: Loss reduction normalization per mini-batch
         normalized_advantages = torch.zeros_like(advantages)
-        for start_idx, end_idx in mini_batch_boundaries:
+        for (start_idx, end_idx), normalization in zip(mini_batch_boundaries, normalizations, strict=True):
             mini_batch = data[start_idx:end_idx]
             # For prompt_mean, select the prompt boundaries falling within this mini-batch
             # and rebase them to mini-batch-relative indices.
@@ -1615,6 +1585,7 @@ class RayPPOTrainer:
                 micro_batch_size=self.cfg.trainer.micro_train_batch_size_per_gpu,
                 max_seq_len=self.cfg.trainer.algorithm.max_seq_len,
                 prompt_boundaries=mb_prompt_boundaries,
+                normalization=normalization,
             )
 
         data["advantages"] = normalized_advantages
@@ -1638,11 +1609,13 @@ class RayPPOTrainer:
             Dict of reduced metrics from training
         """
         boundaries = data.metadata[f"{model}_mini_batch_boundaries"]
+        # Each mini-batch is one optimizer step; its loss terms share these denominators.
+        normalizations = [MinibatchLossNormalization.from_batch(data[start:end]) for start, end in boundaries]
 
         if model == "policy":
             # Normalize advantages for policy training; critic training does not need this
             prompt_boundaries = data.metadata.get("policy_prompt_boundaries")
-            data = self._normalize_advantages(data, boundaries, prompt_boundaries)
+            data = self._normalize_advantages(data, boundaries, normalizations, prompt_boundaries)
 
         all_metrics: Dict[str, List[float]] = defaultdict(list)
 
@@ -1652,8 +1625,8 @@ class RayPPOTrainer:
 
         # Training loop over epochs and mini-batches
         for _epoch in range(self.cfg.trainer.update_epochs_per_batch):
-            for chunk_refs in all_chunk_refs:
-                status = self.dispatch.forward_backward_from_staged(model, chunk_refs)
+            for chunk_refs, normalization in zip(all_chunk_refs, normalizations, strict=True):
+                status = self.dispatch.forward_backward_from_staged(model, chunk_refs, loss_normalization=normalization)
                 for k, v in status.metrics.items():
                     all_metrics[k].append(v)
 
@@ -1661,6 +1634,11 @@ class RayPPOTrainer:
                 grad_norm = self.dispatch.optim_step(model)
                 if grad_norm is not None:
                     all_metrics["grad_norm"].append(grad_norm)
+                # The draft heads are clipped by their own norm (mtp/grad_clip.py); grad_norm stays the policy's.
+                if model == "policy" and self.cfg.trainer.mtp.enabled and self.cfg.trainer.strategy == "megatron":
+                    mtp_grad_norm = self.dispatch.mtp_grad_norm(model)
+                    if mtp_grad_norm is not None:
+                        all_metrics["mtp_grad_norm"].append(mtp_grad_norm)
 
         # Reduce metrics across all mini-batches and epochs
         reduced_metrics = reduce_metrics(all_metrics, sum_loss_metrics=False)
@@ -1773,6 +1751,9 @@ class RayPPOTrainer:
 
         Dispatch handles offload/backload automatically for all colocation configurations.
         """
+        # The previous save's async write must be durable before it becomes `latest`.
+        self._commit_pending_checkpoint()
+
         # Create global step folder structure
         global_step_folder = os.path.join(self.cfg.trainer.ckpt_path, f"global_step_{self.global_step}")
         policy_save_dir = os.path.join(global_step_folder, "policy")
@@ -1781,11 +1762,11 @@ class RayPPOTrainer:
         io.makedirs(global_step_folder, exist_ok=True)
 
         # Save policy checkpoint (dispatch handles offload/backload)
-        self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
+        complete = self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
 
         # Save critic checkpoint (if it exists)
         if self.has_critic:
-            self.dispatch.save_checkpoint("critic", critic_save_dir, self.tokenizer)
+            complete &= self.dispatch.save_checkpoint("critic", critic_save_dir, self.tokenizer)
 
         # Save dataloader state
         dataloader_save_path = os.path.join(global_step_folder, "data.pt")
@@ -1807,18 +1788,40 @@ class RayPPOTrainer:
             torch.save(trainer_state, f)
         logger.info(f"Saved trainer state to {trainer_state_path}")
 
+        # Mark a checkpoint as latest only once its write is complete: now for a synchronous save,
+        # otherwise when `_commit_pending_checkpoint` finalizes it (next save or end of training).
+        if complete:
+            self._mark_latest_checkpoint(self.global_step)
+        else:
+            self._pending_ckpt_step = self.global_step
+            logger.info(
+                f"Checkpoint for step {self.global_step} is being written in the background to: {global_step_folder}"
+            )
+
+        return global_step_folder
+
+    def _commit_pending_checkpoint(self) -> None:
+        """Wait for any in-flight async checkpoint write, then mark its step as the latest."""
+        self.dispatch.finalize_pending_saves("policy")
+        if self.has_critic:
+            self.dispatch.finalize_pending_saves("critic")
+        if self._pending_ckpt_step is not None:
+            step, self._pending_ckpt_step = self._pending_ckpt_step, None
+            self._mark_latest_checkpoint(step)
+
+    def _mark_latest_checkpoint(self, step: int) -> None:
+        """Point ``latest_ckpt_global_step.txt`` at a fully written checkpoint and prune older ones."""
         # Atomic tracking - write this last after all saves succeed
         latest_checkpoint_file = os.path.join(self.cfg.trainer.ckpt_path, "latest_ckpt_global_step.txt")
         with io.open_file(latest_checkpoint_file, "w") as f:
-            f.write(str(self.global_step))
+            f.write(str(step))
 
-        logger.info(f"Successfully saved checkpoint for global_step_{self.global_step} to: {global_step_folder}")
+        checkpoint_folder = os.path.join(self.cfg.trainer.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
+        logger.info(f"Successfully saved checkpoint for step {step} to: {checkpoint_folder}")
 
         # Clean up old checkpoints after successful save
         with Timer("cleanup_old_checkpoints", self.all_timings):
             self._cleanup_old_checkpoints()
-
-        return global_step_folder
 
     def _cleanup_old_checkpoints(self):
         if not self._node_ids:
