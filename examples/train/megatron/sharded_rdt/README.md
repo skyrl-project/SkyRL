@@ -47,10 +47,17 @@ and `NUM_STEPS=<n>` to cut a run short.
 
 - **Non-colocated placement.** `sharded_rdt` rejects `colocate_all=true`: the
   inference workers pull from separate trainer actors.
-- **`aws-efa-installer >= 1.47` on every GPU node** for cross-node NIXL on AWS. Below
-  that, NIXL silently falls off the LIBFABRIC provider and the transfer is neither
-  fast nor representative — check for `Backend LIBFABRIC was instantiated` in the
-  engine logs. EFA is commonly reset by node recycles, so re-check after one.
+- **`aws-efa-installer >= 1.50` on every GPU node** (libfabric `>= 2.6.0amzn1.0`) for NIXL on AWS.
+  - Below 1.50, libfabric can report a read between two processes on one host complete before its
+    bytes arrive, and an engine on the same host as its trainer rank loads wrong weights with no
+    error ([#2850](https://github.com/skyrl-project/SkyRL/issues/2850)). SkyRL logs a warning in
+    that case. If you cannot upgrade, export `FI_EFA_ENABLE_SHM_TRANSFER=0` in the shell that runs
+    the training command: SkyRL forwards it to the trainer and engine workers through the Ray
+    runtime env, also on a Ray cluster that is already running. The `anyscale/ray` base images
+    ship installer 1.42.0.
+  - Below 1.47, NIXL silently falls off the LIBFABRIC provider and the transfer is neither
+    fast nor representative — check for `Backend LIBFABRIC was instantiated` in the
+    engine logs. EFA is commonly reset by node recycles, so re-check after one.
 - **Ray >= 2.58.** Older Ray versions have a Ray Direct Transport race that crashes the
   producer with SIGSEGV during the initial sync (ray-project/ray#64558).
 - `expert_tensor_parallel_size=1`. At ETP>1 no rank holds a whole expert, so the
