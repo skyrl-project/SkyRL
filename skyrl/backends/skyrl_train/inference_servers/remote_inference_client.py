@@ -98,6 +98,10 @@ from skyrl.train.utils import deadline
 
 _DATA_PLANE_RETRIES = 30
 
+# Attempts to load a newly published adapter on an external service, and the wait between them.
+_LORA_LOAD_ATTEMPTS = 3
+_LORA_LOAD_RETRY_SECONDS = 5
+
 SKYRL_LORA_ADAPTER_NAME = "skyrl-lora"
 """Default LoRA adapter name used for single-LoRA training inside SkyRL."""
 
@@ -742,6 +746,32 @@ class RemoteInferenceClient(InferenceEngineInterface):
         if not self.lora_uri_field:
             raise ValueError("set_lora_uri requires lora_uri_field")
         self._lora_uri = uri
+
+    async def load_and_set_lora_uri(self, uri: str) -> None:
+        """Make the service load the adapter at ``uri`` with one request, then :meth:`set_lora_uri`.
+
+        A service that loads adapters on demand can fail when many requests name a new adapter at once. One
+        request that finishes before the others makes the adapter resident first. A 5xx response is retried
+        up to ``_LORA_LOAD_ATTEMPTS`` attempts; a 4xx response means that the adapter is invalid or missing.
+        """
+        if not self.lora_uri_field:
+            raise ValueError("load_and_set_lora_uri requires lora_uri_field")
+        for attempt in range(1, _LORA_LOAD_ATTEMPTS + 1):
+            try:
+                await self._get_generate_client().generate(
+                    prompt_token_ids=[1],
+                    sampling_params={"max_tokens": 1},
+                    session_id=None,
+                    model=self.model_name,
+                    lora_uri=uri,
+                )
+                break
+            except InferenceServerHTTPError as exc:
+                if exc.status < 500 or attempt == _LORA_LOAD_ATTEMPTS:
+                    raise
+                logger.warning(f"Loading the adapter {uri} failed ({attempt}/{_LORA_LOAD_ATTEMPTS}): {exc}")
+                await asyncio.sleep(_LORA_LOAD_RETRY_SECONDS)
+        self.set_lora_uri(uri)
 
     def __post_init__(self):
         if self.data_parallel_size <= 0:
