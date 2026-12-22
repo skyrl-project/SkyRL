@@ -8,7 +8,7 @@ import torch
 
 hf = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops  # noqa: E402
 
 H, N, EOS = 64, 4, 7
 
@@ -422,7 +422,7 @@ def test_lora_linear_reference_equals_the_merged_linear():
 def testmoe_block_layout_has_the_same_bytes_as_the_vllm_conversion():
     pytest.importorskip("flashinfer")
     unquantized = pytest.importorskip("vllm.model_executor.layers.fused_moe.oracle.unquantized")
-    from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import moe_block_layout
+    from examples.train.qwen4_bit_exact.kernels.qwen4_ops import moe_block_layout
 
     g = torch.Generator().manual_seed(0)
     w_gate_up = torch.randn(3, 512, 256, generator=g).bfloat16()
@@ -442,7 +442,7 @@ def testmoe_block_layout_has_the_same_bytes_as_the_vllm_conversion():
 def test_expert_mlp_grouped_gemm_equals_the_per_expert_gemms():
     if not hasattr(torch, "_grouped_mm"):
         pytest.skip("needs torch._grouped_mm")
-    from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import _expert_mlp
+    from examples.train.qwen4_bit_exact.kernels.qwen4_ops import _expert_mlp
 
     g = torch.Generator().manual_seed(0)
     counts = torch.tensor([3, 0, 9, 1])  # one expert without rows

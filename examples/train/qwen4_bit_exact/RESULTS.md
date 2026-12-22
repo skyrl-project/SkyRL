@@ -1,8 +1,9 @@
-# Qwen4 batch-invariant vLLM kernels (patch for vLLM v0.36.0rc0)
+# Engine kernels and GPU results
 
-`vllm-v0.36.0rc0-qwen4-bit-exact.patch` makes vLLM's Qwen4-35B-A3B path batch invariant under
-`VLLM_BATCH_INVARIANT=1`: a token's logprob does not depend on the batch, on prefill vs decode, or on
-chunking. SkyRL does not apply the patch yet.
+The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm. This
+folder's `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
+vLLM `v0.36.0rc0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
+does not depend on the batch, on prefill vs decode, or on chunking.
 
 An engine may spread over GPUs with data and expert parallel (`data_parallel_size`, `expert_parallel_size`), not
 with tensor or pipeline parallel. Under `VLLM_BATCH_INVARIANT=1` the patch makes the expert-parallel combine (the
@@ -15,6 +16,36 @@ Bit-exactness needs the NVFP4 KV cache and the FP8 indexer cache (`--kv-cache-dt
 for decode and FlashInfer for prefill, and the two differ. Stock v0.36.0rc0 refuses `VLLM_BATCH_INVARIANT=1` for Qwen4
 (`RuntimeError: VLLM batch_invariant mode is not supported for PLE_SHORT_CONV_ATTN`).
 
+## Current kernels: GPU results (B200, 2026-12-22, full Qwen4-35B-A3B)
+
+The kernels come from zero-mismatch-rl commit `5a5dbb975d`. The sections after this one were measured with the
+kernels of the older commit `6ec3346961`, except where they say otherwise.
+
+| check | bit mismatches |
+|---|---|
+| Engine: decode vs prefill, prefill at concurrency 1 vs 32 (239 responses, mean 5,450 tokens) | 0 / 1,305,242 |
+| Trainer vs engine: DAPO-Math per-request LoRA training, 60 steps, trainer DP4, 4 one-GPU engines | 0 / 24,665,346 |
+
+Output tokens per second of one engine on one B200, per-request LoRA, 512 prompt tokens, fixed output length:
+
+| output tokens | concurrent requests | older kernels | current kernels | `VLLM_BATCH_INVARIANT=0` |
+|---|---|---|---|---|
+| 2,048 | 32 | 2,367 | 2,538 | 3,092 |
+| 2,048 | 64 | 3,721 | 4,128 | 4,961 |
+| 2,048 | 128 | 5,384 | 6,221 | 7,474 |
+| 8,192 | 32 | 2,310 | 2,410 | 3,021 |
+| 8,192 | 64 | 3,684 | 3,997 | 4,889 |
+| 8,192 | 128 | 5,374 | 6,022 | 7,436 |
+
+In the DAPO-Math run, generation took about 2% less time per token than with the older kernels, and training took
+the same time.
+
+The current kernels give different bits than the older ones, mostly from context position 2,048 on. The trainer
+and every engine, also a remote one, must use the same version. Quality is equal: on text sampled with
+`VLLM_BATCH_INVARIANT=0`, the mean logprobs of the two versions differ by less than 1 standard error, and on
+AIME-2024 and AIME-2025 (base model, 32 samples per problem) the accuracy is 69.5% against 68.2% for the older
+kernels (paired standard error 0.7 points).
+
 ## GPU results (8x B200, 2026-12-18, 4-layer Qwen4-35B-A3B slice, TP1, `VLLM_BATCH_INVARIANT=1`)
 
 64 sampled sequences, about 500 prompt and 1024 response tokens each. A token counts as a mismatch when its FP32
@@ -26,7 +57,7 @@ logprob differs in any bit.
 | NVFP4 + FP8 indexer | 0 / 65,008 | 0 / 65,008 |
 | BF16, patch applied, `VLLM_BATCH_INVARIANT=0` | 64,669 / 64,672 | 62,958 / 64,672 |
 
-Trainer against engine, same slice and date: SkyRL's Megatron trainer with `qwen4_bit_exact=true` (TP = EP = 1), one
+Trainer against engine, same slice and date: SkyRL's bit-exact Megatron trainer (TP = EP = 1), one
 TP1 engine, NVFP4 KV cache, `min_tokens=0`, 32 sequences of 512 response tokens per step.
 
 | step | bit mismatches | note |
@@ -85,22 +116,54 @@ not mirror it.
 
 ## Source
 
-- https://github.com/vllm-project/zero-mismatch-rl, branch `vllm/qwen4-35b-a3b`, commit `6ec3346961`
-  (Apache-2.0). That branch reports `0 / 682,536` rollout/trainer logprob bit mismatches on 8x GB200.
+- https://github.com/vllm-project/zero-mismatch-rl, branch `vllm/qwen4-35b-a3b`, commit `5a5dbb975d`
+  (Apache-2.0). Commit `6ec3346961` of that branch reports `0 / 682,536` rollout/trainer logprob bit mismatches on 8x GB200.
 - The branch's base is not a public vLLM revision, so the changes are ported to the pinned
-  `v0.36.0rc0` (`86057816a9`). The port is one commit on that tag.
-- Two changes on top of the port. The GDN chunk buffer pool has one buffer per request slot
-  (`max_num_seqs`); see "Concurrency". Speculative decode rows and ordinary decode rows have separate
-  decode plan buffers: with one shared set, a step that holds both kinds gives every GDN layer after
-  the first the plan of the wrong rows. The second change has no GPU run yet.
-- The patched tree is the branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm
-  (`61a498a`). The patch file here is `git diff v0.36.0rc0` of that branch. Change the branch first,
-  then regenerate the patch file.
+  `v0.36.0rc0` (`86057816a9`).
+- Changes on top of the port:
+  - The GDN chunk buffer pool has one buffer per request slot (`max_num_seqs`); see "Concurrency".
+  - Speculative decode rows and ordinary decode rows have separate decode plan buffers. This is a precaution:
+    v0.36.0rc0 never puts both kinds in one step.
+  - The FlashInfer CP prefill route of the GDN stays off in batch-invariant mode: whether it runs depends on
+    the other sequences of the step.
+  - The GDN state page keeps two tensors. The source adds optional chunk-tail tensors through `mamba_utils`
+    changes that its branch does not contain.
+  - `determinism/_bi_ext_loader.py` builds and loads the CUDA extensions. The source imports this module, but
+    its branch does not contain it.
+- The source also has the QSA indexer change described in "QSA indexer decode logits".
+
+## QSA indexer decode logits
+
+`qwen4_exp/nvidia/ops/qsa_indexer.py` computes the indexer logits with two Triton kernels:
+`_qsa_mqa_paged_uniform_kernel` for decode rows and `_qsa_mqa_paged_prefill_kernel` for prefill rows. The two
+kernels tile the q.k dot products differently. Their FP32 logits differ by 1 to 2 ulp on about 0.3% of entries.
+The top-k (`bi_qsa_topk`) is the same for both. When a differing entry sits on an exact tie at the top-512
+boundary, decode selects a different block than prefill for the same token, and the difference carries to every
+later token of the sequence. The trainer computes the prefill bits.
+
+Measured on the full model before the change, 8x B200, DAPO-Math LoRA training (2026-12-21):
+
+- 8 of 15,616 rollout sequences in 61 steps had bit mismatches. Every such sequence had a response of more
+  than 3,000 tokens, and the first mismatch was 2,870 to 6,694 tokens into the sequence.
+- In 3 sequences replayed with fixed weights, a decode replay with forced tokens reproduced the rollout at batch
+  size 1 and 64, and a prefill of the same tokens matched the trainer.
+- In each, the first differing module was a QSA indexer (layers 15, 31, 19), at a position where the prefill
+  logits had an exact tie at the top-k boundary.
+
+Under `VLLM_BATCH_INVARIANT=1`, `qsa_select_paged_decode` now computes its logits with the prefill kernel, one
+query row per request. A token then gets the same logits and the same selection whether it is decoded or
+prefilled.
+
+Measured after the change (8x B200, 2026-12-21 and 2026-12-22):
+
+- Forced-token decode replays of the 3 sequences above, with CUDA graphs on: 0 mismatches against the trainer.
+- The same DAPO-Math recipe and seed: 0 / 20,638,767 mismatched tokens in 50 steps. The run without the change had
+  6 mismatching sequences (9,691 tokens) in its first 50 steps.
 
 ## Concurrency
 
 The chunk-form GDN decode keeps one buffer per request in a pool, and its allocator never releases a
-buffer. The source sizes the pool at 128. An engine that has used more than 128 request slots then
+buffer. The source sizes the pool at 128 at most. An engine that has used more than 128 request slots then
 takes the buffer of a live request, and that request's decode output is wrong (garbage tokens,
 non-finite logprobs). Measured on the full model, one engine, 256 concurrent requests: about
 106,000 to 120,000 mismatching tokens per run with the pool of 128, and 0 with a pool of 512.
@@ -131,10 +194,10 @@ concurrent requests that the engine must serve.
 
 ## Contents
 
-- 6 new files: `cublaslt_bi_cuda.py` (fixed-tree GEMM), `bi_hc_down_silu_cuda.py` + `.cu` (gated
-  residual), `bi_qsa_topk_cuda.py` (deterministic top-k), `gdn_bi_cuda.py` and `gdn_bi_chunk_cuda.py`
-  (chunk-form GDN prefill and decode replay, SM100 only).
-- 15 modified files. Git merges 11 without conflict. Four need manual resolution:
+- 8 new files: `_bi_ext_loader.py` (extension build and cache), `cublaslt_bi_cuda.py` (fixed-tree GEMM), `bi_hc_down_silu_cuda.py` + `.cu` (gated
+  residual), `bi_qsa_topk_cuda.py` (deterministic top-k), `gdn_bi_cuda.py`, `gdn_bi_chunk_cuda.py` and
+  `gdn_bi_cute_decode.py` (chunk-form GDN prefill and decode, SM100 only).
+- 19 modified files. These needed manual resolution:
 
 | file | resolution |
 |---|---|
@@ -143,27 +206,7 @@ concurrent requests that the engine must serve.
 | `qsa.py` | Keeps v0.36.0rc0: it has no CAKE small-batch decode branch for the source's guard. |
 | `layernorm_guard.py` | Keeps the source's 8 rows per block under batch-invariant mode (upstream: 1). |
 
-## Apply
+## First start
 
-uv hardlinks installed files to its cache by default, so patching an environment in place also patches uv's cache
-and every other environment that shares those files. Build a separate environment with copied files, then patch it:
-
-```bash
-UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=<env> uv sync --frozen --extra megatron --extra dev
-patch -p1 -d <env>/lib/python3.12/site-packages --dry-run < vllm-v0.36.0rc0-qwen4-bit-exact.patch
-patch -p1 -d <env>/lib/python3.12/site-packages < vllm-v0.36.0rc0-qwen4-bit-exact.patch
-```
-
-The new CUDA sources compile at first use and need `nvcc`.
-
-## Checks run (CPU only)
-
-- The patch applies to the installed `vllm==0.36.0rc0` wheel without fuzz:
-  `patch -p1 -d <site-packages> --dry-run < vllm-v0.36.0rc0-qwen4-bit-exact.patch`.
-- Every patched file compiles, every `vllm` import in it resolves, and it has no undefined names.
-- 19 of the 20 patched Python modules import on CPU. `vllm.models.qwen4_exp.nvidia.qsa` fails with the
-  same circular import as the unpatched wheel when it is imported before its package.
-
-## Remove
-
-Delete this folder when vLLM carries these kernels, or when SkyRL pins a vLLM build that includes them.
+The new CUDA sources compile at first use and need `nvcc`. The first engine start then takes about 540 s; later
+starts take about 120 s. The builds go to `VLLM_CACHE_ROOT` (default `/tmp/vllm_cache`).

@@ -185,3 +185,80 @@ def test_std_aggregates_correctly_across_microbatches_and_minibatches():
     assert abs(reduced[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY] - pooled.mean().item()) < 1e-6
     expected_std = pooled.std(unbiased=False).item()
     assert abs(reduced[MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY] - expected_std) < 1e-6
+
+
+class _Batch(dict):
+    """The parts of TrainingInputBatch that ``fwd_logprobs_values_reward`` uses."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.metadata = {"response_length": 3}
+
+    def select(self, keys, metadata_keys):
+        return {k: self[k] for k in keys}
+
+
+def _forward_trainer(old_logprobs_from_rollout, max_staleness_steps=None):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    algorithm = AlgorithmConfig(
+        policy_loss_type="dual_clip",
+        off_policy_correction=OffPolicyCorrectionConfig(tis_ratio_type="token"),
+        old_logprobs_from_rollout=old_logprobs_from_rollout,
+    )
+    trainer = SimpleNamespace(
+        cfg=SimpleNamespace(
+            trainer=SimpleNamespace(
+                algorithm=algorithm,
+                fully_async=SimpleNamespace(
+                    enabled=max_staleness_steps is not None, max_staleness_steps=max_staleness_steps
+                ),
+            )
+        ),
+        has_critic=False,
+        ref_model=None,
+        dispatch=MagicMock(),
+        all_metrics={},
+        _skip_policy_forward=lambda batch: False,
+        _execute_forward_pass=MagicMock(return_value=torch.full((2, 3), -0.25)),
+    )
+    batch = _Batch(
+        sequences=torch.ones(2, 5, dtype=torch.long),
+        attention_mask=torch.ones(2, 5, dtype=torch.long),
+        rollout_logprobs=torch.tensor([[-1.0, -2.0, -3.0], [-0.5, -1.5, -2.5]]),
+        loss_mask=torch.ones(2, 3),
+    )
+    return trainer, batch
+
+
+def test_old_logprobs_from_rollout_skips_the_policy_forward():
+    from skyrl.train.trainer import RayPPOTrainer
+
+    trainer, batch = _forward_trainer(old_logprobs_from_rollout=True)
+    out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
+    trainer._execute_forward_pass.assert_not_called()
+    assert torch.equal(out["action_log_probs"], batch["rollout_logprobs"])
+    assert out["action_log_probs"].data_ptr() != batch["rollout_logprobs"].data_ptr()
+    # The rollout-vs-forward metrics would compare the rollout with itself, so they are not logged.
+    assert not any(k.startswith("policy/rollout_train_logprobs") for k in trainer.all_metrics)
+
+
+def test_without_old_logprobs_from_rollout_the_policy_forward_runs():
+    from skyrl.train.trainer import RayPPOTrainer
+
+    trainer, batch = _forward_trainer(old_logprobs_from_rollout=False)
+    out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
+    trainer._execute_forward_pass.assert_called_once()
+    assert torch.equal(out["action_log_probs"], torch.full((2, 3), -0.25))
+    assert trainer.all_metrics["policy/rollout_train_logprobs_bit_mismatches"] == 6
+
+
+@pytest.mark.parametrize("max_staleness_steps, logged", [(0, True), (1, False)])
+def test_bit_mismatches_are_logged_only_when_rollouts_use_the_current_weights(max_staleness_steps, logged):
+    from skyrl.train.trainer import RayPPOTrainer
+
+    trainer, batch = _forward_trainer(old_logprobs_from_rollout=False, max_staleness_steps=max_staleness_steps)
+    RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
+    assert ("policy/rollout_train_logprobs_bit_mismatches" in trainer.all_metrics) is logged
+    assert "policy/rollout_train_logprobs_abs_diff_mean" in trainer.all_metrics

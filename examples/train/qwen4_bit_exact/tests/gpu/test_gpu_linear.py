@@ -1,7 +1,7 @@
 """GPU tests: the bit-exact linear and LoRA linear run vLLM's batch-invariant kernels.
 
 Run alone, so that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
-VLLM_BATCH_INVARIANT=1 uv run --isolated --extra dev --extra megatron pytest tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_linear.py
+VLLM_BATCH_INVARIANT=1 uv run --frozen --project examples/train/qwen4_bit_exact --extra dev pytest examples/train/qwen4_bit_exact/tests/gpu/test_gpu_linear.py
 """
 
 import os
@@ -17,11 +17,11 @@ pytestmark = pytest.mark.skipif(
 )
 pytest.importorskip("vllm")
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import (  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels import (  # noqa: E402
     bit_exact_linear,
     bit_exact_lora_linear,
 )
-from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels.vllm_kernels import (  # noqa: E402
     VLLMLoRAKernel,
     init_vllm_batch_invariance,
 )

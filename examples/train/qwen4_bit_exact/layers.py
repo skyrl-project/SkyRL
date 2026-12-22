@@ -1,7 +1,7 @@
 """Bit-exact forward of the Qwen4 Megatron layers: every value comes from the rollout engine's kernels.
 
-With ``qwen4_bit_exact=True`` on the provider, ``Qwen4ExpTransformerLayer`` and ``Qwen4ExpFinalMixer`` run the
-ops of ``kernels/bit_exact/qwen4_ops.py`` on views of their own parameters in the Hugging Face layout, which is
+``Qwen4BitExactTransformerLayer`` and ``Qwen4BitExactFinalMixer`` (``model.py``) call these functions. They run the
+ops of ``kernels/qwen4_ops.py`` on views of their own parameters in the Hugging Face layout, which is
 the layout vLLM holds after a weight sync. The gradients reach the Megatron parameters through those views.
 
 vLLM merges a sub-layer's output into the residual streams in the same kernel as the next read of the streams.
@@ -29,10 +29,10 @@ from typing import List, Optional, Tuple
 import torch
 from torch import Tensor
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import context_parallel as cp_ops
-from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
-from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
-from skyrl.backends.skyrl_train.kernels.bit_exact.qwen4_ops import attach_host_bounds
+from examples.train.qwen4_bit_exact.kernels import context_parallel as cp_ops
+from examples.train.qwen4_bit_exact.kernels import expert_parallel
+from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops
+from examples.train.qwen4_bit_exact.kernels.qwen4_ops import attach_host_bounds
 
 # ------------------------------------------------------------------------------------------------
 # Carry between layers
@@ -314,7 +314,7 @@ def per_request_lora(config, device) -> Optional[dict]:
         raise ValueError("Per-request LoRA needs qwen4_bit_exact_max_lora_rank (the engines' max_lora_rank)")
     kernel = _LORA_KERNELS.get((device, max_rank))
     if kernel is None:
-        from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (
+        from examples.train.qwen4_bit_exact.kernels.vllm_kernels import (
             VLLMLoRAKernel,
         )
 
@@ -398,7 +398,7 @@ def _native_backward(config) -> dict:
     """``native_backward=True`` for the GDN and MoE ops when ``qwen4_bit_exact_native_backward`` is set."""
     if not getattr(config, "qwen4_bit_exact_native_backward", False):
         return {}
-    from skyrl.backends.skyrl_train.kernels.bit_exact import native_backward
+    from examples.train.qwen4_bit_exact.kernels import native_backward
 
     native_backward.require()
     return dict(native_backward=True)

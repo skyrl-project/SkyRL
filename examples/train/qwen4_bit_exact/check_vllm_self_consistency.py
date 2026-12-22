@@ -1,6 +1,7 @@
 """Check that one vLLM engine gives bit-identical logprobs for decode, prefill and any batch size.
 
-    VLLM_BATCH_INVARIANT=1 python examples/train/qwen4/check_vllm_self_consistency.py <model> <out.json> \
+    VLLM_BATCH_INVARIANT=1 uv run --frozen --project examples/train/qwen4_bit_exact \
+        examples/train/qwen4_bit_exact/check_vllm_self_consistency.py <model> <out.json> \
         --engine-json '{"kv_cache_dtype": "nvfp4", "attention_config": {"indexer_kv_dtype": "fp8"}}'
 
 1. Samples ``--n`` prompts of about ``--in-tokens`` tokens (packed GSM8K questions) at temperature 1.0 with a seed
@@ -8,8 +9,8 @@
 2. Scores each prompt + response again in one prefill pass (``prompt_logprobs``), at concurrency 32 and 1.
 3. Compares the response-token logprobs as FP32 bit patterns: decode vs prefill, and prefill at 1 vs 32.
 
-The script calls vLLM directly, so no ``min_tokens`` mask applies. For Qwen4 the engine needs the patch in
-``skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/``; that README has reference results.
+The script calls vLLM directly, so no ``min_tokens`` mask applies. For Qwen4 the engine needs the patched
+vLLM that this folder pins. ``RESULTS.md`` has reference results.
 """
 
 import argparse

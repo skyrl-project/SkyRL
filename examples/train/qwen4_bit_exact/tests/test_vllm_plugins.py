@@ -2,7 +2,7 @@
 
 from importlib.metadata import EntryPoint
 
-from skyrl.train.utils import utils
+from examples.train.qwen4_bit_exact import config
 
 
 def _plugins(*pairs):
@@ -13,7 +13,7 @@ def test_no_invariant_kernel_plugin_keeps_the_default(monkeypatch):
     monkeypatch.setattr(
         "importlib.metadata.entry_points", lambda group: _plugins(("skyrl_qwen4_moe", "skyrl.patches:plugin"))
     )
-    assert utils.vllm_plugins_without_invariant_kernel() is None
+    assert config.vllm_plugins_without_invariant_kernel() is None
 
 
 def test_invariant_kernel_plugins_are_left_out(monkeypatch):
@@ -26,4 +26,4 @@ def test_invariant_kernel_plugins_are_left_out(monkeypatch):
             ("lora_filesystem_resolver", "vllm.plugins.lora_resolvers.filesystem_resolver:register"),
         ),
     )
-    assert utils.vllm_plugins_without_invariant_kernel() == "lora_filesystem_resolver,skyrl_qwen4_moe"
+    assert config.vllm_plugins_without_invariant_kernel() == "lora_filesystem_resolver,skyrl_qwen4_moe"

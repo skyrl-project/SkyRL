@@ -1,8 +1,8 @@
 """GPU tests: the Qwen4 bit-exact ops at Qwen4-35B-A3B's layer shapes (sm_100, patched vLLM).
 
-Needs the pinned vLLM with ``skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/`` applied. Run alone, so
+Needs the patched vLLM that this folder pins. Run alone, so
 that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
-VLLM_BATCH_INVARIANT=1 uv run --no-sync pytest tests/backends/skyrl_train/gpu/gpu_ci/test_bit_exact_qwen4_ops.py
+VLLM_BATCH_INVARIANT=1 uv run --frozen --project examples/train/qwen4_bit_exact --extra dev pytest examples/train/qwen4_bit_exact/tests/gpu/test_gpu_qwen4_ops.py
 """
 
 import os
@@ -18,8 +18,8 @@ pytestmark = pytest.mark.skipif(
 )
 pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.bi_hc_down_silu_cuda", reason="needs the patched vLLM")
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops  # noqa: E402
-from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels.vllm_kernels import (  # noqa: E402
     init_vllm_batch_invariance,
 )
 

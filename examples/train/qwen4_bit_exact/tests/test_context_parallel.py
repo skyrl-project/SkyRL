@@ -9,7 +9,7 @@ import torch
 
 pytest.importorskip("megatron.core", reason="requires the megatron extra")
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops  # noqa: E402
 
 C, HK, HV, DK, DV, CONV_K, RANK = 32, 4, 8, 8, 8, 4, 2
 
