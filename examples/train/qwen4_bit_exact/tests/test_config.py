@@ -1,4 +1,4 @@
-"""Config checks (``config.py``) and the wiring of the entrypoints to the bit-exact worker."""
+"""Config checks (``config.py``) and the module that the policy workers import."""
 
 import pytest
 
@@ -89,22 +89,9 @@ def test_old_logprobs_come_from_the_rollout_when_it_used_the_current_weights(mon
     assert cfg.trainer.algorithm.old_logprobs_from_rollout is expected
 
 
-@pytest.mark.megatron
-def test_the_entrypoints_run_the_bit_exact_policy_worker_and_the_stock_other_workers():
-    pytest.importorskip("megatron.bridge", reason="requires the megatron extra")
-    from examples.train.qwen4_bit_exact import main, main_dapo, worker
-    from skyrl.backends.skyrl_train.workers.megatron import megatron_worker
-
-    for exp_cls in (
-        main.BitExactExp,
-        main.FullyAsyncBitExactExp,
-        main_dapo.BitExactDAPOExp,
-        main_dapo.FullyAsyncBitExactDAPOExp,
-    ):
-        exp = object.__new__(exp_cls)
-        exp.cfg = _bit_exact_cfg()
-        assert exp.get_worker_classes() == (
-            worker.BitExactPolicyWorker,
-            megatron_worker.CriticWorker,
-            megatron_worker.RefWorker,
-        )
+def test_only_the_policy_workers_import_the_bit_exact_model(monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    cfg = _bit_exact_cfg()
+    apply_bit_exact_cfg(cfg)
+    assert cfg.trainer.policy.megatron_config.import_modules == ["examples.train.qwen4_bit_exact.model"]
+    assert cfg.trainer.ref.megatron_config.import_modules == []

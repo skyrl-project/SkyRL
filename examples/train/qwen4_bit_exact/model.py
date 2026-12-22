@@ -1,7 +1,8 @@
 """Megatron model of the bit-exact trainer: Qwen4 with every layer on the rollout engine's kernels.
 
 These classes subclass SkyRL's Qwen4 provider, layer, final mixer and bridges. Importing this module makes
-megatron-bridge build them, in this process, in place of the stock classes. Only ``worker.py`` imports it.
+megatron-bridge build them, in this process, in place of the stock classes. It also registers the LM-head backend (``logprobs.py``).
+``config.py`` lists it in ``megatron_config.import_modules``, so only the policy workers import it.
 """
 
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import make_viewless_tensor
 from torch import Tensor
 
+import examples.train.qwen4_bit_exact.logprobs  # noqa: F401  (registers the LM-head backend)
 from examples.train.qwen4_bit_exact import layers
 from examples.train.qwen4_bit_exact.kernels.vllm_kernels import (
     init_vllm_batch_invariance,

@@ -7,6 +7,9 @@ from loguru import logger
 
 from skyrl.train.config import SkyRLTrainConfig
 
+# The policy workers import it to build the bit-exact model.
+MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
+
 
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
     """Check ``cfg``, fill in the values that follow from it, and set the environment that the workers inherit."""
@@ -40,6 +43,8 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
     if mc.transformer_config_kwargs is None:
         mc.transformer_config_kwargs = {}
     name = "Qwen4 bit-exact training"
+    if MODEL_MODULE not in mc.import_modules:
+        mc.import_modules.append(MODEL_MODULE)
     if cfg.trainer.strategy != "megatron":
         raise ValueError(f"{name} needs trainer.strategy=megatron")
     if not cfg.trainer.remove_microbatch_padding:

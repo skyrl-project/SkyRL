@@ -732,6 +732,9 @@ class MegatronConfig(BaseConfig):
     module's config, and unmatched modules use the global ``fp8`` / ``fp8_recipe``.
     Layer-indexed patterns are rejected under pipeline parallelism, as for ``fp8_exclude_modules``.
     Mutually exclusive with ``fp8_exclude_modules``."""
+    import_modules: List[str] = field(default_factory=list)
+    """Python modules that every Megatron worker of this model imports before it builds the model. A module can
+    register its own Megatron-Bridge bridge or fused LM-head backend (see ``examples/train/qwen4_bit_exact``)."""
     transformer_config_kwargs: Dict[str, Any] = field(
         default_factory=lambda: copy.deepcopy(DEFAULT_TRANSFORMER_CONFIG_KWARGS)
     )

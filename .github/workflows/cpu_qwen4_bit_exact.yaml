@@ -10,14 +10,12 @@ on:
       - 'examples/train/qwen4_bit_exact/**'
       - 'skyrl/backends/skyrl_train/patches/megatron/qwen4_exp/**'
       - 'skyrl/train/fused_lm_head.py'
-      - 'skyrl/train/entrypoints/main_base.py'
       - '.github/workflows/cpu_qwen4_bit_exact.yaml'
   pull_request:
     paths:
       - 'examples/train/qwen4_bit_exact/**'
       - 'skyrl/backends/skyrl_train/patches/megatron/qwen4_exp/**'
       - 'skyrl/train/fused_lm_head.py'
-      - 'skyrl/train/entrypoints/main_base.py'
       - '.github/workflows/cpu_qwen4_bit_exact.yaml'
 
 permissions:

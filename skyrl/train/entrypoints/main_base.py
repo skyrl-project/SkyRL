@@ -251,11 +251,18 @@ class BasePPOExp:
 
         return client
 
-    def get_worker_classes(self) -> tuple:
-        """Returns the Ray actor classes of the training workers: ``(PolicyWorker, CriticWorker, RefWorker)``.
+    def _setup_trainer(self) -> RayPPOTrainer:
+        """Setup and return the trainer.
 
-        Override in a subclass to run a custom worker.
+        Instantiates the trainer and all the associated models for training.
+
+        Returns:
+            The trainer.
         """
+        logger.info(self.get_cfg_as_str(self.cfg))
+        os.makedirs(self.cfg.trainer.export_path, exist_ok=True)
+        os.makedirs(self.cfg.trainer.ckpt_path, exist_ok=True)
+
         if self.cfg.trainer.strategy == "fsdp":
             from skyrl.backends.skyrl_train.workers.fsdp.fsdp_worker import (
                 CriticWorker,
@@ -270,19 +277,6 @@ class BasePPOExp:
             )
         else:
             raise ValueError(f"Unknown strategy type: {self.cfg.trainer.strategy}")
-        return PolicyWorker, CriticWorker, RefWorker
-
-    def _setup_trainer(self) -> RayPPOTrainer:
-        """Setup and return the trainer.
-
-        Instantiates the trainer and all the associated models for training.
-
-        Returns:
-            The trainer.
-        """
-        logger.info(self.get_cfg_as_str(self.cfg))
-        os.makedirs(self.cfg.trainer.export_path, exist_ok=True)
-        os.makedirs(self.cfg.trainer.ckpt_path, exist_ok=True)
 
         # NOTE (sumanthrh): Instantiate tracker before trainer init.
         # We have custom validation before this step to give better error messages.
@@ -290,7 +284,7 @@ class BasePPOExp:
         self.tracker = tracker
 
         async_cfg = self.cfg.trainer.fully_async
-        workers = self.get_worker_classes()
+        workers = (PolicyWorker, CriticWorker, RefWorker)
         with ExitStack() as training_resources:
             groups = None
             training_steps = None

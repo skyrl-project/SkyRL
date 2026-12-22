@@ -43,11 +43,12 @@ than the trainer, so their logprobs differ. To check fully async training, set `
 | `layers.py`, `model.py` | The Megatron layer forward on those ops, and the provider and bridge subclasses that use it. |
 | `logprobs.py` | The `vllm_bit_exact` LM-head backend. |
 | `config.py` | The config checks, and the engine settings that the trainer copies. |
-| `worker.py`, `entrypoint.py` | The policy worker, and the mixin that adds it to an experiment class. |
+| `main.py`, `main_dapo.py` | Apply `config.py`, then run the stock SkyRL entrypoints. |
 
 The trainer calls the kernels of the installed vLLM. So one vLLM pin gives the engine and the trainer the same kernels.
 
-SkyRL's core has two hooks for this example: `BasePPOExp.get_worker_classes` and `register_fused_lm_head_backend`.
+SkyRL's core has two hooks for this example: `megatron_config.import_modules`, which makes
+the policy workers import `model.py`, and `register_fused_lm_head_backend`.
 
 ## LoRA
 
