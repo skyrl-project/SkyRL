@@ -1,10 +1,10 @@
-"""Kernel-forward / reference-backward ops (``kernels.bit_exact``), on CPU with stand-in kernels."""
+"""Kernel-forward / reference-backward ops (``kernels/``), on CPU with stand-in kernels."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import (
+from examples.train.qwen4_bit_exact.kernels import (
     bit_exact_linear,
     bit_exact_lora_linear,
     fold_lora_b,

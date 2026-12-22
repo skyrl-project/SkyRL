@@ -1,8 +1,8 @@
 """Qwen4 (``qwen4_moe``) trainer ops whose forward bits are vLLM's under ``VLLM_BATCH_INVARIANT=1``.
 
 Each op runs the kernels the rollout engine runs for one packed prefill, and differentiates a PyTorch
-reference of the same math. The kernels need the pinned vLLM with the patch in
-``patches/vllm/qwen4_bit_exact/`` and an SM100 GPU. The ``*_reference`` functions run anywhere.
+reference of the same math. The kernels need the patched vLLM
+that this folder pins and an SM100 GPU. The ``*_reference`` functions run anywhere.
 
 All ops take packed tokens: activations are ``[T, ...]`` and ``cu_seqlens`` (``[num_seqs + 1]``) holds the
 sequence boundaries.
@@ -21,14 +21,14 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import context_parallel as cp_ops
-from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
-from skyrl.backends.skyrl_train.kernels.bit_exact import native_backward as native
-from skyrl.backends.skyrl_train.kernels.bit_exact.linear import (
+from examples.train.qwen4_bit_exact.kernels import context_parallel as cp_ops
+from examples.train.qwen4_bit_exact.kernels import expert_parallel
+from examples.train.qwen4_bit_exact.kernels import native_backward as native
+from examples.train.qwen4_bit_exact.kernels.linear import (
     LoRAKernel,
     stack_lora_factors,
 )
-from skyrl.backends.skyrl_train.kernels.bit_exact.vjp import (
+from examples.train.qwen4_bit_exact.kernels.vjp import (
     kernel_forward_reference_backward,
 )
 

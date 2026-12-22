@@ -12,13 +12,12 @@ set -x
 # `max_num_seqs` sizes the engine's GDN chunk buffer pool (about 96 MiB of GPU memory per request slot on the 40-layer
 # model), so it is set to the number of concurrent requests that the engine must serve.
 #
-# Needs the patched vLLM of skyrl/backends/skyrl_train/patches/vllm/qwen4_bit_exact/ (see its README) in the
-# environment that runs this script.
+# `uv run --project` builds the environment of this folder, with the patched vLLM. Run from the repository root.
 #
 # Usage:
 #
 # uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
-# MODEL_PATH=/path/to/Qwen4-35B-A3B-4layer bash examples/train/qwen4/run_gsm8k_qwen4_bit_exact_1gpu.sh
+# MODEL_PATH=/path/to/Qwen4-35B-A3B-4layer bash examples/train/qwen4_bit_exact/run_gsm8k_qwen4_bit_exact_1gpu.sh
 
 : "${MODEL_PATH:?Set MODEL_PATH to a Qwen4 checkpoint}"
 : "${DATA_DIR:="$HOME/data/gsm8k"}"
@@ -40,7 +39,7 @@ if [ "${LORA:-0}" = "1" ]; then
   )
 fi
 
-python -m skyrl.train.entrypoints.main_base \
+uv run --frozen --project examples/train/qwen4_bit_exact -m examples.train.qwen4_bit_exact.main \
   data.train_data="['$DATA_DIR/train.parquet']" \
   data.val_data="['$DATA_DIR/validation.parquet']" \
   trainer.strategy=megatron \
@@ -60,7 +59,6 @@ python -m skyrl.train.entrypoints.main_base \
   trainer.policy.megatron_config.expert_model_parallel_size=1 \
   trainer.policy.megatron_config.expert_tensor_parallel_size=1 \
   trainer.policy.megatron_config.mtp_num_layers=0 \
-  trainer.policy.megatron_config.transformer_config_kwargs.qwen4_bit_exact=true \
   trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32=false \
   trainer.policy.optimizer_config.lr=1e-6 \
   trainer.policy.optimizer_config.max_grad_norm=1.0 \

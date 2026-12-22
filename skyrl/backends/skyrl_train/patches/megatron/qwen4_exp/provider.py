@@ -50,43 +50,8 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # (``model.language_model.layers.<i>.ple.``); set by the bridge.
     qwen4_hf_path: Optional[str] = None
     qwen4_ple_hf_prefix: Optional[str] = None
-    # mRoPE sections of the attention's rotary dims (text tokens use one position for all three).
-    qwen4_mrope_section: List[int] = field(default_factory=lambda: [11, 11, 10])
-    # Run every layer on the rollout engine's kernels (``bit_exact.py``): trainer logprobs equal vLLM's bit
-    # for bit. Needs VLLM_BATCH_INVARIANT=1, the patched vLLM of ``patches/vllm/qwen4_bit_exact/`` and an
-    # SM100 GPU, at TP = PP = ETP = 1 (any EP and CP).
-    qwen4_bit_exact: bool = False
-    # LoRA in the bit-exact forward: True runs merged weights (merged weight sync), False runs vLLM's per-request
-    # LoRA path (adapter-only sync). The config check copies ``lora_config.merge_lora`` and the engines'
-    # ``max_lora_rank`` here.
-    qwen4_bit_exact_merge_lora: bool = True
-    # Expert parallel size of the rollout engines: their MoE output sums per-rank partials (see ``moe_op``).
-    # The config check copies ``generator.inference_engine.expert_parallel_size`` here.
-    qwen4_bit_exact_engine_ep_size: int = 1
-    # True when the engines run data or expert parallel > 1: vLLM then adds the shared expert to the routed output
-    # inside the MoE block. Copied by the config check.
-    qwen4_bit_exact_engine_merges_shared: bool = False
-    # The GDN and MoE gradient references run on Invariant-kernel's SM100 kernels (kernels/bit_exact/native_backward.py).
-    qwen4_bit_exact_native_backward: bool = False
-    qwen4_bit_exact_max_lora_rank: int = 0
-    # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
-    qwen4_bit_exact_max_positions: int = 262144
-    # Keep the routed expert weights of every layer in the MoE kernel's layout between calls, while they are
-    # frozen and have no adapter (LoRA that leaves out the routed experts). It saves the conversion in every
-    # forward and costs a second copy of those weights on the trainer GPU (about 64 GB for Qwen4-35B-A3B).
-    qwen4_bit_exact_cache_expert_layout: bool = False
 
     def provide(self, pre_process=None, post_process=None, vp_stage=None):
-        if self.qwen4_bit_exact:
-            from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import (
-                init_vllm_batch_invariance,
-            )
-            from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.bit_exact import (
-                validate_config,
-            )
-
-            validate_config(self)
-            init_vllm_batch_invariance()
         if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
             # Without SP every TP rank would run the hyper-connections and PLE on all tokens.
             raise NotImplementedError("Qwen4Exp on Megatron needs sequence_parallel=True with TP > 1.")

@@ -6,7 +6,7 @@ Each process is one EP rank. The ranks hold different token counts, as data-para
 import pytest
 import torch
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import qwen4_ops as ops
+from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops
 
 HIDDEN, INTER, EXPERTS, TOP_K = 16, 8, 8, 3
 COUNTS = [5, 3, 6, 4]
@@ -35,7 +35,7 @@ def _inputs():
 
 
 def _send_rows_home_worker(rank, world, init_file):
-    from skyrl.backends.skyrl_train.kernels.bit_exact import expert_parallel
+    from examples.train.qwen4_bit_exact.kernels import expert_parallel
 
     group = _init(rank, world, init_file)
     per_rank = EXPERTS // world

@@ -1,4 +1,4 @@
-"""The Qwen4 bit-exact wiring (``qwen4_exp/bit_exact.py``) on CPU, with the ops' PyTorch references in place of
+"""The Qwen4 bit-exact wiring (``layers.py``) on CPU, with the ops' PyTorch references in place of
 the vLLM kernels.
 
 A two-layer GDN + MoE model with a PLE layer, built from an HF ``Qwen4ExpTextModel``: its weights go into the
@@ -23,12 +23,8 @@ from megatron.bridge.models.conversion.param_mapping import (  # noqa: E402
     merge_qkv_weights,
 )
 
-from skyrl.backends.skyrl_train.kernels.bit_exact import (  # noqa: E402
-    qwen4_ops as ops,
-)
-from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp import (  # noqa: E402
-    bit_exact,
-)
+from examples.train.qwen4_bit_exact import layers as bit_exact  # noqa: E402
+from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops  # noqa: E402
 
 pytestmark = pytest.mark.megatron
 
@@ -89,7 +85,6 @@ def _megatron_config(c):
         qwen4_ple_conv_kernel_size=c.ple_conv_kernel_size,
         qwen4_hf_path=None,
         qwen4_ple_hf_prefix=None,
-        qwen4_bit_exact=True,
         linear_num_key_heads=c.linear_num_key_heads,
         linear_num_value_heads=c.linear_num_value_heads,
         linear_key_head_dim=c.linear_key_head_dim,
@@ -382,6 +377,7 @@ def test_carry_round_trip_and_positions():
 
 
 def test_vllm_bit_exact_lm_head_backend_passes_temperature_and_the_unscaled_weight(monkeypatch):
+    import examples.train.qwen4_bit_exact.logprobs  # noqa: F401  (registers the backend)
     from skyrl.backends.skyrl_train.distributed.megatron import model_utils
 
     seen = {}
@@ -418,89 +414,6 @@ def test_vllm_bit_exact_lm_head_backend_passes_temperature_and_the_unscaled_weig
     assert entropy.isfinite().all() and not entropy.requires_grad
     logprobs.sum().backward()
     assert hidden.grad is not None and hidden.grad.abs().sum() > 0
-
-
-def _bit_exact_cfg(kv_cache_dtype="nvfp4", indexer_kv_dtype="fp8"):
-    from skyrl.train.config import SkyRLTrainConfig
-
-    cfg = SkyRLTrainConfig()
-    cfg.trainer.strategy = "megatron"
-    cfg.trainer.remove_microbatch_padding = True
-    cfg.trainer.fused_lm_head_logprob = True
-    cfg.trainer.fused_lm_head_logprob_backend = "vllm_bit_exact"
-    cfg.trainer.policy.megatron_config.transformer_config_kwargs = {"qwen4_bit_exact": True}
-    cfg.generator.sampling_params.additional_kwargs = {"min_tokens": 0}
-    cfg.generator.inference_engine.engine_init_kwargs = {
-        "kv_cache_dtype": kv_cache_dtype,
-        "attention_config": {"indexer_kv_dtype": indexer_kv_dtype},
-    }
-    return cfg
-
-
-def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monkeypatch):
-    from skyrl.train.utils.utils import _validate_qwen4_bit_exact_cfg
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())
-
-    with pytest.raises(ValueError, match="kv_cache_dtype=nvfp4"):
-        _validate_qwen4_bit_exact_cfg(_bit_exact_cfg(kv_cache_dtype="auto"))
-    with pytest.raises(ValueError, match="indexer_kv_dtype=fp8"):
-        _validate_qwen4_bit_exact_cfg(_bit_exact_cfg(indexer_kv_dtype="bfloat16"))
-
-    cfg = _bit_exact_cfg()
-    cfg.trainer.fused_lm_head_logprob_backend = "torch"
-    with pytest.raises(ValueError, match="vllm_bit_exact"):
-        _validate_qwen4_bit_exact_cfg(cfg)
-
-    cfg = _bit_exact_cfg()
-    cfg.generator.sampling_params.additional_kwargs = None
-    with pytest.raises(ValueError, match="min_tokens=0"):
-        _validate_qwen4_bit_exact_cfg(cfg)
-
-    cfg = _bit_exact_cfg()
-    cfg.trainer.policy.model.lora.rank = 16
-    cfg.trainer.policy.megatron_config.lora_config.merge_lora = False
-    _validate_qwen4_bit_exact_cfg(cfg)
-    kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
-    assert kwargs["qwen4_bit_exact_merge_lora"] is False and kwargs["qwen4_bit_exact_max_lora_rank"] == 16
-
-    # Engines spread over GPUs by data and expert parallel; the trainer learns the engine EP size.
-    cfg = _bit_exact_cfg()
-    cfg.generator.inference_engine.data_parallel_size = 8
-    cfg.generator.inference_engine.expert_parallel_size = 8
-    _validate_qwen4_bit_exact_cfg(cfg)
-    assert cfg.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_ep_size"] == 8
-    assert cfg.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_merges_shared"]
-    single = _bit_exact_cfg()
-    _validate_qwen4_bit_exact_cfg(single)
-    assert not single.trainer.policy.megatron_config.transformer_config_kwargs["qwen4_bit_exact_engine_merges_shared"]
-    cfg = _bit_exact_cfg()
-    cfg.generator.inference_engine.tensor_parallel_size = 2
-    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
-        _validate_qwen4_bit_exact_cfg(cfg)
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
-        _validate_qwen4_bit_exact_cfg(_bit_exact_cfg())
-
-    off = _bit_exact_cfg(kv_cache_dtype="auto")
-    off.trainer.policy.megatron_config.transformer_config_kwargs = {}
-    _validate_qwen4_bit_exact_cfg(off)
-
-
-def test_min_tokens_can_be_overridden_for_vllm():
-    from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
-        get_vllm_sampling_params,
-    )
-    from skyrl.train.config import SkyRLTrainConfig
-
-    params = SkyRLTrainConfig().generator.sampling_params
-    assert get_vllm_sampling_params(params)["min_tokens"] == 1
-    params.additional_kwargs = {"min_tokens": 0, "temperature": 0.123}
-    out = get_vllm_sampling_params(params)
-    assert out["min_tokens"] == 0
-    assert out["temperature"] == params.temperature  # other typed keys still win over additional_kwargs
 
 
 # ------------------------------------------------------------------------------------------------

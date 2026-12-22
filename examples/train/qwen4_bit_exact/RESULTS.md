@@ -1,8 +1,9 @@
-# Qwen4 batch-invariant vLLM kernels (patch for vLLM v0.36.0rc0)
+# Engine kernels and GPU results
 
-`vllm-v0.36.0rc0-qwen4-bit-exact.patch` makes vLLM's Qwen4-35B-A3B path batch invariant under
-`VLLM_BATCH_INVARIANT=1`: a token's logprob does not depend on the batch, on prefill vs decode, or on
-chunking. SkyRL does not apply the patch yet.
+The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm. This
+folder's `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
+vLLM `v0.36.0rc0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
+does not depend on the batch, on prefill vs decode, or on chunking.
 
 An engine may spread over GPUs with data and expert parallel (`data_parallel_size`, `expert_parallel_size`), not
 with tensor or pipeline parallel. Under `VLLM_BATCH_INVARIANT=1` the patch makes the expert-parallel combine (the
@@ -56,7 +57,7 @@ logprob differs in any bit.
 | NVFP4 + FP8 indexer | 0 / 65,008 | 0 / 65,008 |
 | BF16, patch applied, `VLLM_BATCH_INVARIANT=0` | 64,669 / 64,672 | 62,958 / 64,672 |
 
-Trainer against engine, same slice and date: SkyRL's Megatron trainer with `qwen4_bit_exact=true` (TP = EP = 1), one
+Trainer against engine, same slice and date: SkyRL's bit-exact Megatron trainer (TP = EP = 1), one
 TP1 engine, NVFP4 KV cache, `min_tokens=0`, 32 sequences of 512 response tokens per step.
 
 | step | bit mismatches | note |
@@ -121,9 +122,8 @@ not mirror it.
   `v0.36.0rc0` (`86057816a9`).
 - Changes on top of the port:
   - The GDN chunk buffer pool has one buffer per request slot (`max_num_seqs`); see "Concurrency".
-  - Speculative decode rows and ordinary decode rows have separate decode plan buffers: with one shared
-    set, a step that holds both kinds gives every GDN layer after the first the plan of the wrong rows.
-    This change has no GPU run yet.
+  - Speculative decode rows and ordinary decode rows have separate decode plan buffers. This is a precaution:
+    v0.36.0rc0 never puts both kinds in one step.
   - The FlashInfer CP prefill route of the GDN stays off in batch-invariant mode: whether it runs depends on
     the other sequences of the step.
   - The GDN state page keeps two tensors. The source adds optional chunk-tail tensors through `mamba_utils`
@@ -131,9 +131,6 @@ not mirror it.
   - `determinism/_bi_ext_loader.py` builds and loads the CUDA extensions. The source imports this module, but
     its branch does not contain it.
 - The source also has the QSA indexer change described in "QSA indexer decode logits".
-- The patched tree is the branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm
-  (`0a15d56`). The patch file here is `git diff v0.36.0rc0` of that branch. Change the branch first,
-  then regenerate the patch file.
 
 ## QSA indexer decode logits
 
@@ -209,26 +206,7 @@ concurrent requests that the engine must serve.
 | `qsa.py` | Keeps v0.36.0rc0: it has no CAKE small-batch decode branch for the source's guard. |
 | `layernorm_guard.py` | Keeps the source's 8 rows per block under batch-invariant mode (upstream: 1). |
 
-## Apply
-
-uv hardlinks installed files to its cache by default, so patching an environment in place also patches uv's cache
-and every other environment that shares those files. Build a separate environment with copied files, then patch it:
-
-```bash
-UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=<env> uv sync --frozen --extra megatron --extra dev
-patch -p1 -d <env>/lib/python3.12/site-packages --dry-run < vllm-v0.36.0rc0-qwen4-bit-exact.patch
-patch -p1 -d <env>/lib/python3.12/site-packages < vllm-v0.36.0rc0-qwen4-bit-exact.patch
-```
+## First start
 
 The new CUDA sources compile at first use and need `nvcc`. The first engine start then takes about 540 s; later
 starts take about 120 s. The builds go to `VLLM_CACHE_ROOT` (default `/tmp/vllm_cache`).
-
-## Checks run (CPU only)
-
-- The patch applies to the installed `vllm==0.36.0rc0` wheel without fuzz:
-  `patch -p1 -d <site-packages> --dry-run < vllm-v0.36.0rc0-qwen4-bit-exact.patch`.
-- Every patched file compiles, every `vllm` import in it resolves, and it has no undefined names.
-
-## Remove
-
-Delete this folder when vLLM carries these kernels, or when SkyRL pins a vLLM build that includes them.

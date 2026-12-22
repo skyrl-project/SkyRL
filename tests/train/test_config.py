@@ -1780,27 +1780,19 @@ def test_old_logprobs_from_rollout_requires_rollout_logprobs_on_current_weights(
         validate_cfg(cfg)
 
 
-def test_old_logprobs_from_rollout_defaults_on_only_for_bit_exact_on_policy_runs(monkeypatch):
-    def resolved(bit_exact, staleness=None):
-        cfg = _make_validated_test_config()
-        cfg.generator.sampling_params.logprobs = 1
-        if staleness is not None:
-            cfg.trainer.fully_async.enabled = True
-            cfg.trainer.fully_async.max_staleness_steps = staleness
-        assert cfg.trainer.algorithm.old_logprobs_from_rollout is None
-        # Resolve only the default: the rest of the bit-exact checks need a full Qwen4 config.
-        monkeypatch.setattr(train_utils, "_validate_qwen4_bit_exact_cfg", lambda _cfg: None)
-        cfg.trainer.policy.megatron_config.transformer_config_kwargs = {"qwen4_bit_exact": bit_exact}
-        try:
-            validate_cfg(cfg)
-        except Exception:  # noqa: BLE001 - later, unrelated checks of the dummy config may fail
-            pass
-        return cfg.trainer.algorithm.old_logprobs_from_rollout
+def test_registered_fused_lm_head_backend_is_accepted():
+    from skyrl.train import fused_lm_head
 
-    assert resolved(bit_exact=True) is True
-    assert resolved(bit_exact=False) is False
-    assert resolved(bit_exact=True, staleness=1) is False
-    assert resolved(bit_exact=True, staleness=0) is True
+    with pytest.raises(ValueError, match="fused_lm_head_logprob_backend must be one of"):
+        SkyRLTrainConfig.from_cli_overrides(["trainer.fused_lm_head_logprob_backend=my_backend"])
+    fused_lm_head.register_fused_lm_head_backend("my_backend", lambda **kwargs: None)
+    try:
+        cfg = SkyRLTrainConfig.from_cli_overrides(["trainer.fused_lm_head_logprob_backend=my_backend"])
+        assert cfg.trainer.fused_lm_head_logprob_backend == "my_backend"
+    finally:
+        del fused_lm_head.CUSTOM_FUSED_LM_HEAD_BACKENDS["my_backend"]
+    with pytest.raises(ValueError, match="built-in"):
+        fused_lm_head.register_fused_lm_head_backend("torch", lambda **kwargs: None)
 
 
 def _memory_lora_megatron_cfg():

@@ -18,7 +18,11 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar,
 import yaml
 from omegaconf import DictConfig, OmegaConf
 
-from skyrl.train.fused_lm_head import FUSED_LM_HEAD_BACKENDS, FusedLmHeadBackend
+from skyrl.train.fused_lm_head import (
+    CUSTOM_FUSED_LM_HEAD_BACKENDS,
+    FUSED_LM_HEAD_BACKENDS,
+    FusedLmHeadBackend,
+)
 from skyrl_gym.envs.search.env import SearchEnvConfig
 from skyrl_gym.envs.sql.env import Text2SQLEnvConfig
 
@@ -1261,12 +1265,11 @@ class AlgorithmConfig(BaseConfig):
     that recomputes them before training, and compute no rollout-vs-trainer logprob metrics (neither
     ``policy/rollout_train_logprobs_*`` nor the training step's
     ``minibatch_rollout_logprobs_abs_diff_*``). The result is the same as with the forward only when
-    the inference engine and the trainer give bit-equal logprobs (for example the Qwen4 bit-exact
-    path) and every rollout used the current weights (the synchronous trainer, or the fully async
-    trainer with ``max_staleness_steps=0``). ``None`` (default) turns it on exactly when
-    ``transformer_config_kwargs.qwen4_bit_exact`` is on, rollout logprobs are requested, and every
-    rollout uses the current weights; otherwise off. Set ``False`` to check: the forward then runs
-    and ``policy/rollout_train_logprobs_bit_mismatches`` counts the mismatched tokens."""
+    the inference engine and the trainer give bit-equal logprobs (for example
+    ``examples/train/qwen4_bit_exact``) and every rollout used the current weights (the synchronous
+    trainer, or the fully async trainer with ``max_staleness_steps=0``). ``None`` (default) means off;
+    the entrypoints of ``examples/train/qwen4_bit_exact`` turn it on in that case. When it is off, the
+    forward runs and ``policy/rollout_train_logprobs_bit_mismatches`` counts the mismatched tokens."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_in_reward``."""
@@ -2180,9 +2183,10 @@ class TrainerConfig(BaseConfig):
                 "adapter on output_layer; remove output_layer from trainer.policy.model.lora.target_modules "
                 "or disable fused_lm_head_logprob."
             )
-        if self.fused_lm_head_logprob_backend not in FUSED_LM_HEAD_BACKENDS:
+        fused_lm_head_backends = (*FUSED_LM_HEAD_BACKENDS, *CUSTOM_FUSED_LM_HEAD_BACKENDS)
+        if self.fused_lm_head_logprob_backend not in fused_lm_head_backends:
             raise ValueError(
-                f"fused_lm_head_logprob_backend must be one of {FUSED_LM_HEAD_BACKENDS}, "
+                f"fused_lm_head_logprob_backend must be one of {fused_lm_head_backends}, "
                 f"got {self.fused_lm_head_logprob_backend!r}."
             )
         if (

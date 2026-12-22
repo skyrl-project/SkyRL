@@ -57,7 +57,7 @@ def stack_lora_factors(
 
 
 def _default_linear_kernel() -> LinearKernel:
-    from skyrl.backends.skyrl_train.kernels.bit_exact.vllm_kernels import vllm_linear
+    from examples.train.qwen4_bit_exact.kernels.vllm_kernels import vllm_linear
 
     return vllm_linear
 

@@ -126,8 +126,8 @@ def test_load_rejects_partition_mismatch_and_dtype(make_capturer):
 
 def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
     """The load runs inside ``wait_for_comm`` after the TP all-gather postprocess, not earlier."""
-    from vllm.distributed.pp_transport import AsyncIntermediateTensors
     from vllm.sequence import IntermediateTensors
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
     stage1 = make_capturer(1, 2)
     routes = _routes(4, 2)[:, : stage1.start_layer].contiguous()
@@ -157,34 +157,36 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
         relay._install_receive(IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), stage1, num_tokens=4)
 
 
-def test_send_check_accepts_the_routes_and_still_rejects_other_undeclared_keys(relay, monkeypatch):
-    """vLLM's NCCL send checks the outgoing keys against the next stage's declared keys."""
-    import vllm.distributed.parallel_state as ps
-    from vllm.distributed.pp_transport import (
-        NcclTransport,
-        intermediate_tensor_specs,
-    )
-    from vllm.sequence import IntermediateTensors
+def test_receive_takes_the_routes_out_before_vllm_checks_the_received_keys(relay, make_capturer):
+    """vLLM's NCCL receive ends with ``check_intermediate_tensors`` against the declared keys."""
+    import functools
 
-    monkeypatch.setattr(ps, "get_tp_group", lambda: None)
-    sent = []
-    pp_group = SimpleNamespace(isend_tensor_dict=lambda tensors, **kwargs: sent.append(tensors) or ["meta", "work"])
-    transport = object.__new__(NcclTransport)
-    transport.send_specs = intermediate_tensor_specs(
-        IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), frozenset()
-    )
-    transport.send_all_gather = {}
+    from vllm.distributed.pp_transport import check_intermediate_tensors, row_specs
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
-    hidden, routes = torch.zeros(3, 2), torch.zeros(3, 5, TOP_K, dtype=torch.int32)
-    transport.send({"hidden_states": hidden, "routed_experts": routes}, pp_group)
-    assert list(sent[-1]) == ["hidden_states", "routed_experts"] and transport.send_work == ["work"]
-    with pytest.raises(RuntimeError, match="do not match the receiving"):
-        transport.send({"hidden_states": hidden, "other": routes}, pp_group)
-    with pytest.raises(RuntimeError, match="do not match the receiving"):
-        transport.send({"routed_experts": routes}, pp_group)
+    stage1 = make_capturer(1, 2)
+    routes = _routes(4, 2)[:, : stage1.start_layer].contiguous()
+    events = []
+    tensors = {"hidden_states": torch.zeros(4, 2), "routed_experts": torch.full((2, 7), -1, dtype=torch.int32)}
+    declared = row_specs({"hidden_states": torch.zeros(4, 2)})
+
+    class Handle:
+        def wait(self):
+            events.append("wait")
+
+    def all_gather():
+        events.append("gather")
+        tensors["routed_experts"] = routes.clone()
+
+    check = functools.partial(check_intermediate_tensors, tensors, declared)
+    pending = AsyncIntermediateTensors(tensors, comm_handles=[Handle()], comm_postprocess=[all_gather, check])
+    relay._install_receive(pending, stage1, num_tokens=4)
+    assert list(pending.tensors) == ["hidden_states"]  # the check passed: the routes were gone by then
+    assert events == ["wait", "gather"]
+    torch.testing.assert_close(stage1.device_buffer[:4, : stage1.start_layer], routes, rtol=0, atol=0)
 
 
-def _fake_vllm_config(pp_size=2, pcp_size=1):
+def _fake_vllm_config(pp_size=2, dcp_size=1):
     return SimpleNamespace(
         aux_output_config=SimpleNamespace(enabled=True),
         use_v2_model_runner=True,
@@ -192,7 +194,7 @@ def _fake_vllm_config(pp_size=2, pcp_size=1):
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         speculative_config=None,
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=pp_size, decode_context_parallel_size=1, prefill_context_parallel_size=pcp_size
+            pipeline_parallel_size=pp_size, decode_context_parallel_size=dcp_size, prefill_context_parallel_size=1
         ),
         kv_transfer_config=None,
     )
@@ -209,7 +211,7 @@ def test_config_patch_lifts_only_the_pp_rejection(relay):
     patched(config)
     assert config.parallel_config.pipeline_parallel_size == 2  # restored
     with pytest.raises(ValueError, match="context parallelism"):
-        patched(_fake_vllm_config(pp_size=2, pcp_size=2))
+        patched(_fake_vllm_config(pp_size=2, dcp_size=2))
 
 
 _PLUGIN_PROBE = """

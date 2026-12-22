@@ -1,0 +1,260 @@
+# Environment of the Qwen4 bit-exact example. It differs from the repository's root environment in one package: vLLM is
+# the fork that holds the batch-invariant Qwen4 kernels. The root pyproject.toml keeps its own vLLM pin.
+#
+# The trainer calls the kernels of the installed vLLM, so this pin also fixes the trainer's bits.
+#
+# [tool.uv] settings do not pass from the root to this project, so the sections below copy the root's. After a change
+# there, follow "Update the environment" in README.md.
+[project]
+name = "skyrl-qwen4-bit-exact"
+version = "0.0.0"
+requires-python = "==3.12.*"
+dependencies = ["skyrl[megatron]", "vllm"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+no-build-isolation-package = ["nv-grouped-gemm"]
+override-dependencies = [
+    "vllm",
+    # Pin protobuf for now. Without the pin, adding grpcio-reflection (needed by ray.serve
+    # on Ray 2.60) lets uv move every extra to protobuf 7. Remove with grpcio-reflection.
+    "protobuf==6.33.6",
+    "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
+    # vLLM caps transformers <5.26.0. 5.26.0 is the first release with Qwen4 (qwen4_moe).
+    "transformers>=5.6.1,<=5.26.0; sys_platform == 'linux'",
+    "megatron-core>=0.16.0; sys_platform == 'linux'",
+    "ml_dtypes>=0.5.0; sys_platform == 'linux'",
+    # `nixl` hard-depends on both nixl-cu12 and nixl-cu13; drop the cu12 variant
+    # so it doesn't pull a second, unused CUDA runtime in alongside the cu13 one.
+    "nixl-cu12; sys_platform == 'never'",
+    # vLLM pins flashinfer-python==0.7.6.post1, while Megatron-Bridge pins
+    # flashinfer-python/flashinfer-cubin==0.6.18.post1, so the flashinfer packages
+    # are held here. flashinfer hard-errors when an installed cubin's version
+    # differs from its own, so python, cubin and jit-cache must move together.
+    #
+    # flashinfer-cubin is not published to PyPI past 0.6.13, so it (like
+    # flashinfer-jit-cache) comes from flashinfer's own index -- see the
+    # `flashinfer` index and [tool.uv.sources] below.
+    #
+    # From 0.7 `flashinfer-jit-cache` is a metadata-only package that depends on
+    # per-arch `flashinfer-jit-cache-sm*` packages, published only on the cu130
+    # index; they are declared directly in the `fsdp` / `megatron` extras so that
+    # their [tool.uv.sources] entries are honored. Both the x86_64 and the aarch64
+    # (GB200/GB300) meta wheels need sm80/89/90a/100a/103a/120f; the aarch64 one
+    # additionally needs sm110a and sm121a, which have no x86_64 wheels. uv applies
+    # one wheel's metadata to every platform, so those two are scoped to aarch64
+    # here or x86_64 fails to resolve.
+    "flashinfer-python==0.7.6.post1; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.6.post1; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.6.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.6.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-cubin==0.7.6.post1; sys_platform == 'linux'",
+    # mamba-ssm 2.3.2.post1 pins tilelang==0.1.8 and apache-tvm-ffi<=0.1.9, while
+    # vLLM pins tilelang==0.1.12 and apache-tvm-ffi==0.1.11. Both are
+    # overridden here; these two MUST be bumped together.
+    #
+    # FA4 requires apache-tvm-ffi>=0.1.12, newer than either package's metadata
+    # allows. tilelang 0.1.9's own bound is loose enough (`>=0.1.2,~=0.1.0`) that
+    # uv happily resolves it against 0.1.12 -- and then `import tilelang` aborts
+    # with `AttributeError: attribute '__dict__' of 'type' objects is not writable`
+    # from a duplicate ffi field registration, taking `mamba_ssm` and `fla` (the
+    # default FLA_TILELANG path) down with it. Measured:
+    #     tilelang 0.1.9  + ffi 0.1.10  -> import OK   (pre-FA4 state)
+    #     tilelang 0.1.9  + ffi 0.1.12  -> AttributeError
+    #     tilelang 0.1.13 + ffi 0.1.12  -> import OK
+    # 0.1.13 is the first tilelang whose bound (`>=0.1.11,<0.1.13`) admits 0.1.12.
+    "tilelang==0.1.13; sys_platform == 'linux'",
+    "apache-tvm-ffi==0.1.12; sys_platform == 'linux'",
+    # vLLM pins nvidia-cutlass-dsl==4.8.0 and quack-kernels==0.6.5. The torch-2.14
+    # combined FA4 `flash-attn` wheels pin the same versions; held here so the two can
+    # never drift apart (the torch-2.13 combined wheels pinned quack-kernels 0.6.4).
+    "nvidia-cutlass-dsl[cu13]==4.8.0; sys_platform == 'linux'",
+    "quack-kernels[cu13]==0.6.5; sys_platform == 'linux'",
+    # vLLM pins torch==2.14.0. Held here so megatron-bridge / mamba-ssm metadata cannot
+    # pull a different torch under the CUDA extension wheels, which are built for exactly 2.14.0.
+    "torch==2.14.0; sys_platform == 'linux'",
+    # torchvision is NOT stable-ABI (unlike vLLM), and each release hard-pins one
+    # torch: 0.29.0 wants torch 2.14.0, 0.28.0 wants 2.13.0. vLLM pins 0.29.2, which the
+    # cu130 index does not carry (it stops at 0.29.1), so 0.29.0 stays.
+    "torchvision==0.29.0; sys_platform == 'linux'",
+]
+
+[tool.uv.extra-build-dependencies]
+flash-attn = [{requirement = "torch", match-runtime = true}]
+fast-hadamard-transform = ["torch==2.14.0", "ninja"]
+
+# The fork changes only Python files and CUDA sources that compile at first use. So the build takes the compiled
+# extensions of the stock v0.36.0rc0 wheel (the fork's base commit) and does not compile vLLM.
+[tool.uv.extra-build-variables]
+flash-attn = { FLASH_ATTENTION_SKIP_CUDA_BUILD = "TRUE"}
+fast-hadamard-transform = { FAST_HADAMARD_TRANSFORM_FORCE_BUILD = "TRUE"}
+# SkyRL only uses NVRx's async checkpointing. Its CUPTI straggler-detection extension
+# only adds CUPTI's include dir and fails with `cuda.h: No such file or directory` unless
+# the toolkit's headers are on the default include path, so skip building it.
+nvidia-resiliency-ext = { STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD = "1" }
+vllm = { VLLM_USE_PRECOMPILED = "1", VLLM_PRECOMPILED_WHEEL_LOCATION = "https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl", SETUPTOOLS_SCM_PRETEND_VERSION = "0.36.0rc0" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "jax-tpu"
+url = "https://storage.googleapis.com/jax-releases/libtpu_releases.html"
+
+[[tool.uv.index]]
+name = "flashinfer-cu130"
+url = "https://flashinfer.ai/whl/cu130"
+explicit = true
+
+# flashinfer's CUDA-agnostic index. flashinfer-cubin is a pure-python wheel
+# (py3-none-any) that stopped being published to PyPI after 0.6.13, so it is
+# sourced here instead; the cu130 index above only carries flashinfer-jit-cache.
+[[tool.uv.index]]
+name = "flashinfer"
+url = "https://flashinfer.ai/whl/"
+explicit = true
+
+# Astral's prebuilt GPU wheels (https://wheels.astral.sh). cu130 to match torch's
+# CUDA variant. Wheels are published per (CUDA, torch) pair and carry that pair in
+# a local version segment (e.g. `+cu.13.0.torch.2.11`), so the exact build must be
+# pinned in the requirement — see the pins in the `fsdp` / `megatron` extras.
+[[tool.uv.index]]
+name = "astral-cu130"
+url = "https://wheels.astral.sh/simple/cu130/"
+explicit = true
+
+[tool.uv.sources]
+skyrl = { path = "../../..", editable = true }
+# Branch qwen4-bit-exact-on-v0.36.0rc0. RESULTS.md describes the kernels.
+vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "0a15d569a9480d74657c3902e3522b367e32a6de" }
+skyrl-gym = { path = "../../../skyrl-gym", editable = true }
+skycap = { path = "../../../skycap", editable = true }
+# Match torch's CUDA variant (cu130).
+flashinfer-jit-cache = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+# flashinfer 0.7 splits the JIT cache into per-arch packages, published only on its cu130 index.
+flashinfer-jit-cache-sm100a = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm103a = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm89 = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm90a = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm110a = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-jit-cache-sm121a = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-cubin = { index = "flashinfer", marker = "sys_platform == 'linux'" }
+
+# CUDA extension wheels for torch 2.14.0 + CUDA 13.
+#
+# mamba-ssm, causal-conv1d and transformer-engine-torch come from Astral's cu130 index, which
+# publishes builds per (CUDA, torch) pair for cp310-cp314 on x86_64 and aarch64. Their wheels
+# require the matching torch, so `causal-conv1d==1.7.0` resolves to the torch-2.14 build without
+# naming its local segment, which keeps the `fsdp` extra installable from PyPI. causal-conv1d is 1.7.0 there
+# (Astral builds no 1.6.x for torch >= 2.13). Check for a newer torch with:
+#   curl -sL https://wheels.astral.sh/simple/cu130/mamba-ssm/ | grep -o 'torch\.2\.[0-9]*' | sort -uV
+#
+# All three Transformer Engine packages come from Astral, as a set. transformer-engine-torch
+# hard-depends on Astral's TE core build (`2.19.0+cu.13.0`), and only Astral's TE meta package can
+# load that pair: its import-time sanity check compares base versions (local segment stripped),
+# while PyPI's `transformer-engine` 2.19.0 requires the three version strings to be identical and
+# fails every Megatron import with "Transformer Engine package version mismatch".
+causal-conv1d = { index = "astral-cu130", marker = "sys_platform == 'linux'" }
+mamba-ssm = { index = "astral-cu130", marker = "sys_platform == 'linux'" }
+transformer-engine-torch = { index = "astral-cu130", marker = "sys_platform == 'linux'" }
+transformer-engine-cu13 = { index = "astral-cu130", marker = "sys_platform == 'linux'" }
+transformer-engine = { index = "astral-cu130", marker = "sys_platform == 'linux'" }
+
+# flash-attn: combined FA2+FA4 wheels, repacked from Astral's
+# `2.8.3.post1+cu.13.0.torch.2.14` FA2 wheels (compiled extension byte-identical) with the stale
+# `flash_attn/cute/` tree replaced by FA4 4.0.0b28's:
+#   https://github.com/NovaSky-AI/skyrl-wheels/releases/tag/cu13torch2.14-fa4b28-skyrl1
+# Embedded cubins: sm_80 90 100 120. TE 2.19 gates flash-attn on `version < 2.8.4` (public part
+# only), so 2.8.3.post1 passes.
+# WARNING: every `flash-attn` entry below MUST stay a combined FA2+FA4 wheel. Astral's plain
+# FA2 wheel still ships a stale `flash_attn/cute/` (21 files) built against the
+# nvidia-cutlass-dsl 4.0/4.1 API, and megatron-core imports that tree unconditionally -- before
+# its own `flash-attn-4` metadata check -- under a bare `except ImportError`. Against
+# cutlass-dsl 4.6+ the stale tree raises `AttributeError: ThrMma`, which escapes that handler
+# and takes down every `megatron.core.transformer.attention` import. Rebuild combined wheels
+# instead (recipe and manifests are attached to the release).
+flash-attn = [
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn-2.8.3.post1%2Bcu.13.0.torch.2.14.fa4b28.skyrl1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn-2.8.3.post1%2Bcu.13.0.torch.2.14.fa4b28.skyrl1-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn-2.8.3.post1%2Bcu.13.0.torch.2.14.fa4b28.skyrl1-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.14'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn-2.8.3.post1%2Bcu.13.0.torch.2.14.fa4b28.skyrl1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn-2.8.3.post1%2Bcu.13.0.torch.2.14.fa4b28.skyrl1-cp313-cp313-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.13'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn-2.8.3.post1%2Bcu.13.0.torch.2.14.fa4b28.skyrl1-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.14'" },
+]
+# Metadata-only companion: it carries no runtime files, declares the `cu13`
+# extra, and hard-depends on the exact combined wheel above (which is what
+# actually ships `flash_attn/cute/`). Both must come from the same release --
+# the companion cannot find the combined wheel on PyPI. Transformer Engine
+# gates FA4 on this distribution's metadata, so without it TE never uses FA4.
+flash-attn-4 = [
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14-fa4b28-skyrl1/flash_attn_4-4.0.0b28%2Btorch2.14.skyrl1-py3-none-any.whl", marker = "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64') and python_version < '3.15'" },
+]
+# FlashMLA `nv_dev` @ b7643bd, built against torch 2.14.0 + CUDA 13.0.88 (sm_90a + sm_100f):
+#   https://github.com/NovaSky-AI/skyrl-wheels/releases/tag/cu13torch2.14
+# x86_64 and aarch64 (new with torch 2.14; aarch64 is import-verified, not yet GPU-tested). FlashMLA has
+# no PyPI release to fall back to, so the dependency is gated to these two architectures.
+flash-mla = [
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/flash_mla-1.0.0%2Bcu.13.0.torch.2.14.b7643bd-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/flash_mla-1.0.0%2Bcu.13.0.torch.2.14.b7643bd-cp313-cp313-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/flash_mla-1.0.0%2Bcu.13.0.torch.2.14.b7643bd-cp314-cp314-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.14'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/flash_mla-1.0.0%2Bcu.13.0.torch.2.14.b7643bd-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/flash_mla-1.0.0%2Bcu.13.0.torch.2.14.b7643bd-cp313-cp313-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.13'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/flash_mla-1.0.0%2Bcu.13.0.torch.2.14.b7643bd-cp314-cp314-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.14'" },
+]
+# CUDA torch on Linux, CPU torch on macOS (must match skyrl-train).
+# Linux uses the cu130 index (torch 2.14 wheels are published there).
+torch = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cpu", marker = "sys_platform == 'darwin'" },
+]
+torchvision = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cpu", marker = "sys_platform == 'darwin'" },
+]
+# NVRx 0.6 wheels require glibc 2.39; its supported source build also works on Ubuntu 22.04.
+nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext", rev = "6c5f2a13c7688d92a7ac7ee6e464721eb8b7345d", marker = "sys_platform == 'linux'" }
+# Megatron-Bridge upstream snapshot, with the matching Core revision below.
+megatron-bridge = {git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge", rev = "52eccef350c4976b1333c732ef47efd015e10c86", marker = "sys_platform == 'linux'"}
+# megatron-core must match the `3rdparty/Megatron-LM` submodule pin of the
+# megatron-bridge rev above -- that is the only megatron-core commit Bridge's
+# own CI validates against. Bump the two together, reading the submodule rev with
+# `git ls-tree <bridge-rev> 3rdparty/Megatron-LM`.
+#
+# Upstream PRs not yet in these pins, and code that still differs from upstream's version, are
+# carried in skyrl/backends/skyrl_train/patches/megatron/. When bumping either pin, follow
+# skyrl/backends/skyrl_train/patches/megatron/README.md to retire whatever has landed.
+#
+# 52eccef3 is the last megatron-bridge rev before NVIDIA-NeMo/Megatron-Bridge#6733, which removes
+# the Qwen3.5 provider path that SkyRL's Qwen3.5 bridges use. That README says what a later rev needs.
+megatron-core = {git = "https://github.com/NVIDIA/Megatron-LM", rev = "73c11cf61773a94581dfdf74d4a0f511c48e2b4b", marker = "sys_platform == 'linux'"}
+# NOTE (sumanthrh): This custom wheel of vllm-router includes a fix for /chat/completions endpoint: https://github.com/vllm-project/router/pull/162  on top of 0.1.14 as well as a new `sticky_least_loaded` policy: https://github.com/SumanthRH/router/tree/session-aware-lb
+vllm-router = [
+    { url = "https://github.com/SumanthRH/router/releases/download/0.1.14.post1/vllm_router-0.1.14.post1-cp38-abi3-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { url = "https://github.com/SumanthRH/router/releases/download/0.1.14.post1/vllm_router-0.1.14.post1-cp38-abi3-manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" }
+]
+# Built against torch 2.14.0 + CUDA 13.0.88 (git rev e7706faf of Dao-AILab/fast-hadamard-transform);
+# Astral's index does not carry this package:
+#   https://github.com/NovaSky-AI/skyrl-wheels/releases/tag/cu13torch2.14
+fast-hadamard-transform = [
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/fast_hadamard_transform-1.1.0-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/fast_hadamard_transform-1.1.0-cp313-cp313-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/fast_hadamard_transform-1.1.0-cp314-cp314-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.14'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/fast_hadamard_transform-1.1.0-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/fast_hadamard_transform-1.1.0-cp313-cp313-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.13'" },
+    { url = "https://github.com/NovaSky-AI/skyrl-wheels/releases/download/cu13torch2.14/fast_hadamard_transform-1.1.0-cp314-cp314-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.14'" },
+]
+
+
