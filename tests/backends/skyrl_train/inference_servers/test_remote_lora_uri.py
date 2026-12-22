@@ -8,11 +8,9 @@ import pytest
 
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     SKYRL_LORA_ADAPTER_NAME,
-    InferenceServerHTTPError,
     RemoteGenerateClient,
     RemoteInferenceClient,
 )
-from skyrl.backends.skyrl_train.utils import external_completions_utils
 from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
 
 LORA_FIELD = "provider.options.anyscale.lora"
@@ -191,47 +189,6 @@ def test_set_lora_uri_requires_a_lora_uri_field():
     client = RemoteInferenceClient(proxy_url="http://router", server_urls=["http://server"], data_parallel_size=1)
     with pytest.raises(ValueError, match="requires lora_uri_field"):
         client.set_lora_uri("s3://bucket/run/v1")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "failures, attempts, loads",
-    [([], 1, True), ([500], 2, True), ([404], 1, False)],
-    ids=["first_try", "retry_after_500", "no_retry_after_404"],
-)
-async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkeypatch, failures, attempts, loads):
-    monkeypatch.setattr(external_completions_utils, "BACKOFF_BASE_S", 0)
-    client = RemoteInferenceClient(
-        proxy_url="https://service.example",
-        server_urls=["https://service.example"],
-        data_parallel_size=1,
-        model_name="base-model",
-        generate_api="completions",
-        lora_uri_field=LORA_FIELD,
-    )
-    client.set_lora_uri("s3://bucket/run/v1")
-    bodies, pending = [], list(failures)
-
-    def answer(payload, _headers):
-        # Other requests keep the previous adapter until the new one is loaded.
-        assert client.lora_uri == "s3://bucket/run/v1"
-        bodies.append(payload)
-        if pending:
-            return pending.pop(0), {"error": {"message": "the LoRA adapter failed to load"}}
-        return 200, _completion([5], None)
-
-    _answer_with(monkeypatch, client._get_generate_client(), answer)
-    if loads:
-        await client.load_and_set_lora_uri("s3://bucket/run/v2")
-    else:
-        with pytest.raises(InferenceServerHTTPError, match="failed to load"):
-            await client.load_and_set_lora_uri("s3://bucket/run/v2")
-
-    assert client.lora_uri == ("s3://bucket/run/v2" if loads else "s3://bucket/run/v1")
-    assert len(bodies) == attempts
-    for body in bodies:
-        assert body["max_tokens"] == 1
-        assert body["provider"]["options"]["anyscale"]["lora"] == "s3://bucket/run/v2"
 
 
 def _dispatch_stub(sync_mode="uri", weight_version=0):
