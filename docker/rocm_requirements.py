@@ -35,6 +35,7 @@ PROTECTED = (
     "torch",
     "torchvision",
     "torchaudio",
+    "torchcodec",
     "triton",
     "vllm",
     "flash-attn",

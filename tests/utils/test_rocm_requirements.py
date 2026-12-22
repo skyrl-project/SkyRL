@@ -75,7 +75,7 @@ def test_excluded_file_covers_every_cuda_package_of_the_megatron_lock(rocm_requi
 
     kept_names = {rocm_requirements.req_name(line) for line in kept}
     assert {"megatron-core", "megatron-bridge", "flash-linear-attention", "ray"} <= kept_names
-    assert not kept_names & {"torch", "vllm", "triton", "transformer-engine", "flash-attn"}
+    assert not kept_names & {"torch", "torchcodec", "vllm", "triton", "transformer-engine", "flash-attn"}
     assert {"torch", "vllm", "transformer-engine"} <= set(dropped)
 
 
