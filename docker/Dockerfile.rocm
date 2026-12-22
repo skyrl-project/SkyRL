@@ -77,16 +77,23 @@ RUN if ! command -v uv >/dev/null 2>&1; then \
 # ---------- TransformerEngine (AMD's fork), built against the parent image's torch ----------
 # It has no prebuilt wheel at this version. The ROCm compilers and libraries come from the parent image,
 # which carries the ROCm SDK's devel tree and exports ROCM_PATH, HIP_PATH and HIP_CLANG_PATH for it.
+# The sed line: this tag accepts flash-attn below 2.8.4 and the parent image has 2.8.4. TransformerEngine
+# then leaves its flash-attn backend off, and the first forward pass of a Megatron trainer fails with "No
+# dot product attention backend is available". TransformerEngine 2.21 accepts 2.8.4 by this one change of
+# the bound; drop the line when TE_TAG reaches it. The last line fails the build if the two disagree again.
 RUN python -m pip install --no-cache-dir packaging "cmake<4" ninja wheel "setuptools<80" pybind11==3.0.4 Cython \
     && git clone --recursive --branch "${TE_TAG}" --depth 1 --shallow-submodules \
         https://github.com/ROCm/TransformerEngine.git /tmp/TransformerEngine \
     && cd /tmp/TransformerEngine \
+    && sed -i 's/max_version = PkgVersion("2.8.4")/max_version = PkgVersion("2.8.5")/' \
+        transformer_engine/pytorch/attention/dot_product_attention/utils.py \
     && HIP_PLATFORM=amd CMAKE_PREFIX_PATH="${ROCM_PATH}/lib/cmake/" \
         NVTE_FRAMEWORK=pytorch NVTE_USE_ROCM=1 NVTE_ROCM_ARCH="${NVTE_ROCM_ARCH}" \
         MAX_JOBS="$(nproc)" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
         python -m pip install --no-cache-dir --no-build-isolation --no-deps . \
     && cd / \
-    && rm -rf /tmp/TransformerEngine
+    && rm -rf /tmp/TransformerEngine \
+    && python -c "import transformer_engine.pytorch; from transformer_engine.pytorch.attention.dot_product_attention.utils import FlashAttentionUtils as fa; assert fa.is_installed, f'TransformerEngine rejects flash-attn {fa.version}'; print('TransformerEngine accepts flash-attn', fa.version)"
 
 # ---------- causal-conv1d and mamba-ssm, built for ROCm ----------
 # megatron-core's Mamba layers (NemotronH models) cannot be built without mamba-ssm, and their training
