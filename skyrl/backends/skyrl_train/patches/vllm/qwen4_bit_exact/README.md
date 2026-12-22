@@ -121,6 +121,12 @@ Under `VLLM_BATCH_INVARIANT=1`, `qsa_select_paged_decode` now computes its logit
 query row per request. A token then gets the same logits and the same selection whether it is decoded or
 prefilled.
 
+Measured after the change (8x B200, 2026-12-21 and 2026-12-22):
+
+- Forced-token decode replays of the 3 sequences above, with CUDA graphs on: 0 mismatches against the trainer.
+- The same DAPO-Math recipe and seed: 0 / 20,638,767 mismatched tokens in 50 steps. The run without the change had
+  6 mismatching sequences (9,691 tokens) in its first 50 steps.
+
 ## Concurrency
 
 The chunk-form GDN decode keeps one buffer per request in a pool, and its allocator never releases a
