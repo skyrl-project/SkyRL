@@ -23,7 +23,7 @@ kernels of the older commit `6ec3346961`, except where they say otherwise.
 | check | bit mismatches |
 |---|---|
 | Engine: decode vs prefill, prefill at concurrency 1 vs 32 (239 responses, mean 5,450 tokens) | 0 / 1,305,242 |
-| Trainer vs engine: DAPO-Math per-request LoRA training, 20 steps, trainer DP4, 4 one-GPU engines | 0 / 8,379,091 |
+| Trainer vs engine: DAPO-Math per-request LoRA training, 60 steps, trainer DP4, 4 one-GPU engines | 0 / 24,665,346 |
 
 Output tokens per second of one engine on one B200, per-request LoRA, 512 prompt tokens, fixed output length:
 
