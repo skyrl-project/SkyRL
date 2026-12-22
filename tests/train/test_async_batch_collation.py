@@ -74,6 +74,7 @@ def _make_trainer(cfg: SFTConfig, collator) -> SFTTrainer:
     trainer.tokenizer = tokenizer
     trainer.collator = collator
     trainer.tracker = MagicMock()
+    trainer._setup_training_steps()
 
     # Mock the GPU touch points in train_step.
     step_output = MagicMock()

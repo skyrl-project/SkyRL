@@ -131,7 +131,8 @@ All SFT configuration is defined in [`skyrl/train/config/sft_config.py`](../../.
 | `model.path` | `Qwen/Qwen3-0.6B` | HuggingFace model ID or local path |
 | `train_datasets` | `[yahma/alpaca-cleaned]` | List of HuggingFace dataset names to train on; multiple entries are mixed per `train_dataset_weights` |
 | `train_dataset_splits` | `[train[:100]]` | Split/slice per training dataset (same length as `train_datasets`) |
-| `train_dataset_weights` | equal (`1/N`) | Per-dataset sampling ratios within a batch, independent of dataset sizes; `sampler=random` only |
+| `train_dataset_weights` | equal (`1/N`) | Relative target shares for each dataset over many draws with `sampler=random` |
+| `train_dataset_weight_unit` | `samples` | Interpret weights as shares of examples (`samples`) or non-padding tokens (`total_tokens`) |
 | `pretokenized_dataset_paths` | `None` | List of local paths to pretokenized datasets (Parquet/JSONL/Arrow/`save_to_disk`); skips tokenization, mixed per `train_dataset_weights`; exclusive with `train_datasets` |
 | `eval_datasets` | `None` | List of eval dataset names; `None` disables eval. Metrics logged under `eval/{name}/` |
 | `eval_dataset_splits` | `None` | Split per eval dataset (same length as `eval_datasets`) |
@@ -256,18 +257,20 @@ bash examples/train/sft/run_sft_megatron.sh \
     train_dataset_weights="[0.8,0.2]"
 ```
 
-Each dataset is tokenized (and cached) independently, then concatenated. With
-multiple datasets and the default `sampler=random`, batches are drawn with
-weighted per-source sampling (see
-[`samplers.py`](../../../skyrl/train/dataset/samplers.py)):
-`train_dataset_weights` gives the approximate per-batch ratio of samples from
-each source, **independent of the dataset sizes** (a 1k-example dataset with
-weight 0.5 contributes half of every batch even when mixed with a 1M-example
-one). Weights default to equal mixing (`1/N`). The sampler draws a fresh
-weighted plan every epoch and stores its RNG state in the checkpoint, so
-`resume_from` reproduces the exact sample stream. All datasets must share the
-same `messages_key`/`tools_key`/`system_key` columns and modality (all-text or
-all-image).
+SkyRL tokenizes and caches each dataset independently, then concatenates them.
+With `sampler=random`, the [sampler](../../../skyrl/train/dataset/samplers.py)
+draws examples in proportion to `train_dataset_weights`, independent of dataset
+sizes. Weights default to equal mixing (`1/N`).
+
+Set `train_dataset_weight_unit=total_tokens` to target each source's share of
+non-padding tokens over many draws. SkyRL divides each weight by the source's
+mean sequence length after tokenization, truncation, and filtering. Individual
+batches can have different token shares.
+
+The sampler draws a fresh weighted plan every epoch and stores its RNG state
+in the checkpoint, so `resume_from` reproduces the exact sample stream. All
+datasets must share the same `messages_key`/`tools_key`/`system_key` columns
+and modality (all-text or all-image).
 
 Evaluation similarly accepts multiple datasets, each evaluated separately with
 its loss logged under `eval/{name}/loss`:
