@@ -3,7 +3,7 @@ uv  run --isolated --extra dev pytest tests/train/test_trainer.py
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import numpy as np
 import pytest
@@ -762,3 +762,53 @@ def test_batch_advantage_normalization_ignores_padding_rows():
     real = data["advantages"][data["response_mask"].bool()]
     expected = (real - real.mean()) / real.std(unbiased=False) / data["loss_mask"].sum()
     torch.testing.assert_close(normalize(data)[data["response_mask"].bool()], expected)
+
+
+def test_save_checkpoints_marks_latest_only_once_write_is_durable(
+    dummy_config, dummy_tokenizer, dummy_generator, tmp_path
+):
+    """An async save's step becomes `latest` (and old checkpoints are pruned) only after it is finalized."""
+    dummy_config.trainer.ckpt_path = str(tmp_path)
+    dummy_config.trainer.max_ckpts_to_keep = 1
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=dummy_tokenizer,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=dummy_generator,
+    )
+    trainer.train_dataloader = MagicMock()
+    trainer.train_dataloader.state_dict.return_value = {}
+    trainer.dispatch = MagicMock()
+    # Only the critic's write is in flight: that alone must hold back `latest`.
+    trainer.dispatch.save_checkpoint.side_effect = lambda model, *args, **kwargs: model != "critic"
+    latest = tmp_path / "latest_ckpt_global_step.txt"
+
+    def read_latest():
+        return latest.read_text() if latest.exists() else None
+
+    latest_at_finalize = []
+    trainer.dispatch.finalize_pending_saves.side_effect = lambda model: latest_at_finalize.append(read_latest())
+
+    with (
+        patch.object(RayPPOTrainer, "has_critic", new_callable=PropertyMock, return_value=True),
+        patch("skyrl.train.trainer.run_on_each_node", lambda node_ids, fn, *args: fn(*args)),
+    ):
+        trainer.global_step = 1
+        trainer.save_checkpoints()
+        assert read_latest() is None
+
+        trainer.global_step = 2
+        trainer.save_checkpoints()
+        assert latest_at_finalize[-1] is None
+        assert read_latest() == "1"
+        assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_1", "global_step_2"]
+
+        # The next save finalizes step 2 before marking it `latest`, then prunes step 1.
+        trainer.global_step = 3
+        trainer.save_checkpoints()
+        assert latest_at_finalize[-1] == "1"
+        assert read_latest() == "2"
+        assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_2", "global_step_3"]

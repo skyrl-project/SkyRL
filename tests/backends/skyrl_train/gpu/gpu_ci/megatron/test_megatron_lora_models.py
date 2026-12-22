@@ -48,6 +48,8 @@ from tests.backends.skyrl_train.gpu.gpu_ci.megatron.megatron_tiny_models.create_
 from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_megatron_models import (
     BEAM_TINY,
     MAX_GENERATE_LENGTH,
+    NEEDS_QWEN4_SLICE,
+    QWEN4_4LAYER,
     QWEN38_4LAYER,
     _engine_overrides_for_model,
     _extra_env_vars_for_model,
@@ -88,7 +90,7 @@ GLM5_3_FLASH_LORA_TARGET_MODULES = [
     "o_proj",
 ]
 # vLLM-side names for the same modules: vLLM fuses KDA's q/k/v/b/f_a/g_a into in_proj_qkvbfg_a
-# and MLA's q_a/kv_a into fused_qkv_a_proj (see patches/vllm/patch_glm5next_lora_packing.py).
+# and MLA's q_a/kv_a into fused_qkv_a_proj (vLLM's Glm5NextForConditionalGeneration.packed_modules_mapping).
 # "experts" is required: passing lora_target_modules at all switches vLLM's MoE LoRA wrapping
 # from unrestricted to filtered, and an unwrapped MoE layer fails the profile run with
 # "LoRA context must be set" (vLLM picks the LoRA-aware expert kernel whenever LoRA is enabled).
@@ -227,8 +229,8 @@ async def _sync_weights(policy, client, cfg, label: str):
         ),
         # GLM-5.3-Flash 4-layer slice (2 KDA + 2 NoPE-MLA/DSA layers, 288-expert MoE, mHC), same
         # mesh as its row in test_megatron_models.py. Adapter sync covers vLLM booting with
-        # enable_lora on glm5_next, the packed-module mapping and kv_b_proj decode patches in
-        # patch_glm5next_lora_packing, KDA's non-contiguous f_a/g_a through lora_shrink, and the
+        # enable_lora on glm5_next, vLLM's packed-module mapping and kv_b_proj decode adapter, the
+        # prefill patch in patch_glm5next_lora_packing, KDA's non-contiguous f_a/g_a through lora_shrink, and the
         # per-expert adapter export and hot-load. Measured values per megatron-core /
         # Megatron-Bridge / vLLM pin: "Reference values" in patches/megatron/README.md.
         pytest.param(
@@ -280,6 +282,22 @@ async def _sync_weights(policy, client, cfg, label: str):
             "disk",
             id="qwen3.8-flash-next-4layer_h100_tp2_ep4_adapter",
             marks=pytest.mark.h100,
+        ),
+        # Qwen4 (qwen4_moe) 4-layer slice on B200, same mesh and adapter coverage as the Qwen3.8 rows.
+        pytest.param(
+            1,
+            1,
+            1,
+            4,
+            1,
+            4,
+            4,
+            QWEN4_4LAYER,
+            1e-1,
+            False,
+            "disk",
+            id="qwen4-35b-a3b-4layer_b200_ep4_adapter",
+            marks=[pytest.mark.b200, NEEDS_QWEN4_SLICE],
         ),
     ],
 )

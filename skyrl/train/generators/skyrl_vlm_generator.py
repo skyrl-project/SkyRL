@@ -174,8 +174,11 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
                 # 2b. Append eos when sampling_params.stop is not None
                 added_eos = False
                 if stop_strs is not None and self.generator_cfg.append_eos_token_after_stop_str_in_multi_turn:
-                    if gen_text.endswith(tuple(stop_strs)) and gen_ids[-1] != self.tokenizer.eos_token_id:
-                        gen_ids.append(self.tokenizer.eos_token_id)
+                    eos_token_id = self._eos_token_id_to_append(
+                        "set generator.append_eos_token_after_stop_str_in_multi_turn=false"
+                    )
+                    if gen_text.endswith(tuple(stop_strs)) and gen_ids[-1] != eos_token_id:
+                        gen_ids.append(eos_token_id)
                         if gen_logprobs is not None:
                             gen_logprobs.append(0.0)
                         added_eos = True

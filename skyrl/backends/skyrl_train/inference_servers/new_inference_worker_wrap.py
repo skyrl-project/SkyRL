@@ -128,10 +128,9 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_compile_cache_device_path imp
 
 apply_compile_cache_device_path_patch()
 
-# GLM-5.3-Flash LoRA: the pinned vLLM has no packed_modules_mapping for the model's fused
-# projections, and its merged-LoRA loader ignores the replicated_shard_ids that KDA's
-# in_proj_qkvbfg_a declares. Installed here for the same reason as the patch above: this
-# module is loaded in every worker process before model init.
+# GLM-5.3-Flash LoRA: the pinned vLLM prefills MLA through a kv_b_proj reference that LoRA wrapping
+# never replaces (vllm-project/vllm#56718). Installed here for the same reason as the patch above:
+# this module is loaded in every worker process before model init.
 from skyrl.backends.skyrl_train.patches.vllm.patch_glm5next_lora_packing import (  # noqa: E402
     apply_glm5next_lora_packing_patch,
 )
@@ -154,14 +153,6 @@ from skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora import (  # noqa: E40
 
 apply_kimi_k25_lora_patch()
 
-# Online fp8_per_block quantization hands the torch.compile'd per_block_cast_to_fp8 a vLLM
-# parameter subclass, which dynamo cannot trace (RecursionError on the first weight sync).
-from skyrl.backends.skyrl_train.patches.vllm.patch_per_block_fp8_param import (  # noqa: E402
-    apply_per_block_fp8_param_patch,
-)
-
-apply_per_block_fp8_param_patch()
-
 # Full-weight syncs go through vLLM's layerwise reload, which buffers each incoming tensor at
 # its unsharded size until the whole layer has arrived (~19 GiB per GLM-5.3 MoE layer on every
 # TP rank). Opt in to loading them into the local shard as they arrive instead.
@@ -181,22 +172,6 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_routed_experts_pp_relay impor
 )
 
 apply_pp_relay_worker_patch()
-
-# DeepSeek-V4 under layerwise reload (weight sync): run the model-level finalize once per reload, as
-# vllm-project/vllm#64357 (open) does upstream. TODO: remove once the pinned vLLM includes it.
-from skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v4_reload import (  # noqa: E402
-    apply_deepseek_v4_reload_patch,
-)
-
-apply_deepseek_v4_reload_patch()
-
-# A PP stage with no layers of some KV cache group gets cache tensors for layers it does not own (DeepSeek-V4.1 at PP=2).
-# TODO: remove once the pinned vLLM includes vllm-project/vllm#60234 (on main, not in 0.33.0).
-from skyrl.backends.skyrl_train.patches.vllm.patch_pp_kv_cache_projection import (  # noqa: E402
-    apply_pp_kv_cache_projection_patch,
-)
-
-apply_pp_kv_cache_projection_patch()
 
 
 VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS = f"{__name__}.NewInferenceWorkerWrap"
@@ -409,10 +384,14 @@ class NewInferenceWorkerWrap:
         overwrites every parameter on wake. ``offload_weights=True`` offloads them to
         CPU instead: a LoRA adapter sync does not send the base model again, so the
         wake must restore it. ``offload_kv`` controls whether the KV cache is
-        offloaded to CPU (preserved for frozen in-flight requests) or discarded. Model
+        offloaded to CPU (preserved for frozen in-flight requests) or discarded. vLLM's
+        extensible KV cache lives outside the allocator pool: it is released
+        here when the KV is discarded, and stays on the GPU with ``offload_kv``. Model
         buffers live in the weights pool but are not sent by the broadcast (e.g.
         non-persistent rotary ``inv_freq``), so save them here and restore on
         wake -- as GPUWorker.sleep(level=2) does.
+        Parameters named by ``sleep_preserve_parameter_names`` are not sent either
+        (the trainer keeps them frozen), so they are saved and restored the same way.
 
         The drafter's buffers are saved too: the weight sync reloads its
         parameters, but nothing else restores its buffers.
@@ -430,10 +409,26 @@ class NewInferenceWorkerWrap:
             {name: buf.cpu().clone() for name, buf in draft.named_buffers()} if draft is not None else {}
         )
         self._skyrl_saved_model_state = save_model_state_tensors(self.model_runner)
+        # Parameters the weight sync never resends (vLLM's sleep_preserve_parameter_names, e.g. the
+        # frozen PLE table of Qwen3.8 / Qwen4): the discard below would bring them back zeroed.
+        # GPUWorker.sleep keeps them through its discardable set; this path saves them like buffers.
+        self._skyrl_saved_preserved_params = (
+            {}
+            if offload_weights
+            else {name: param.detach().cpu().clone() for name, param in self._skyrl_preserved_parameters().items()}
+        )
         offload_tags = ("runtime", "cudagraph", "kv_cache") if offload_kv else ("runtime", "cudagraph")
         if offload_weights:
             offload_tags += ("weights",)
         get_mem_allocator_instance().sleep(offload_tags=offload_tags)
+        # vLLM keeps its extensible KV cache outside the allocator pool, which
+        # GPUWorker.sleep releases separately. Release it too when the KV is discarded.
+        # With offload_kv it has no CPU-offload path, so it stays resident (and intact)
+        # for the frozen in-flight requests.
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        self._skyrl_released_extensible_kv = extensible_kv_cache is not None and not offload_kv
+        if self._skyrl_released_extensible_kv:
+            extensible_kv_cache.release_physical()
 
     def skyrl_wake_for_weight_sync(self, tags: list) -> None:
         """Wake the given allocator tags, restoring CPU-backed contents.
@@ -456,11 +451,32 @@ class NewInferenceWorkerWrap:
                 self._skyrl_restore_buffers(draft, "_skyrl_saved_draft_buffers")
             restore_model_state_tensors(self.model_runner, getattr(self, "_skyrl_saved_model_state", {}))
             self._skyrl_saved_model_state = {}
+            saved_params = getattr(self, "_skyrl_saved_preserved_params", None)
+            if saved_params:
+                for name, param in self._skyrl_preserved_parameters().items():
+                    if name in saved_params:
+                        param.data.copy_(saved_params[name])
+                self._skyrl_saved_preserved_params = {}
         # Re-assert the serialized-FP8 KV scales after the KV pool remaps (no-op
         # without fp8 KV cache or on a real-checkpoint boot). This path skips
         # Worker.wake_up, so the vllm_compat wake patch never sees it.
         if tags is None or "kv_cache" in tags:
+            # Map fresh zeroed pages for the extensible KV cache released in sleep, as
+            # GPUWorker.wake_up does.
+            if getattr(self, "_skyrl_released_extensible_kv", False):
+                self.model_runner.extensible_kv_cache.recommit()
+                self._skyrl_released_extensible_kv = False
             normalize_fp8_kv_scales_after_wake(self.model_runner)
+
+    def _skyrl_preserved_parameters(self) -> dict:
+        """The model's parameters that match vLLM's ``sleep_preserve_parameter_names``."""
+        import fnmatch
+
+        patterns = list(getattr(getattr(self, "model_config", None), "sleep_preserve_parameter_names", None) or ())
+        if not patterns:
+            return {}
+        named = dict(self.model_runner.model.named_parameters())
+        return {name: named[name] for pattern in patterns for name in fnmatch.filter(named, pattern)}
 
     def _skyrl_draft_model(self):
         """The spec-decode drafter module, or None when there is no drafter."""
