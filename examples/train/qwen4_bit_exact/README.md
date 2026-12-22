@@ -28,11 +28,11 @@ MODEL_PATH=/path/to/Qwen4-35B-A3B-4layer bash examples/train/qwen4_bit_exact/run
 ## Check the result
 
 By default the trainer trusts the rollout logprobs and does not compute its own before training. Set
-`trainer.algorithm.old_logprobs_from_rollout=false` to compare them. `policy/rollout_train_logprobs_bit_mismatches` then
+`trainer.algorithm.check_logprobs_mismatch=true` to compare them. `policy/rollout_train_logprobs_bit_mismatches` then
 counts the tokens whose FP32 logprobs differ, and it must be 0. `RESULTS.md` has the measured results.
 
-Fully async training with `trainer.fully_async.max_staleness_steps` above 0 has no such check: rollouts use older weights
-than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0`.
+In fully async training with `trainer.fully_async.max_staleness_steps` above 0, the count is not 0: rollouts use older
+weights than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0`.
 
 ## How it works
 
@@ -43,11 +43,12 @@ than the trainer, so their logprobs differ. To check fully async training, set `
 | `layers.py`, `model.py` | The Megatron layer forward on those ops, and the provider and bridge subclasses that use it. |
 | `logprobs.py` | The `vllm_bit_exact` LM-head backend. |
 | `config.py` | The config checks, and the engine settings that the trainer copies. |
-| `worker.py`, `entrypoint.py` | The policy worker, and the mixin that adds it to an experiment class. |
+| `main.py`, `main_dapo.py` | Apply `config.py`, then run the stock SkyRL entrypoints. |
 
 The trainer calls the kernels of the installed vLLM. So one vLLM pin gives the engine and the trainer the same kernels.
 
-SkyRL's core has two hooks for this example: `BasePPOExp.get_worker_classes` and `register_fused_lm_head_backend`.
+SkyRL's core has two hooks for this example: `megatron_config.import_modules`, which makes
+the policy workers import `model.py`, and `register_fused_lm_head_backend`.
 
 ## LoRA
 

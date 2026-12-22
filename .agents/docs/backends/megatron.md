@@ -77,7 +77,7 @@ Megatron GPU tests need: `NVTE_FLASH_ATTN=0`
 
 An example with its own `pyproject.toml` and vLLM fork pin, whose trainer logprobs equal the rollout's bit for bit. It
 subclasses the provider, layers and bridges in `patches/megatron/qwen4_exp/`, and it uses two core hooks:
-`BasePPOExp.get_worker_classes` and `register_fused_lm_head_backend` (`skyrl/train/fused_lm_head.py`). When you change
+`megatron_config.import_modules` and `register_fused_lm_head_backend` (`skyrl/train/fused_lm_head.py`). When you change
 one of these, run the tests in that folder (see its README).
 
 ## LoRA adapter import (`lora.init_adapter_path`)

@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import functools
+import importlib
 import os
 import shutil
 import time
@@ -371,6 +372,9 @@ class MegatronWorker:
         masters and fake-quantizes them in the forward pass. Tokenizer + HF config
         (the logical model identity) still come from ``model_path``.
         """
+        for module in megatron_config.import_modules:
+            importlib.import_module(module)
+
         tokenizer = get_tokenizer(model_path, trust_remote_code=True)
         hf_config_original = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 

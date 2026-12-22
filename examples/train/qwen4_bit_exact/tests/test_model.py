@@ -43,3 +43,41 @@ def test_block_spec_swaps_only_the_layer_and_the_final_mixer(monkeypatch):
     assert [s.module for s in spec.layer_specs] == [model.Qwen4BitExactTransformerLayer] * 2
     assert [s.submodules for s in spec.layer_specs] == [0, 1]
     assert spec.layer_norm is model.Qwen4BitExactFinalMixer
+
+
+def test_import_modules_makes_the_stock_worker_use_the_bit_exact_bridge():
+    """A new process with the stock policy worker class, as in training: only ``import_modules`` selects the model."""
+    import subprocess
+    import sys
+
+    probe = """
+import sys
+from skyrl.backends.skyrl_train.workers.megatron import megatron_worker as mw
+from skyrl.train.config import SkyRLTrainConfig
+from skyrl.train.fused_lm_head import CUSTOM_FUSED_LM_HEAD_BACKENDS
+
+class Stop(Exception):
+    pass
+
+def stop(*args, **kwargs):
+    raise Stop
+
+mw.get_tokenizer = stop  # the first call after the imports
+mc = SkyRLTrainConfig().trainer.policy.megatron_config
+mc.import_modules = ["examples.train.qwen4_bit_exact.model"]
+assert "examples.train.qwen4_bit_exact.model" not in sys.modules
+worker = object.__new__(mw.MegatronPolicyWorkerBase)
+try:
+    worker.init_configs("unused", mc, {}, mc.transformer_config_kwargs)
+except Stop:
+    pass
+from megatron.bridge.models.conversion.model_bridge import get_model_bridge
+bridge = get_model_bridge("Qwen4MoeForConditionalGeneration")
+assert type(bridge).__name__ == "Qwen4MoeBitExactBridge", type(bridge)
+assert "vllm_bit_exact" in CUSTOM_FUSED_LM_HEAD_BACKENDS
+print("PROBE OK")
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=model.__file__.split("/examples/")[0]
+    )
+    assert "PROBE OK" in out.stdout, out.stderr[-3000:]

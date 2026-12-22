@@ -7,26 +7,30 @@ from loguru import logger
 
 from skyrl.train.config import SkyRLTrainConfig
 
+# The policy workers import it to build the bit-exact model.
+MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
+
 
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
     """Check ``cfg``, fill in the values that follow from it, and set the environment that the workers inherit."""
     _validate_and_fill(cfg)
-    _default_old_logprobs_from_rollout(cfg)
+    _default_check_logprobs_mismatch(cfg)
     plugins = vllm_plugins_without_invariant_kernel()
     if plugins is not None and not os.environ.get("VLLM_PLUGINS"):
         logger.info(f"Invariant-kernel is installed: loading only these vLLM plugins in the engines: {plugins}")
         os.environ["VLLM_PLUGINS"] = plugins
 
 
-def _default_old_logprobs_from_rollout(cfg: SkyRLTrainConfig) -> None:
+def _default_check_logprobs_mismatch(cfg: SkyRLTrainConfig) -> None:
     """Trust the rollout logprobs unless the user chose: no recompute before training, no mismatch metrics.
 
     Rollouts on older weights cannot match the trainer, so a fully async run with staleness keeps the recompute.
     """
     algorithm, fully_async = cfg.trainer.algorithm, cfg.trainer.fully_async
-    if algorithm.old_logprobs_from_rollout is None:
+    if algorithm.check_logprobs_mismatch is None:
         on_current_weights = not (fully_async.enabled and fully_async.max_staleness_steps > 0)
-        algorithm.old_logprobs_from_rollout = on_current_weights and cfg.generator.sampling_params.logprobs is not None
+        has_rollout_logprobs = cfg.generator.sampling_params.logprobs is not None
+        algorithm.check_logprobs_mismatch = not (on_current_weights and has_rollout_logprobs)
 
 
 def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
@@ -40,6 +44,8 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
     if mc.transformer_config_kwargs is None:
         mc.transformer_config_kwargs = {}
     name = "Qwen4 bit-exact training"
+    if MODEL_MODULE not in mc.import_modules:
+        mc.import_modules.append(MODEL_MODULE)
     if cfg.trainer.strategy != "megatron":
         raise ValueError(f"{name} needs trainer.strategy=megatron")
     if not cfg.trainer.remove_microbatch_padding:

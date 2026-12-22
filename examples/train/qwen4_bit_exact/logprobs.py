@@ -1,6 +1,6 @@
 """The LM-head logprob backend ``trainer.fused_lm_head_logprob_backend=vllm_bit_exact``.
 
-Importing this module registers the backend. The driver and the policy workers both import it.
+Importing this module registers the backend. The driver and the policy workers both do that.
 """
 
 from typing import Optional
