@@ -742,23 +742,6 @@ class RemoteInferenceClient(InferenceEngineInterface):
             raise ValueError("set_lora_uri requires lora_uri_field")
         self._lora_uri = uri
 
-    async def load_and_set_lora_uri(self, uri: str) -> None:
-        """Make the service load the adapter at ``uri`` with one request, then :meth:`set_lora_uri`.
-
-        A service that loads adapters on demand can fail when many requests name a new adapter at once. One
-        request that finishes before the others makes the adapter resident first.
-        """
-        if not self.lora_uri_field:
-            raise ValueError("load_and_set_lora_uri requires lora_uri_field")
-        await self._get_generate_client().generate(
-            prompt_token_ids=[1],
-            sampling_params={"max_tokens": 1},
-            session_id=None,
-            model=self.model_name,
-            lora_uri=uri,
-        )
-        self.set_lora_uri(uri)
-
     def __post_init__(self):
         if self.data_parallel_size <= 0:
             raise ValueError(f"Expected `data_parallel_size` >0, got {self.data_parallel_size}")

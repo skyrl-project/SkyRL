@@ -1015,7 +1015,7 @@ class WorkerDispatch:
                 strategy == "megatron" and self.cfg.trainer.policy.megatron_config.lora_config.merge_lora
             ):
                 if lora_publish_uri is not None:
-                    # The adapter goes to a new URI that requests name only after load_and_set_lora_uri, so
+                    # The adapter goes to a new URI that requests name only after set_lora_uri, so
                     # the external service keeps serving the old adapter meanwhile: nothing to pause.
                     await _broadcast_and_finish()
                 elif self.cfg.generator.inference_engine.data_parallel_size > 1:
@@ -1084,7 +1084,7 @@ class WorkerDispatch:
                         await _broadcast_and_finish()
 
         if lora_publish_uri is not None:
-            await self._inference_engine_client.load_and_set_lora_uri(lora_publish_uri)
+            self._inference_engine_client.set_lora_uri(lora_publish_uri)
         # Advance the policy version so prefix-cache salting isolates blocks from the previous weights
         # (see `GeneratorConfig.use_cache_salt`).
         self._inference_engine_client.increment_weight_version()
