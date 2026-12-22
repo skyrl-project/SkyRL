@@ -73,7 +73,6 @@ import orjson
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
-from skyrl.backends.skyrl_train.inference_servers import external_completions
 from skyrl.backends.skyrl_train.inference_servers.base import (
     InferenceEngineInput,
     InferenceEngineInterface,
@@ -87,6 +86,7 @@ from skyrl.backends.skyrl_train.inference_servers.generate_wire import (
     decode_packed_sample_support,
     load_packed_body,
 )
+from skyrl.backends.skyrl_train.utils import external_completions_utils
 from skyrl.backends.skyrl_train.utils.routed_experts import RoutedExpertIndices
 from skyrl.backends.skyrl_train.utils.sample_support import CompactSampleSupport
 from skyrl.backends.utils import convert_vllm_prompt_logprobs
@@ -527,14 +527,14 @@ class RemoteGenerateClient:
 
     async def _send_completions(
         self, payload: Dict[str, Any], headers: Dict[str, str]
-    ) -> external_completions.RawAnswer:
+    ) -> external_completions_utils.RawAnswer:
         """POST to ``/v1/completions`` once. The caller checks the answer and retries."""
         session = await self._get_session()
         async with session.post(
             f"{self.proxy_url}/v1/completions",
             data=orjson.dumps(payload, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY),
             headers={"Content-Type": "application/json", **self._auth_headers(), **headers},
-            timeout=external_completions.ATTEMPT_TIMEOUT,
+            timeout=external_completions_utils.ATTEMPT_TIMEOUT,
         ) as resp:
             return resp.status, resp.headers, await resp.read()
 
@@ -559,7 +559,7 @@ class RemoteGenerateClient:
         when a proxy drops that field, from the ``"token_id:<id>"`` strings of ``logprobs.tokens``
         (vLLM's ``return_tokens_as_token_ids``).
 
-        ``external_completions`` checks the answer and retries, so the result is always a complete generation.
+        ``external_completions_utils`` checks the answer and retries, so the result is always a complete generation.
         """
         payload: Dict[str, Any] = {
             **sampling_params,
@@ -582,11 +582,11 @@ class RemoteGenerateClient:
         if session_id:
             headers["X-Session-ID"] = str(session_id)
         try:
-            completion = await external_completions.request_completion(
+            completion = await external_completions_utils.request_completion(
                 lambda: self._send_completions(payload, headers),
                 logprobs_requested=payload.get("logprobs") is not None,
             )
-        except external_completions.RequestRejected as exc:
+        except external_completions_utils.RequestRejected as exc:
             url = f"{self.proxy_url}/v1/completions"
             raise InferenceServerHTTPError("POST", url, exc.status, exc.message) from exc
         return RemoteGenerateResult(

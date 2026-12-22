@@ -9,13 +9,13 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
-from skyrl.backends.skyrl_train.inference_servers import external_completions
-from skyrl.backends.skyrl_train.inference_servers.external_completions import (
-    ExternalCompletionsError,
-)
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     InferenceServerHTTPError,
     RemoteGenerateClient,
+)
+from skyrl.backends.skyrl_train.utils import external_completions_utils
+from skyrl.backends.skyrl_train.utils.external_completions_utils import (
+    ExternalCompletionsError,
 )
 
 
@@ -59,7 +59,7 @@ class _Service:
 
 @pytest_asyncio.fixture
 async def service(monkeypatch):
-    monkeypatch.setattr(external_completions, "BACKOFF_BASE_S", 0)
+    monkeypatch.setattr(external_completions_utils, "BACKOFF_BASE_S", 0)
     monkeypatch.setenv("TEST_INFERENCE_KEY", "secret-value")
     service = _Service()
     app = web.Application()
@@ -114,7 +114,9 @@ async def test_retries_and_does_not_return_the_failed_output(service, failure):
 
 @pytest.mark.asyncio
 async def test_retries_after_a_timeout(service, monkeypatch):
-    monkeypatch.setattr(external_completions, "ATTEMPT_TIMEOUT", external_completions.aiohttp.ClientTimeout(total=0.2))
+    monkeypatch.setattr(
+        external_completions_utils, "ATTEMPT_TIMEOUT", external_completions_utils.aiohttp.ClientTimeout(total=0.2)
+    )
     service.answers = ["hang", _json(GOOD)]
     assert (await _generate(service)).response_ids == [7, 8]
 
@@ -159,10 +161,10 @@ async def test_empty_answers_end_the_retries_early(service):
 
 @pytest.mark.asyncio
 async def test_gives_up_after_the_attempts_with_the_last_failure(service, monkeypatch, caplog):
-    monkeypatch.setattr(external_completions, "MAX_ATTEMPTS", 3)
-    monkeypatch.setattr(external_completions.logger, "propagate", True)
+    monkeypatch.setattr(external_completions_utils, "MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(external_completions_utils.logger, "propagate", True)
     service.answers = [_json({"error": {"message": "load failed"}}, 500, {"X-Request-ID": "req-1"})]
-    with caplog.at_level("WARNING", logger=external_completions.logger.name):
+    with caplog.at_level("WARNING", logger=external_completions_utils.logger.name):
         with pytest.raises(ExternalCompletionsError, match="3 times.*status=500 request_id=req-1.*load failed") as info:
             await _generate(service)
     assert len(service.requests) == 3
@@ -181,25 +183,25 @@ async def test_waits_as_retry_after_says_and_stops_at_the_time_budget(service, m
     async def sleep(seconds):
         waits.append(seconds)
 
-    monkeypatch.setattr(external_completions.asyncio, "sleep", sleep)
+    monkeypatch.setattr(external_completions_utils.asyncio, "sleep", sleep)
     service.answers = [_json({}, 429, {"Retry-After": "7"}), _json(GOOD)]
     await _generate(service)
     assert waits == [7]
 
-    monkeypatch.setattr(external_completions, "RETRY_BUDGET_S", 5)
+    monkeypatch.setattr(external_completions_utils, "RETRY_BUDGET_S", 5)
     service.answers = [_json({}, 429, {"Retry-After": "7"})]
     with pytest.raises(ExternalCompletionsError, match="failed 1 times"):
         await _generate(service)
 
 
 def test_retry_after_forms():
-    seconds = external_completions._retry_after_seconds
+    seconds = external_completions_utils._retry_after_seconds
     assert seconds({}) is None
     assert seconds({"Retry-After": "soon"}) is None
-    assert seconds({"Retry-After": "100000"}) == external_completions.RETRY_AFTER_MAX_S
+    assert seconds({"Retry-After": "100000"}) == external_completions_utils.RETRY_AFTER_MAX_S
     assert 25 < seconds({"Retry-After": email.utils.formatdate(time.time() + 30, usegmt=True)}) <= 30
 
 
 def test_backoff_grows_to_its_maximum():
     for attempt, longest in [(1, 2), (2, 4), (5, 32), (20, 60)]:
-        assert longest / 2 <= external_completions._wait_seconds(attempt, {}) <= longest
+        assert longest / 2 <= external_completions_utils._wait_seconds(attempt, {}) <= longest

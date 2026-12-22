@@ -6,13 +6,13 @@ from typing import List
 import orjson
 import pytest
 
-from skyrl.backends.skyrl_train.inference_servers import external_completions
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     SKYRL_LORA_ADAPTER_NAME,
     InferenceServerHTTPError,
     RemoteGenerateClient,
     RemoteInferenceClient,
 )
+from skyrl.backends.skyrl_train.utils import external_completions_utils
 from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
 
 LORA_FIELD = "provider.options.anyscale.lora"
@@ -200,7 +200,7 @@ def test_set_lora_uri_requires_a_lora_uri_field():
     ids=["first_try", "retry_after_500", "no_retry_after_404"],
 )
 async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkeypatch, failures, attempts, loads):
-    monkeypatch.setattr(external_completions, "BACKOFF_BASE_S", 0)
+    monkeypatch.setattr(external_completions_utils, "BACKOFF_BASE_S", 0)
     client = RemoteInferenceClient(
         proxy_url="https://service.example",
         server_urls=["https://service.example"],
