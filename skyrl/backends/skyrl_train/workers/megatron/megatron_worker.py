@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import functools
 import importlib
@@ -1070,6 +1071,19 @@ class MegatronWorker:
             data["pixel_values"] = None
 
 
+def _upload_adapter_files(lora_sync_path: str, publish_uri: str) -> None:
+    """Upload the PEFT adapter files in ``lora_sync_path`` to the cloud directory ``publish_uri``.
+
+    Only the two adapter files go up, not other files in the sync directory. The config goes last, so a
+    reader that finds ``adapter_config.json`` also finds the weights.
+    """
+    from skyrl.backends.skyrl_train.utils.io.io import upload_file
+
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        upload_file(os.path.join(lora_sync_path, name), f"{publish_uri.rstrip('/')}/{name}")
+    logger.info(f"LoRA sync: uploaded the adapter to {publish_uri}")
+
+
 def _counts_train_compute(method):
     """Adds the method's CUDA-synchronized wall-clock time to ``self._train_compute_seconds``.
 
@@ -1983,7 +1997,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         torch.distributed.barrier()
 
     async def _save_lora_adapters_and_sync(
-        self, lora_sync_path, inference_engine_client, lora_name: str = SKYRL_LORA_ADAPTER_NAME
+        self,
+        lora_sync_path,
+        inference_engine_client,
+        lora_name: str = SKYRL_LORA_ADAPTER_NAME,
+        publish_uri: Optional[str] = None,
     ):
         """Export LoRA adapter weights via Megatron-Bridge and tell the inference engine to load them.
 
@@ -1992,6 +2010,9 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         filesystem, else the first rank on each node; see
         ``_is_lora_sync_writer_rank``) write the PEFT files, then rank 0 sends
         the ``LoraLoadRequest`` once every node's files are in place.
+
+        With ``publish_uri`` (``lora.sync_mode="uri"``), rank 0 uploads the files to
+        ``publish_uri`` instead, and nothing is sent to the inference engine.
         """
         import json
 
@@ -2088,7 +2109,9 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         # All nodes' files must be in place before the engines re-read them.
         torch.distributed.barrier()
 
-        if rank == 0:
+        if rank == 0 and publish_uri is not None:
+            await asyncio.to_thread(_upload_adapter_files, lora_sync_path, publish_uri)
+        elif rank == 0:
             # Send LoRA disk loading request to inference engine.
             from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
                 RemoteInferenceClient,
@@ -2107,7 +2130,12 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         inference_engine_client: "InferenceEngineInterface",
         inference_engine_cfg: "InferenceEngineConfig",
         model_id: Optional[str] = None,
+        lora_publish_uri: Optional[str] = None,
     ):
+        """Send the policy weights to the inference engines.
+
+        ``lora_publish_uri``: with ``lora.sync_mode="uri"``, the directory to upload the adapter to.
+        """
         sync_params_for_export(self.actor_module, getattr(self, "optimizer", None))
         if inference_engine_client is None:
             inference_engine_client = self._weight_sync_inference_client
@@ -2117,10 +2145,20 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             # before we get here; sync that adapter to vLLM under its own name
             # so sample(model=<model_id>) routes correctly. Single-tenant
             # (model_id=None) keeps the legacy shared path + name.
-            cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            uri_mode = self.cfg.policy.model.lora.sync_mode == "uri"
+            if uri_mode and lora_publish_uri is None:
+                raise ValueError("lora.sync_mode='uri' needs lora_publish_uri for every sync")
+            # A new adapter URI is a new adapter to the service, so its prefix cache needs no reset.
+            cache_reset_task = (
+                None if uri_mode else self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            )
             torch.cuda.empty_cache()
             lora_name, lora_sync_path = self._resolve_lora_sync_target(model_id)
-            if self._lora_sync_mode_is_memory():
+            if uri_mode:
+                await self._save_lora_adapters_and_sync(
+                    lora_sync_path, inference_engine_client, lora_name=lora_name, publish_uri=lora_publish_uri
+                )
+            elif self._lora_sync_mode_is_memory():
                 await self._publish_lora_adapter_in_memory(lora_name, inference_engine_client)
             else:
                 await self._save_lora_adapters_and_sync(lora_sync_path, inference_engine_client, lora_name=lora_name)

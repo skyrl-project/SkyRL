@@ -968,8 +968,41 @@ def validate_inference_engine_cfg(cfg: SkyRLTrainConfig):
             )
 
     lora_cfg = cfg.trainer.policy.model.lora
-    if lora_cfg.sync_mode not in {"disk", "memory"}:
-        raise ValueError(f"trainer.policy.model.lora.sync_mode must be 'disk' or 'memory', got {lora_cfg.sync_mode!r}")
+    if lora_cfg.sync_mode not in {"disk", "memory", "uri"}:
+        raise ValueError(
+            f"trainer.policy.model.lora.sync_mode must be 'disk', 'memory' or 'uri', got {lora_cfg.sync_mode!r}"
+        )
+    if ie_cfg.external_generate_api not in {"skyrl", "completions"}:
+        raise ValueError(
+            "generator.inference_engine.external_generate_api must be 'skyrl' or 'completions', "
+            f"got {ie_cfg.external_generate_api!r}"
+        )
+    if lora_cfg.sync_mode == "uri":
+        # The trainer uploads the adapter and each request names it; the inference service is not
+        # SkyRL's, so nothing is sent to it and nothing on it is paused, reset or reloaded.
+        if cfg.trainer.strategy != "megatron":
+            raise ValueError("lora.sync_mode='uri' is only implemented for trainer.strategy='megatron'")
+        if lora_cfg.rank <= 0 or cfg.trainer.policy.megatron_config.lora_config.merge_lora:
+            raise ValueError(
+                "lora.sync_mode='uri' requires lora.rank > 0 and megatron_config.lora_config.merge_lora=false"
+            )
+        if not lora_cfg.publish_uri or not is_cloud_path(lora_cfg.publish_uri):
+            raise ValueError(
+                f"lora.sync_mode='uri' requires lora.publish_uri to be a cloud path, got {lora_cfg.publish_uri!r}"
+            )
+        if ie_cfg.run_engines_locally or ie_cfg.external_proxy_url is None:
+            raise ValueError(
+                "lora.sync_mode='uri' requires an external inference service: "
+                "run_engines_locally=false and external_proxy_url"
+            )
+        if ie_cfg.external_generate_api != "completions":
+            raise ValueError(
+                "lora.sync_mode='uri' requires generator.inference_engine.external_generate_api='completions'"
+            )
+        if ie_cfg.enable_return_routed_experts or ie_cfg.enable_return_sample_support_set:
+            raise ValueError(
+                "lora.sync_mode='uri' uses /v1/completions, which returns no routed experts or sample support"
+            )
     if lora_cfg.sync_mode == "memory":
         # The adapter rides the base-model transport (NCCL broadcast / CUDA IPC)
         # into the receive engine, which stages it for vLLM's LoRA manager. The
