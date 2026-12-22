@@ -14,7 +14,7 @@
 # the lock.
 #
 # docker/Dockerfile.amd is a separate image: the Tinker API server with the FSDP backend.
-FROM vllm/vllm-openai-rocm:v0.33.0-rocm100
+FROM vllm/vllm-openai-rocm:v0.35.0-rocm101
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UV_VERSION=0.11.11
@@ -38,15 +38,6 @@ ENV RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 \
 # flash-linear-attention has a TileLang variant of one Gated DeltaNet backward kernel, which SkyRL turns
 # on by default and which needs NVIDIA's compiler. Keep Gated DeltaNet on the Triton kernels.
 ENV FLA_TILELANG=0
-
-# hipBLASLt in the ROCm 10.0.0 SDK of the parent image fails a bf16 matrix multiply at some row counts
-# (https://github.com/ROCm/rocm-libraries/issues/16517). TransformerEngine then raises
-# `HIPBLASLT Error: 6` and the trainer dies, for example Qwen3-4B with micro-batches of 4 sequences;
-# PyTorch warns and recomputes with rocBLAS. Turning off Stream-K's dynamic grid is AMD's workaround in
-# that issue: on MI355X no row count fails with it at the layer sizes of Qwen3-4B and Qwen3.5-4B, and a
-# training step takes about 5% longer.
-# ROCm 10.1 fixes hipBLASLt: remove this variable once the parent image is on ROCm 10.1.
-ENV TENSILE_STREAMK_DYNAMIC_GRID=0
 
 # Without this, a weight sync over NCCL from a Megatron trainer whose experts span 8 GPUs gives the
 # inference engines wrong expert weights, with no error (RCCL 2.30.4, Qwen3.5-35B-A3B at TP2 and EP8).
