@@ -26,7 +26,6 @@ from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
     _coalesced_active_spans,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.fused_linear_logprob_triton import (
-    TRITON_AVAILABLE,
     FusedLinearLogprobTriton,
 )
 
@@ -34,7 +33,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.fused_linear_logprob_triton
 pytestmark = [
     pytest.mark.megatron,
     pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_AVAILABLE),
+        not torch.cuda.is_available(),
         reason="Triton fused LM-head log-prob requires a CUDA device and triton",
     ),
 ]
