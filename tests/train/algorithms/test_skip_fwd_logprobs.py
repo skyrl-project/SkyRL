@@ -246,3 +246,15 @@ def test_the_policy_forward_runs_unless_the_check_is_off(check):
     trainer._execute_forward_pass.assert_called_once()
     assert torch.equal(out["action_log_probs"], torch.full((2, 3), -0.25))
     assert trainer.all_metrics["policy/rollout_train_logprobs_bit_mismatches"] == 6
+
+
+@pytest.mark.parametrize("check, skipped", [(None, True), (False, True), (True, False)])
+def test_an_explicit_mismatch_check_keeps_the_policy_forward_of_rollout_is(check, skipped):
+    from types import SimpleNamespace
+
+    from skyrl.train.trainer import RayPPOTrainer
+
+    algorithm = AlgorithmConfig(policy_loss_type="rollout_is", check_logprobs_mismatch=check)
+    trainer = SimpleNamespace(cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)))
+    batch = _Batch(rollout_logprobs=torch.zeros(1, 3))
+    assert RayPPOTrainer._skip_policy_forward(trainer, batch) is skipped

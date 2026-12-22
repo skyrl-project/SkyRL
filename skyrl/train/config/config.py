@@ -1277,7 +1277,8 @@ class AlgorithmConfig(BaseConfig):
     training with ``max_staleness_steps > 0``, the ``old`` logprobs come from the older weights that generated
     the rollout, so the ratio also contains the weight updates since then.
 
-    ``None`` (default) means ``True``; the entrypoints of ``examples/train/qwen4_bit_exact`` set ``False`` when
+    ``None`` (default) means ``True``, but the forward pass is still skipped for a loss that does not read the
+    ``old`` logprobs (for example ``rollout_is``); the entrypoints of ``examples/train/qwen4_bit_exact`` set ``False`` when
     every rollout uses the current weights."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
