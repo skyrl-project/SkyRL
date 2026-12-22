@@ -1500,18 +1500,11 @@ class RayPPOTrainer:
                         "policy/rollout_train_logprobs_abs_diff_min": logprobs_diff_min,
                         "policy/rollout_train_logprobs_abs_diff_mean": logprobs_diff_mean,
                         "policy/rollout_train_logprobs_abs_diff_std": logprobs_diff_std,
+                        # Trained tokens whose FP32 logprob differs from the rollout's in any bit.
+                        "policy/rollout_train_logprobs_bit_mismatches": count_bit_mismatches(rollout_lp, train_lp),
+                        "policy/rollout_train_logprobs_num_tokens": rollout_lp.numel(),
                     }
                 )
-                fully_async = self.cfg.trainer.fully_async
-                if not (fully_async.enabled and fully_async.max_staleness_steps > 0):
-                    # Trained tokens whose FP32 logprob differs from the rollout's in any bit. With staleness, rollouts
-                    # use older weights than the trainer, so their logprobs differ anyway.
-                    self.all_metrics.update(
-                        {
-                            "policy/rollout_train_logprobs_bit_mismatches": count_bit_mismatches(rollout_lp, train_lp),
-                            "policy/rollout_train_logprobs_num_tokens": rollout_lp.numel(),
-                        }
-                    )
         return training_input
 
     def apply_reward_kl_penalty(

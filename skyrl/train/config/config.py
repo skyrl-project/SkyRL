@@ -1274,8 +1274,8 @@ class AlgorithmConfig(BaseConfig):
     training with ``max_staleness_steps > 0``, the old logprobs come from the older weights that
     generated the rollout, so the ratio also contains the weight updates since then. ``None`` (default)
     means off; the entrypoints of ``examples/train/qwen4_bit_exact`` turn it on when every rollout uses
-    the current weights. When it is off, the forward runs. ``policy/rollout_train_logprobs_bit_mismatches`` then counts the mismatched tokens, except in
-    fully async training with ``max_staleness_steps > 0``."""
+    the current weights. When it is off, the forward runs, and
+    ``policy/rollout_train_logprobs_bit_mismatches`` counts the mismatched tokens."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_in_reward``."""

@@ -198,7 +198,7 @@ class _Batch(dict):
         return {k: self[k] for k in keys}
 
 
-def _forward_trainer(logprobs_from_rollout, max_staleness_steps=None):
+def _forward_trainer(logprobs_from_rollout):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -208,14 +208,7 @@ def _forward_trainer(logprobs_from_rollout, max_staleness_steps=None):
         logprobs_from_rollout=logprobs_from_rollout,
     )
     trainer = SimpleNamespace(
-        cfg=SimpleNamespace(
-            trainer=SimpleNamespace(
-                algorithm=algorithm,
-                fully_async=SimpleNamespace(
-                    enabled=max_staleness_steps is not None, max_staleness_steps=max_staleness_steps
-                ),
-            )
-        ),
+        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)),
         has_critic=False,
         ref_model=None,
         dispatch=MagicMock(),
@@ -252,13 +245,3 @@ def test_without_logprobs_from_rollout_the_policy_forward_runs():
     trainer._execute_forward_pass.assert_called_once()
     assert torch.equal(out["action_log_probs"], torch.full((2, 3), -0.25))
     assert trainer.all_metrics["policy/rollout_train_logprobs_bit_mismatches"] == 6
-
-
-@pytest.mark.parametrize("max_staleness_steps, logged", [(0, True), (1, False)])
-def test_bit_mismatches_are_logged_only_when_rollouts_use_the_current_weights(max_staleness_steps, logged):
-    from skyrl.train.trainer import RayPPOTrainer
-
-    trainer, batch = _forward_trainer(logprobs_from_rollout=False, max_staleness_steps=max_staleness_steps)
-    RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
-    assert ("policy/rollout_train_logprobs_bit_mismatches" in trainer.all_metrics) is logged
-    assert "policy/rollout_train_logprobs_abs_diff_mean" in trainer.all_metrics
