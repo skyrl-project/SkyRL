@@ -1764,7 +1764,7 @@ def test_max_expert_lora_rank_is_not_a_user_engine_kwarg(kwargs_name):
         validate_inference_engine_cfg(cfg)
 
 
-def test_logprobs_from_rollout_requires_rollout_logprobs_on_current_weights():
+def test_logprobs_from_rollout_requires_rollout_logprobs():
     cfg = _make_validated_test_config()
     cfg.trainer.algorithm.logprobs_from_rollout = True
     cfg.generator.sampling_params.logprobs = None
@@ -1776,8 +1776,7 @@ def test_logprobs_from_rollout_requires_rollout_logprobs_on_current_weights():
     cfg.generator.sampling_params.logprobs = 1
     cfg.trainer.fully_async.enabled = True
     cfg.trainer.fully_async.max_staleness_steps = 1
-    with pytest.raises(ValueError, match="max_staleness_steps=0"):
-        validate_cfg(cfg)
+    validate_cfg(cfg)  # allowed with stale rollouts
 
 
 def test_registered_fused_lm_head_backend_is_accepted():

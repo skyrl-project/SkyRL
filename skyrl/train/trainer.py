@@ -1443,8 +1443,8 @@ class RayPPOTrainer:
 
         # Policy forward. Skipped for losses that optimize against rollout logprobs (see
         # `_skip_policy_forward`), where the resulting logprobs are never read.
-        # With `logprobs_from_rollout`, the rollout logprobs are the old logprobs (bit-equal
-        # engine and trainer), so the policy forward is skipped too.
+        # With `logprobs_from_rollout`, the rollout logprobs are the old logprobs, so the policy forward is
+        # skipped too.
         from_rollout = (
             self.cfg.trainer.algorithm.logprobs_from_rollout
             and training_input.get("rollout_logprobs", None) is not None

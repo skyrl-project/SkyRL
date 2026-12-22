@@ -1270,10 +1270,11 @@ class AlgorithmConfig(BaseConfig):
     ``policy/rollout_train_logprobs_*`` nor the training step's
     ``minibatch_rollout_logprobs_abs_diff_*``). The result is the same as with the forward only when
     the inference engine and the trainer give bit-equal logprobs (for example
-    ``examples/train/qwen4_bit_exact``) and every rollout used the current weights (the synchronous
-    trainer, or the fully async trainer with ``max_staleness_steps=0``). ``None`` (default) means off;
-    the entrypoints of ``examples/train/qwen4_bit_exact`` turn it on in that case. When it is off, the
-    forward runs. ``policy/rollout_train_logprobs_bit_mismatches`` then counts the mismatched tokens, except in
+    ``examples/train/qwen4_bit_exact``) and every rollout used the current weights. In fully async
+    training with ``max_staleness_steps > 0``, the old logprobs come from the older weights that
+    generated the rollout, so the ratio also contains the weight updates since then. ``None`` (default)
+    means off; the entrypoints of ``examples/train/qwen4_bit_exact`` turn it on when every rollout uses
+    the current weights. When it is off, the forward runs. ``policy/rollout_train_logprobs_bit_mismatches`` then counts the mismatched tokens, except in
     fully async training with ``max_staleness_steps > 0``."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.

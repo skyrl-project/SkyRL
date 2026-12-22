@@ -788,11 +788,6 @@ def validate_cfg(cfg: SkyRLTrainConfig):
                 "trainer.algorithm.logprobs_from_rollout requires rollout logprobs "
                 "(generator.sampling_params.logprobs)"
             )
-        if cfg.trainer.fully_async.enabled and cfg.trainer.fully_async.max_staleness_steps > 0:
-            raise ValueError(
-                "trainer.algorithm.logprobs_from_rollout requires rollouts on the current weights: "
-                "set trainer.fully_async.max_staleness_steps=0"
-            )
 
     if cfg.trainer.policy.model.lora.rank > 0:
         # LoRA enabled: generator backend must be vllm, training backend must be fsdp or megatron

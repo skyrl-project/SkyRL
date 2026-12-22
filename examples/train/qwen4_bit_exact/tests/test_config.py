@@ -74,6 +74,7 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
         (None, None, True),
         (None, 0, True),
         (None, 1, False),
+        (True, 1, True),
         (False, None, False),
     ],
 )
