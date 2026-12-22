@@ -22,9 +22,7 @@ import pytest
 import torch
 from loguru import logger
 
-from skyrl.backends.skyrl_train.utils.sample_support import (
-    SAMPLE_SUPPORT_FIELD,
-)
+from skyrl.backends.skyrl_train.fields import GeneratorOutputKey, TrainingField
 from skyrl.train.generators.base import (
     BatchMetadata,
     GeneratorInput,
@@ -1334,7 +1332,7 @@ class SupportFakeGenerator(FakeGenerator):
 
     async def generate(self, input_batch: GeneratorInput) -> GeneratorOutput:
         output = await super().generate(input_batch)
-        output[SAMPLE_SUPPORT_FIELD] = [
+        output[GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT] = [
             csr([[50, 51], [52, -1], [-1, -1]], logprobs=[[-0.5, -1.0], [-0.25, 0.0], [0.0, 0.0]])
             for _ in output["response_ids"]
         ]
@@ -1462,9 +1460,9 @@ async def test_trainer_topk_metrics_ask_the_selected_row_and_drop_the_capture(to
     assert _topk_requests(teacher) == {(1, 0, 10, 20, 4): 2, (1, 0, 10, 21, 4): None}
     np.testing.assert_array_equal(out[TEACHER_LOGPROBS_KEY][0], _ranked_scores([10, 20, 4]))
     # The capture was for the metrics only, so the batch trains without it.
-    assert out.get(SAMPLE_SUPPORT_FIELD) is None
+    assert out.get(GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT) is None
     out, uids = trainer.postprocess_generator_output(out, ["0", "0"])
-    assert trainer.convert_to_training_input(out, uids).get(SAMPLE_SUPPORT_FIELD) is None
+    assert trainer.convert_to_training_input(out, uids).get(TrainingField.ROLLOUT_SAMPLE_SUPPORT) is None
 
 
 @pytest.mark.asyncio
@@ -1534,7 +1532,7 @@ class ShortSupportFakeGenerator(SupportFakeGenerator):
 
     async def generate(self, input_batch: GeneratorInput) -> GeneratorOutput:
         output = await super().generate(input_batch)
-        output[SAMPLE_SUPPORT_FIELD] = output[SAMPLE_SUPPORT_FIELD][:-1]
+        output[GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT] = output[GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT][:-1]
         return output
 
 
@@ -1556,7 +1554,9 @@ class ShortRowsFakeGenerator(SupportFakeGenerator):
 
     async def generate(self, input_batch: GeneratorInput) -> GeneratorOutput:
         output = await super().generate(input_batch)
-        output[SAMPLE_SUPPORT_FIELD] = [support[:2] for support in output[SAMPLE_SUPPORT_FIELD]]
+        output[GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT] = [
+            support[:2] for support in output[GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT]
+        ]
         return output
 
 
@@ -1583,7 +1583,9 @@ async def test_trainer_without_topk_metrics_leaves_a_generators_support_alone(to
 
     assert {_width(request) for request in teacher.calls} == {1}
     assert set(_topk_requests(teacher).values()) == {None}
-    np.testing.assert_array_equal(dense(out[SAMPLE_SUPPORT_FIELD][0]), [[50, 51], [52, -1], [-1, -1]])
+    np.testing.assert_array_equal(
+        dense(out[GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT][0]), [[50, 51], [52, -1], [-1, -1]]
+    )
     assert not any("overlap" in key for key in trainer.all_metrics)
 
 

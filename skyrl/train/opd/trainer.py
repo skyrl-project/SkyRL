@@ -25,10 +25,13 @@ import numpy as np
 import torch
 from tqdm.asyncio import tqdm
 
-from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
-from skyrl.backends.skyrl_train.utils.sample_support import (
-    SAMPLE_SUPPORT_FIELD,
+from skyrl.backends.skyrl_train.fields import (
+    BatchMetadataKey,
+    GeneratorInputKey,
+    GeneratorOutputKey,
+    TrainingField,
 )
+from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
 from skyrl.train.generators.base import GeneratorInput, GeneratorOutput
 from skyrl.train.generators.utils import concatenate_generator_outputs
 from skyrl.train.opd.config import DEFAULT_TEACHER
@@ -91,7 +94,7 @@ class OPDTrainer(RayPPOTrainer):
 
         Eval batches take the base path: one ``generator.generate`` call, no teacher.
         """
-        batch_metadata = input_batch.get("batch_metadata")
+        batch_metadata = input_batch.get(GeneratorInputKey.BATCH_METADATA)
         if batch_metadata is not None and batch_metadata.training_phase != "train":
             return await super().generate_on_input_batch(input_batch)
 
@@ -117,20 +120,20 @@ class OPDTrainer(RayPPOTrainer):
             output: GeneratorOutput = await self.generator.generate(row, **self._generate_kwargs)
             rollout_done = time.monotonic()
             score = await self.teacher_clients[name].compute_logprobs(
-                output["prompt_token_ids"][0],
-                np.asarray(output["response_ids"][0], dtype=np.int32).reshape(-1, 1),
+                output[GeneratorOutputKey.PROMPT_TOKEN_IDS][0],
+                np.asarray(output[GeneratorOutputKey.RESPONSE_IDS][0], dtype=np.int32).reshape(-1, 1),
                 topk=topk_cfg.top_k if measure_topk else 0,
             )
             output[TEACHER_LOGPROBS_KEY] = [score.logprobs[:, 0].tolist()]
             # The row's teacher rides with it to compute_advantages_and_returns, as an index into teacher_names
             # (a tensor cannot hold the name).
             output[TEACHER_INDEX_KEY] = [self.teacher_names.index(name)]
-            supports = output.pop(SAMPLE_SUPPORT_FIELD, None) if topk_cfg.num_rows else None
+            supports = output.pop(GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT, None) if topk_cfg.num_rows else None
             if measure_topk:
                 if supports is None or len(supports) != 1:
                     raise RuntimeError(
-                        f"opd.topk_metrics needs one {SAMPLE_SUPPORT_FIELD!r} entry per trajectory from "
-                        f"the generator, got {'none' if supports is None else len(supports)}"
+                        f"opd.topk_metrics needs one '{GeneratorOutputKey.ROLLOUT_SAMPLE_SUPPORT}' entry per trajectory "
+                        f"from the generator, got {'none' if supports is None else len(supports)}"
                     )
                 topk_row_stats[name].append(row_topk_stats(supports[0], score, output["loss_masks"][0]))
             rollout_done_times.append(rollout_done)
@@ -171,7 +174,9 @@ class OPDTrainer(RayPPOTrainer):
             self.all_metrics["opd/truncation_rate"] = truncation_rate(generator_output["stop_reasons"])
         # Pure OPD: advantage is from the teacher alone. Rewards are set to 0.
         if not self.cfg.trainer.algorithm.opd.use_task_reward:
-            generator_output["rewards"] = [[0.0] * len(reward) for reward in generator_output["rewards"]]
+            generator_output[GeneratorOutputKey.REWARDS] = [
+                [0.0] * len(reward) for reward in generator_output[GeneratorOutputKey.REWARDS]
+            ]
         return generator_output, uids
 
     def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
@@ -194,8 +199,10 @@ class OPDTrainer(RayPPOTrainer):
                 "OPDTrainer.postprocess_generator_output"
             )
         batch = super().convert_to_training_input(generator_output, uids)
-        pad_size = batch.metadata.get("pad_size", 0)
-        batch[TEACHER_LOGPROBS_KEY] = pad_teacher_logprobs(teacher_logprobs, batch["response_mask"], pad_size)
+        pad_size = batch.metadata.get(BatchMetadataKey.PAD_SIZE, 0)
+        batch[TEACHER_LOGPROBS_KEY] = pad_teacher_logprobs(
+            teacher_logprobs, batch[TrainingField.RESPONSE_MASK], pad_size
+        )
         # Padding rows have an all-zero loss mask, so informativeness never counts their flag.
         batch[ROLLOUT_CORRECT_KEY] = torch.tensor(correct + [False] * pad_size)
         batch[TEACHER_INDEX_KEY] = torch.tensor(list(teacher_index) + [-1] * pad_size, dtype=torch.long)
@@ -208,22 +215,22 @@ class OPDTrainer(RayPPOTrainer):
         teacher_logprobs: torch.Tensor = data.pop(TEACHER_LOGPROBS_KEY)
         correct: torch.Tensor = data.pop(ROLLOUT_CORRECT_KEY)
         teacher_index: torch.Tensor = data.pop(TEACHER_INDEX_KEY)
-        action_log_probs = data["action_log_probs"]
+        action_log_probs = data[TrainingField.ACTION_LOG_PROBS]
         if action_log_probs is None:
             raise RuntimeError(
                 "action_log_probs is None: the policy forward pass was skipped, but the OPD term needs the "
                 "old-policy logprobs (see validate_opd_cfg)"
             )
         advantages, metrics = apply_opd_to_advantages(
-            advantages=data["advantages"],
+            advantages=data[TrainingField.ADVANTAGES],
             action_log_probs=action_log_probs,
             teacher_logprobs=teacher_logprobs.to(action_log_probs.device),
-            loss_mask=data["loss_mask"],
+            loss_mask=data[TrainingField.LOSS_MASK],
             opd=self.cfg.trainer.algorithm.opd,
             teacher_index=teacher_index,
             teacher_names=self.teacher_names,
             correct=correct,
         )
-        data["advantages"] = advantages
+        data[TrainingField.ADVANTAGES] = advantages
         self.all_metrics.update(metrics)
         return data

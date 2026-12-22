@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from skyrl.backends.skyrl_train.fields import GeneratorInputKey
 from skyrl.train.generators.base import GeneratorInput
 from skyrl.train.opd.config import DEFAULT_TEACHER
 from skyrl.train.opd.metrics import term_metrics
@@ -34,14 +35,14 @@ def split_generator_input(input_batch: GeneratorInput) -> List[GeneratorInput]:
 
     return [
         {
-            "prompts": row("prompts", index),
-            "env_classes": row("env_classes", index),
-            "env_extras": row("env_extras", index),
-            "sampling_params": input_batch.get("sampling_params"),
-            "trajectory_ids": row("trajectory_ids", index),
-            "batch_metadata": input_batch.get("batch_metadata"),
+            GeneratorInputKey.PROMPTS: row(GeneratorInputKey.PROMPTS, index),
+            GeneratorInputKey.ENV_CLASSES: row(GeneratorInputKey.ENV_CLASSES, index),
+            GeneratorInputKey.ENV_EXTRAS: row(GeneratorInputKey.ENV_EXTRAS, index),
+            GeneratorInputKey.SAMPLING_PARAMS: input_batch.get(GeneratorInputKey.SAMPLING_PARAMS),
+            GeneratorInputKey.TRAJECTORY_IDS: row(GeneratorInputKey.TRAJECTORY_IDS, index),
+            GeneratorInputKey.BATCH_METADATA: input_batch.get(GeneratorInputKey.BATCH_METADATA),
         }
-        for index in range(len(input_batch["prompts"]))
+        for index in range(len(input_batch[GeneratorInputKey.PROMPTS]))
     ]
 
 
