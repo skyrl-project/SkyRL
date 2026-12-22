@@ -81,12 +81,12 @@ def test_old_logprobs_come_from_the_rollout_when_it_used_the_current_weights(mon
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     cfg = _bit_exact_cfg()
     cfg.generator.sampling_params.logprobs = 1
-    cfg.trainer.algorithm.old_logprobs_from_rollout = user
+    cfg.trainer.algorithm.logprobs_from_rollout = user
     if staleness is not None:
         cfg.trainer.fully_async.enabled = True
         cfg.trainer.fully_async.max_staleness_steps = staleness
     apply_bit_exact_cfg(cfg)
-    assert cfg.trainer.algorithm.old_logprobs_from_rollout is expected
+    assert cfg.trainer.algorithm.logprobs_from_rollout is expected
 
 
 def test_only_the_policy_workers_import_the_bit_exact_model(monkeypatch):

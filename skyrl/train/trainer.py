@@ -1443,15 +1443,15 @@ class RayPPOTrainer:
 
         # Policy forward. Skipped for losses that optimize against rollout logprobs (see
         # `_skip_policy_forward`), where the resulting logprobs are never read.
-        # With `old_logprobs_from_rollout`, the rollout logprobs are the old logprobs (bit-equal
+        # With `logprobs_from_rollout`, the rollout logprobs are the old logprobs (bit-equal
         # engine and trainer), so the policy forward is skipped too.
-        old_from_rollout = (
-            self.cfg.trainer.algorithm.old_logprobs_from_rollout
+        from_rollout = (
+            self.cfg.trainer.algorithm.logprobs_from_rollout
             and training_input.get("rollout_logprobs", None) is not None
         )
         if self._skip_policy_forward(training_input):
             action_log_probs = None
-        elif old_from_rollout:
+        elif from_rollout:
             action_log_probs = training_input["rollout_logprobs"].clone()
         else:
             action_log_probs = self._execute_forward_pass(
@@ -1477,7 +1477,7 @@ class RayPPOTrainer:
         if (
             training_input.get("rollout_logprobs", None) is not None
             and action_log_probs is not None
-            and not old_from_rollout
+            and not from_rollout
         ):
             # Abs diff between rollout and forward-pass logprobs, over response tokens. When the
             # forward pass is skipped, the worker's `minibatch_rollout_logprobs_abs_diff_*` is used.

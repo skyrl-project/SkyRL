@@ -1063,7 +1063,7 @@ class MegatronModelWrapper:
                 compute_minibatch_rollout_logprob_diff_metrics(
                     action_log_probs,
                     # No rollout-vs-train comparison when the rollout logprobs are taken as exact.
-                    None if self.cfg.algorithm.old_logprobs_from_rollout else rollout_action_logprobs,
+                    None if self.cfg.algorithm.logprobs_from_rollout else rollout_action_logprobs,
                     loss_mask,
                 )
             )

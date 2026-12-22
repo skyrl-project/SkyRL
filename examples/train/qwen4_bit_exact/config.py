@@ -14,22 +14,22 @@ MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
     """Check ``cfg``, fill in the values that follow from it, and set the environment that the workers inherit."""
     _validate_and_fill(cfg)
-    _default_old_logprobs_from_rollout(cfg)
+    _default_logprobs_from_rollout(cfg)
     plugins = vllm_plugins_without_invariant_kernel()
     if plugins is not None and not os.environ.get("VLLM_PLUGINS"):
         logger.info(f"Invariant-kernel is installed: loading only these vLLM plugins in the engines: {plugins}")
         os.environ["VLLM_PLUGINS"] = plugins
 
 
-def _default_old_logprobs_from_rollout(cfg: SkyRLTrainConfig) -> None:
+def _default_logprobs_from_rollout(cfg: SkyRLTrainConfig) -> None:
     """Trust the rollout logprobs unless the user chose: no recompute before training, no mismatch metrics.
 
     Rollouts on older weights cannot match the trainer, so a fully async run with staleness keeps the recompute.
     """
     algorithm, fully_async = cfg.trainer.algorithm, cfg.trainer.fully_async
-    if algorithm.old_logprobs_from_rollout is None:
+    if algorithm.logprobs_from_rollout is None:
         on_current_weights = not (fully_async.enabled and fully_async.max_staleness_steps > 0)
-        algorithm.old_logprobs_from_rollout = on_current_weights and cfg.generator.sampling_params.logprobs is not None
+        algorithm.logprobs_from_rollout = on_current_weights and cfg.generator.sampling_params.logprobs is not None
 
 
 def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:

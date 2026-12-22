@@ -1263,9 +1263,10 @@ class AlgorithmConfig(BaseConfig):
     use_kl_in_reward: bool = False
     """Apply KL penalty to rewards, as ``rewards - kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_loss``."""
-    old_logprobs_from_rollout: Optional[bool] = None
-    """Trust the rollout logprobs: use them as the old-policy logprobs, skip the policy forward pass
-    that recomputes them before training, and compute no rollout-vs-trainer logprob metrics (neither
+    logprobs_from_rollout: Optional[bool] = None
+    """Trust the rollout logprobs: the loss compares the policy with them (they are the ``old`` logprobs of
+    the PPO ratio). The trainer skips the policy forward pass that recomputes them before training, and
+    computes no rollout-vs-trainer logprob metrics (neither
     ``policy/rollout_train_logprobs_*`` nor the training step's
     ``minibatch_rollout_logprobs_abs_diff_*``). The result is the same as with the forward only when
     the inference engine and the trainer give bit-equal logprobs (for example
