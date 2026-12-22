@@ -196,7 +196,7 @@ def _http_error(status):
     ids=["first_try", "retry_after_500", "gives_up", "no_retry_after_404"],
 )
 async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkeypatch, failures, attempts, loads):
-    monkeypatch.setattr(remote_inference_client, "_LORA_LOAD_RETRY_SECONDS", 0)
+    monkeypatch.setattr(remote_inference_client, "_COMPLETIONS_RETRY_SECONDS", 0)
     client = RemoteInferenceClient(
         proxy_url="https://service.example",
         server_urls=["https://service.example"],
@@ -228,6 +228,31 @@ async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkey
     for body in bodies:
         assert body["max_tokens"] == 1
         assert body["provider"]["options"]["anyscale"]["lora"] == "s3://bucket/run/v2"
+
+
+@pytest.mark.asyncio
+async def test_rollout_request_survives_one_failed_adapter_load_and_logs_the_request_id(monkeypatch, caplog):
+    monkeypatch.setattr(remote_inference_client, "_COMPLETIONS_RETRY_SECONDS", 0)
+    client = RemoteGenerateClient(
+        proxy_url="https://service.example", generate_api="completions", lora_uri_field=LORA_FIELD
+    )
+    bodies = []
+
+    async def fake_post(url, json, headers=None, **kwargs):
+        bodies.append(json)
+        if len(bodies) == 1:
+            raise InferenceServerHTTPError("POST", url, 500, "load failed", [("X-Request-ID", "req-1")])
+        return _completion([5], [-0.1])
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    monkeypatch.setattr(remote_inference_client.logger, "propagate", True)
+    with caplog.at_level("WARNING", logger=remote_inference_client.logger.name):
+        result = await client.generate(
+            prompt_token_ids=[1], sampling_params={"logprobs": 0}, session_id=None, model="m", lora_uri="s3://x/v1"
+        )
+    assert result.response_ids == [5]
+    assert len(bodies) == 2 and bodies[0] == bodies[1]
+    assert "request_id=req-1" in caplog.text
 
 
 def _dispatch_stub(sync_mode="uri", weight_version=0):

@@ -98,9 +98,9 @@ from skyrl.train.utils import deadline
 
 _DATA_PLANE_RETRIES = 30
 
-# Attempts to load a newly published adapter on an external service, and the wait between them.
-_LORA_LOAD_ATTEMPTS = 3
-_LORA_LOAD_RETRY_SECONDS = 5
+# Attempts for a /v1/completions request that an external service answers with a 5xx, and the wait between them.
+_COMPLETIONS_ATTEMPTS = 3
+_COMPLETIONS_RETRY_SECONDS = 5
 
 SKYRL_LORA_ADAPTER_NAME = "skyrl-lora"
 """Default LoRA adapter name used for single-LoRA training inside SkyRL."""
@@ -535,6 +535,28 @@ class RemoteGenerateClient:
             sample_support=sample_support,
         )
 
+    async def _post_completions(self, payload: Dict[str, Any], headers: Dict[str, str]) -> Any:
+        """POST to ``/v1/completions``; retry a 5xx up to ``_COMPLETIONS_ATTEMPTS`` attempts.
+
+        An external service can fail a single request, for example when a replica cannot load the adapter at
+        that moment. Without a retry, one such response ends the training run. Each failure is logged with the
+        service's request id. A 4xx is not retried: the request or the adapter is invalid.
+        """
+        for attempt in range(1, _COMPLETIONS_ATTEMPTS + 1):
+            try:
+                return await self._post(f"{self.proxy_url}/v1/completions", json=payload, headers=headers)
+            except InferenceServerHTTPError as exc:
+                if exc.status < 500:
+                    raise
+                request_id = (exc.headers or {}).get("X-Request-ID")
+                logger.warning(
+                    f"/v1/completions failed (attempt {attempt}/{_COMPLETIONS_ATTEMPTS}): status={exc.status} "
+                    f"request_id={request_id} message={exc.message!r}"
+                )
+                if attempt == _COMPLETIONS_ATTEMPTS:
+                    raise
+            await asyncio.sleep(_COMPLETIONS_RETRY_SECONDS)
+
     async def _generate_completions(
         self,
         *,
@@ -576,7 +598,7 @@ class RemoteGenerateClient:
         headers = {}
         if session_id:
             headers["X-Session-ID"] = str(session_id)
-        response = await self._post(f"{self.proxy_url}/v1/completions", json=payload, headers=headers)
+        response = await self._post_completions(payload, headers)
         choice = response["choices"][0]
         logprobs = choice.get("logprobs")
         token_ids = choice.get("token_ids")
@@ -751,26 +773,17 @@ class RemoteInferenceClient(InferenceEngineInterface):
         """Make the service load the adapter at ``uri`` with one request, then :meth:`set_lora_uri`.
 
         A service that loads adapters on demand can fail when many requests name a new adapter at once. One
-        request that finishes before the others makes the adapter resident first. A 5xx response is retried
-        up to ``_LORA_LOAD_ATTEMPTS`` attempts; a 4xx response means that the adapter is invalid or missing.
+        request that finishes before the others makes the adapter resident first.
         """
         if not self.lora_uri_field:
             raise ValueError("load_and_set_lora_uri requires lora_uri_field")
-        for attempt in range(1, _LORA_LOAD_ATTEMPTS + 1):
-            try:
-                await self._get_generate_client().generate(
-                    prompt_token_ids=[1],
-                    sampling_params={"max_tokens": 1},
-                    session_id=None,
-                    model=self.model_name,
-                    lora_uri=uri,
-                )
-                break
-            except InferenceServerHTTPError as exc:
-                if exc.status < 500 or attempt == _LORA_LOAD_ATTEMPTS:
-                    raise
-                logger.warning(f"Loading the adapter {uri} failed ({attempt}/{_LORA_LOAD_ATTEMPTS}): {exc}")
-                await asyncio.sleep(_LORA_LOAD_RETRY_SECONDS)
+        await self._get_generate_client().generate(
+            prompt_token_ids=[1],
+            sampling_params={"max_tokens": 1},
+            session_id=None,
+            model=self.model_name,
+            lora_uri=uri,
+        )
         self.set_lora_uri(uri)
 
     def __post_init__(self):
