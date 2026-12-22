@@ -2,11 +2,14 @@
 uv run --extra dev --isolated pytest tests/train/generators/test_skyrl_gym_generator.py
 """
 
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
+from tokenizers import Tokenizer, models
+from transformers import LlamaConfig, PreTrainedTokenizerFast
 
 from skyrl.backends.skyrl_train.utils.sample_support import (
     SAMPLE_SUPPORT_DTYPE,
@@ -27,6 +30,7 @@ from skyrl.train.generators.skyrl_gym_generator import (
     TurnOutput,
 )
 from skyrl.train.generators.utils import build_vllm_cache_salt
+from skyrl.utils.tok import get_tokenizer
 from skyrl_gym.envs.base_text_env import BaseTextEnv, BaseTextEnvStepOutput
 from tests.backends.skyrl_train.sample_support_helpers import csr, dense
 
@@ -52,6 +56,32 @@ def test_turn_output_masks_uncaptured_suffix():
         np.array([[10, 100], [11, 101], [-1, -1], [-1, -1], [-1, -1]], dtype=np.int32),
     )
     assert output.get_turn_loss_mask() == [1, 1, 0, 0, 0]
+
+
+def test_update_chat_history_without_tokenizer_eos(tmp_path):
+    # The model's stop token is only in its config, so the tokenizer has no EOS token.
+    vocab = {"a": 0, "b": 1, "<eos>": 2, "<end_turn>": 3}
+    PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="a"))).save_pretrained(
+        tmp_path
+    )
+    LlamaConfig(vocab_size=4, eos_token_id=3).save_pretrained(tmp_path)
+    tokenizer = get_tokenizer(str(tmp_path))
+    assert tokenizer.eos_token is None
+
+    generator = SimpleNamespace(tokenizer=tokenizer)
+    history = SkyRLGymGenerator._update_chat_history(generator, [], "a b", [])
+    assert history == [{"role": "assistant", "content": "a b"}]
+
+
+def test_appending_eos_without_tokenizer_eos_raises():
+    vocab = {"a": 0, "b": 1, "<eos>": 2, "<end_turn>": 3}
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="a")))
+    generator = SimpleNamespace(tokenizer=tokenizer)
+    with pytest.raises(ValueError, match="defines no EOS token.*or set generator.some_flag=false"):
+        SkyRLGymGenerator._eos_token_id_to_append(generator, "set generator.some_flag=false")
+
+    tokenizer.eos_token = "<eos>"
+    assert SkyRLGymGenerator._eos_token_id_to_append(generator, "set generator.some_flag=false") == 2
 
 
 # TODO (erictang000): clean up the mocking for tests in this file

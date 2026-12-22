@@ -111,7 +111,7 @@ def test_build_new_inference_client_impl_launches_with_the_role_inputs(monkeypat
     )
     calls = []
 
-    def fake_create(ie_cfg_arg, cli_args, log_path, placement_group, start_port):
+    def fake_create(ie_cfg_arg, cli_args, log_path, placement_group, start_port, on_servers_launched):
         calls.append((ie_cfg_arg, cli_args, log_path, placement_group, start_port))
         return canned
 
@@ -176,8 +176,48 @@ def test_build_new_inference_client_launched_and_external_clients_get_the_same_p
         "model_name",
         "enable_return_routed_experts",
         "enable_return_sample_support_set",
+        "candidate_top_k",
         "enable_return_sample_support_logprobs",
         "uses_lora_weight_sync",
         "data_parallel_size",
     ):
         assert getattr(launched, name) == getattr(external, name), name
+
+
+def test_launch_hook_runs_after_all_start_rpcs_before_readiness(launcher_doubles, monkeypatch):
+    events = []
+
+    def start(group, *, blocking):
+        assert not blocking
+        events.append(f"launch {group.index}")
+        return [group.index]
+
+    monkeypatch.setattr(FakeServerGroup, "start", start)
+    monkeypatch.setattr(inference_setup.ray, "get", lambda refs: events.append(("wait", refs)))
+    create_inference_servers(
+        InferenceEngineConfig(num_engines=2),
+        Namespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        log_path="/tmp/logs",
+        on_servers_launched=lambda: events.append("launch training"),
+    )
+    assert events == ["launch 0", "launch 1", "launch training", ("wait", [0, 1])]
+
+
+def test_build_new_inference_client_passes_the_candidate_width(monkeypatch):
+    cfg = SkyRLTrainConfig()
+    ie_cfg = cfg.generator.inference_engine
+    ie_cfg.enable_return_sample_support_set = True
+    ie_cfg.candidate_top_k = 16
+    canned = InferenceServerSetup(proxy_url="http://router:7000", server_urls=["http://s0:8000"])
+    monkeypatch.setattr(inference_setup, "build_vllm_cli_args", lambda _cfg: "cli-args")
+    monkeypatch.setattr(inference_setup, "create_inference_servers", lambda *_args, **_kwargs: canned)
+
+    client, _ = build_new_inference_client(cfg, tokenizer=None)
+
+    assert client.candidate_top_k == 16
+    # The width does not imply member logprobs; their own flag or score centering does.
+    assert client.enable_return_sample_support_logprobs is False
+
+    ie_cfg.enable_return_sample_support_logprobs = True
+    client, _ = build_new_inference_client(cfg, tokenizer=None)
+    assert client.enable_return_sample_support_logprobs is True
