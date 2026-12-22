@@ -525,8 +525,11 @@ class SkyRLGymGenerator(GeneratorInterface):
                     and self.generator_cfg.append_eos_token_after_stop_str_in_multi_turn
                     and self.use_conversation_multi_turn
                 ):
-                    if output.endswith(tuple(stop_strs)) and output_ids[-1] != self.tokenizer.eos_token_id:
-                        output_ids.append(self.tokenizer.eos_token_id)
+                    eos_token_id = self._eos_token_id_to_append(
+                        "set generator.append_eos_token_after_stop_str_in_multi_turn=false"
+                    )
+                    if output.endswith(tuple(stop_strs)) and output_ids[-1] != eos_token_id:
+                        output_ids.append(eos_token_id)
                         # dummy logprobs for EOS token id. It will be loss masked with 0 in TurnOutput.get_turn_loss_mask
                         if response_logprobs is not None:
                             response_logprobs.append(0.0)
@@ -672,8 +675,9 @@ class SkyRLGymGenerator(GeneratorInterface):
             appended_eos_token = False
             if not self.use_conversation_multi_turn:
                 assert response_ids is not None and loss_mask is not None
-                if stop_reason != "length" and response_ids and response_ids[-1] != self.tokenizer.eos_token_id:
-                    response_ids.append(self.tokenizer.eos_token_id)
+                eos_token_id = self._eos_token_id_to_append("set generator.use_conversation_multi_turn=true")
+                if stop_reason != "length" and response_ids and response_ids[-1] != eos_token_id:
+                    response_ids.append(eos_token_id)
                     loss_mask.append(1)
                     if rollout_logprobs is not None:
                         rollout_logprobs.append(0.0)
@@ -805,6 +809,19 @@ class SkyRLGymGenerator(GeneratorInterface):
                     obs_ids_to_add.extend(obs_tokens)
         return obs_ids_to_add
 
+    def _eos_token_id_to_append(self, alternative: str) -> int:
+        """Returns the tokenizer's EOS token id for a code path that appends it to a response.
+
+        Raises if the tokenizer defines no EOS token (for example, when the model's stop token is only in
+        its config). ``alternative`` names the config change that turns the code path off."""
+        eos_token_id = self.tokenizer.eos_token_id
+        if eos_token_id is None:
+            raise ValueError(
+                "The tokenizer defines no EOS token, so the generator cannot append an EOS token id to a response. "
+                f"Set `eos_token` in the model's tokenizer_config.json, or {alternative}."
+            )
+        return eos_token_id
+
     def _update_chat_history(
         self,
         chat_history: ConversationType,
@@ -823,9 +840,11 @@ class SkyRLGymGenerator(GeneratorInterface):
             ConversationType: Updated chat history with assistant response and observations appended.
                 The EOS token is removed from output if present, as it will be reapplied by the chat template.
         """
-        # remove eos token from end of output if it exists, since it will be reapplied by the chat template
-        if output.endswith(self.tokenizer.eos_token):
-            output = output[: -len(self.tokenizer.eos_token)]
+        # remove eos token from end of output if it exists, since it will be reapplied by the chat template.
+        # A tokenizer may define no EOS token when the model's stop token is only in its config.
+        eos_token = self.tokenizer.eos_token
+        if eos_token and output.endswith(eos_token):
+            output = output[: -len(eos_token)]
 
         # Add assistant response to chat history
         chat_history += [{"role": "assistant", "content": output}]
