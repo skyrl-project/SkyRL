@@ -229,6 +229,7 @@
             - skyrl.train.config.sft_config.SFTPlacementConfig
             - skyrl.train.config.sft_config.SFTConfig
             - skyrl.train.config.sft_config.TrainOnWhat
+            - skyrl.train.config.sft_config.DatasetWeightUnit
         - heading: Config Bridge
           description: ""
           objects:

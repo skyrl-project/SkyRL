@@ -676,17 +676,22 @@ class WorkerDispatch:
             "save_memory_snapshot",
         )
 
-    def save_checkpoint(self, model: str, ckpt_dir: str, tokenizer=None, model_id: Optional[str] = None) -> None:
-        """Save checkpoint for model."""
+    def save_checkpoint(self, model: str, ckpt_dir: str, tokenizer=None, model_id: Optional[str] = None) -> bool:
+        """Save checkpoint for model.
+
+        Returns ``True`` if the checkpoint is complete when this returns. Returns ``False`` if part
+        of the write continues in the background.
+        """
         self._ensure_on_gpu(model, need_optimizer=True, need_model=True)
         self.ensure_active_adapter(model, model_id)
 
-        deadline.ray_get(
+        complete = deadline.ray_get(
             self._actor_groups[model].async_run_ray_method(
                 "pass_through", "save_checkpoint", ckpt_dir=ckpt_dir, tokenizer=tokenizer
             ),
             "save_checkpoint",
         )
+        return all(complete)
 
     def finalize_pending_saves(self, model: str) -> None:
         """Block until any in-flight async checkpoint write for ``model`` completes."""
