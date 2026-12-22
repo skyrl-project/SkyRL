@@ -71,23 +71,23 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
 @pytest.mark.parametrize(
     "user, staleness, expected",
     [
-        (None, None, True),
-        (None, 0, True),
-        (None, 1, False),
-        (True, 1, True),
-        (False, None, False),
+        (None, None, False),
+        (None, 0, False),
+        (None, 1, True),
+        (False, 1, False),
+        (True, None, True),
     ],
 )
-def test_old_logprobs_come_from_the_rollout_when_it_used_the_current_weights(monkeypatch, user, staleness, expected):
+def test_the_check_is_off_by_default_when_the_rollouts_use_the_current_weights(monkeypatch, user, staleness, expected):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     cfg = _bit_exact_cfg()
     cfg.generator.sampling_params.logprobs = 1
-    cfg.trainer.algorithm.logprobs_from_rollout = user
+    cfg.trainer.algorithm.check_logprobs_mismatch = user
     if staleness is not None:
         cfg.trainer.fully_async.enabled = True
         cfg.trainer.fully_async.max_staleness_steps = staleness
     apply_bit_exact_cfg(cfg)
-    assert cfg.trainer.algorithm.logprobs_from_rollout is expected
+    assert cfg.trainer.algorithm.check_logprobs_mismatch is expected
 
 
 def test_only_the_policy_workers_import_the_bit_exact_model(monkeypatch):

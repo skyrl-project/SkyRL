@@ -198,14 +198,14 @@ class _Batch(dict):
         return {k: self[k] for k in keys}
 
 
-def _forward_trainer(logprobs_from_rollout):
+def _forward_trainer(check_logprobs_mismatch):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     algorithm = AlgorithmConfig(
         policy_loss_type="dual_clip",
         off_policy_correction=OffPolicyCorrectionConfig(tis_ratio_type="token"),
-        logprobs_from_rollout=logprobs_from_rollout,
+        check_logprobs_mismatch=check_logprobs_mismatch,
     )
     trainer = SimpleNamespace(
         cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)),
@@ -225,10 +225,10 @@ def _forward_trainer(logprobs_from_rollout):
     return trainer, batch
 
 
-def test_logprobs_from_rollout_skips_the_policy_forward():
+def test_no_mismatch_check_uses_the_rollout_logprobs_and_skips_the_policy_forward():
     from skyrl.train.trainer import RayPPOTrainer
 
-    trainer, batch = _forward_trainer(logprobs_from_rollout=True)
+    trainer, batch = _forward_trainer(check_logprobs_mismatch=False)
     out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
     trainer._execute_forward_pass.assert_not_called()
     assert torch.equal(out["action_log_probs"], batch["rollout_logprobs"])
@@ -237,10 +237,11 @@ def test_logprobs_from_rollout_skips_the_policy_forward():
     assert not any(k.startswith("policy/rollout_train_logprobs") for k in trainer.all_metrics)
 
 
-def test_without_logprobs_from_rollout_the_policy_forward_runs():
+@pytest.mark.parametrize("check", [None, True])
+def test_the_policy_forward_runs_unless_the_check_is_off(check):
     from skyrl.train.trainer import RayPPOTrainer
 
-    trainer, batch = _forward_trainer(logprobs_from_rollout=False)
+    trainer, batch = _forward_trainer(check_logprobs_mismatch=check)
     out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
     trainer._execute_forward_pass.assert_called_once()
     assert torch.equal(out["action_log_probs"], torch.full((2, 3), -0.25))

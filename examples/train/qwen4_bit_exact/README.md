@@ -28,7 +28,7 @@ MODEL_PATH=/path/to/Qwen4-35B-A3B-4layer bash examples/train/qwen4_bit_exact/run
 ## Check the result
 
 By default the trainer trusts the rollout logprobs and does not compute its own before training. Set
-`trainer.algorithm.logprobs_from_rollout=false` to compare them. `policy/rollout_train_logprobs_bit_mismatches` then
+`trainer.algorithm.check_logprobs_mismatch=true` to compare them. `policy/rollout_train_logprobs_bit_mismatches` then
 counts the tokens whose FP32 logprobs differ, and it must be 0. `RESULTS.md` has the measured results.
 
 In fully async training with `trainer.fully_async.max_staleness_steps` above 0, the count is not 0: rollouts use older
