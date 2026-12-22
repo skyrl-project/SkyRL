@@ -1269,7 +1269,8 @@ class AlgorithmConfig(BaseConfig):
     ``examples/train/qwen4_bit_exact``) and every rollout used the current weights (the synchronous
     trainer, or the fully async trainer with ``max_staleness_steps=0``). ``None`` (default) means off;
     the entrypoints of ``examples/train/qwen4_bit_exact`` turn it on in that case. When it is off, the
-    forward runs and ``policy/rollout_train_logprobs_bit_mismatches`` counts the mismatched tokens."""
+    forward runs. ``policy/rollout_train_logprobs_bit_mismatches`` then counts the mismatched tokens, except in
+    fully async training with ``max_staleness_steps > 0``."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_in_reward``."""
