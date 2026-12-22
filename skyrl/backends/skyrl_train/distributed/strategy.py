@@ -11,6 +11,7 @@ from loguru import logger
 from torch import distributed as dist
 from transformers import GenerationConfig, PretrainedConfig, PreTrainedTokenizer
 
+from skyrl.backends.skyrl_train.utils.device import device_module, device_type
 from skyrl.backends.skyrl_train.utils.io import io
 from skyrl.utils.tok import check_is_vlm, get_processor
 
@@ -40,8 +41,13 @@ class DistributedStrategy(ABC):
         pass
 
     @abstractmethod
-    def save_checkpoint(self, model, ckpt_dir, node_local_rank, optimizer, scheduler, tokenizer):
-        """Save checkpoint"""
+    def save_checkpoint(self, model, ckpt_dir, node_local_rank, optimizer, scheduler, tokenizer) -> bool:
+        """Save checkpoint.
+
+        Returns ``True`` if the checkpoint is complete when this returns. Returns ``False`` if part
+        of the write continues in the background: the checkpoint is not complete (and must not be
+        loaded or marked as latest) until ``finalize_pending_saves`` returns.
+        """
         pass
 
     @abstractmethod
@@ -102,7 +108,7 @@ class DistributedStrategy(ABC):
             is_cpu_tensor = data.device.type == "cpu"
 
             if is_cpu_tensor:
-                data = data.to(torch.cuda.current_device())
+                data = data.to(device_module().current_device())
             if op == "mean":
                 group_size = dist.get_world_size(group) if group is not None else self.world_size
                 data /= group_size
@@ -129,8 +135,8 @@ class DistributedStrategy(ABC):
                 data = torch.Tensor([data])
             is_cpu_tensor = data.device.type == "cpu"
 
-            ret = [torch.zeros_like(data).to(torch.cuda.current_device()) for _ in range(self.world_size)]
-            dist.all_gather(ret, data.to(torch.cuda.current_device()))
+            ret = [torch.zeros_like(data).to(device_module().current_device()) for _ in range(self.world_size)]
+            dist.all_gather(ret, data.to(device_module().current_device()))
             return torch.cat(ret).cpu() if is_cpu_tensor else torch.cat(ret)
 
     def save_hf_configs(self, model_config: PretrainedConfig, hf_dir: str, tokenizer: PreTrainedTokenizer = None):
@@ -182,9 +188,9 @@ class DistributedStrategy(ABC):
             "random": random.getstate(),
         }
 
-        # Only save CUDA RNG state if CUDA is available and being used
-        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            rng_state["cuda"] = torch.cuda.get_rng_state()
+        # Only save the accelerator RNG state if an accelerator is available and being used
+        if device_module().is_available() and device_module().device_count() > 0:
+            rng_state[device_type()] = device_module().get_rng_state()
 
         return rng_state
 
@@ -195,6 +201,6 @@ class DistributedStrategy(ABC):
         np.random.set_state(rng_state["numpy"])
         random.setstate(rng_state["random"])
 
-        # Only restore CUDA RNG state if it was saved and CUDA is available
-        if "cuda" in rng_state and torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            torch.cuda.set_rng_state(rng_state["cuda"])
+        # Only restore the accelerator RNG state if it was saved and the accelerator is available
+        if device_type() in rng_state and device_module().is_available() and device_module().device_count() > 0:
+            device_module().set_rng_state(rng_state[device_type()])

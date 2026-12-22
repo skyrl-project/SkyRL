@@ -10,6 +10,7 @@ from skyrl.backends.skyrl_train.training_batch import (
     SUB_SEQ_LENGTHS,
     TrainingInputBatch,
 )
+from skyrl.backends.skyrl_train.utils.device import device_module, device_type
 
 
 @dataclass(frozen=True)
@@ -57,8 +58,11 @@ class MinibatchLossNormalization:
         )
         shortest = torch.tensor([min(segment_lengths, default=math.inf)], dtype=torch.float64)
         if dp_group is not None and dist.is_initialized():
-            on_cuda = dist.get_backend(dp_group) == dist.Backend.NCCL
-            device = torch.device("cuda", torch.cuda.current_device()) if on_cuda else torch.device("cpu")
+            accelerator = device_type()
+            on_accelerator = dist.get_backend(dp_group) == dist.get_default_backend_for_device(accelerator)
+            device = (
+                torch.device(accelerator, device_module().current_device()) if on_accelerator else torch.device("cpu")
+            )
             counts, shortest = counts.to(device), shortest.to(device)
             dist.all_reduce(counts, group=dp_group)
             dist.all_reduce(shortest, op=dist.ReduceOp.MIN, group=dp_group)
