@@ -484,10 +484,14 @@ class WorkerDispatch:
             self._actor_groups[model].actor_infos, statuses, sample_order=getattr(chunk_refs, "sample_order", None)
         )
 
-    def optim_step(self, model: str, model_id: Optional[str] = None) -> Optional[float]:
+    def optim_step(
+        self, model: str, model_id: Optional[str] = None, grad_scale: Optional[float] = None
+    ) -> Optional[float]:
         """Run optimizer step. For single-tenant training, the model should already be on GPU from forward_backward.
 
         For multi-tenant LoRA training, ``model_id`` is used to ensure the correct adapter is used.
+
+        ``grad_scale`` multiplies the accumulated policy gradients before the step.
 
         The residency check is not redundant with forward_backward's: under
         multi-tenancy another tenant's request can offload the optimizer
@@ -495,7 +499,8 @@ class WorkerDispatch:
         """
         self._ensure_on_gpu(model, need_optimizer=True, need_model=True)
         self.ensure_active_adapter(model, model_id)
-        refs = self._actor_groups[model].async_run_ray_method("pass_through", "optim_step")
+        kwargs = {} if grad_scale is None else {"grad_scale": grad_scale}
+        refs = self._actor_groups[model].async_run_ray_method("pass_through", "optim_step", **kwargs)
         grad_norms = deadline.ray_get(refs, "optim_step")
 
         self._save_memory_snapshot(model, "optim_step")

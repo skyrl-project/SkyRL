@@ -34,6 +34,10 @@ counts the tokens whose FP32 logprobs differ, and it must be 0. `RESULTS.md` has
 In fully async training with `trainer.fully_async.max_staleness_steps` above 0, the count is not 0: rollouts use older
 weights than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0`.
 
+With `max_staleness_steps=0` the trainer waits for the slowest rollout of each step. Set
+`trainer.fully_async.early_backward_min_groups` to train on the finished rollouts meanwhile. The weights change only at
+the end of the step, so the count stays 0.
+
 ## How it works
 
 | File | Content |

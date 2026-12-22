@@ -15,7 +15,8 @@ A subclass changes how generation and training share the GPUs through these hook
 - `_generation_buffer_maxsize`: the largest number of finished groups the buffer holds.
 - `_build_admission_controller`: the controller that admits generation groups into flight.
 - `_validate_placement_and_capacity`: the checks on `colocate_all` and `num_parallel_generation_workers`.
-- `_before_training_step`: runs after the mini-batch is collected and before training.
+- `_before_training_step`: runs after the mini-batch is collected and before training. With
+  `early_backward_min_groups`, training starts while the mini-batch is collected, so it runs before the collection.
 - `_sync_weights_after_training_step`: pushes the new weights to the inference engines.
 - `_checkpoint_before_weight_sync`: whether the step's checkpoint runs before the weight sync instead of after eval.
 - `_bounds_staleness`: whether `max_staleness_steps` bounds the staleness of a trained group.
@@ -28,7 +29,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import torch
 from loguru import logger
@@ -44,6 +45,14 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     LOSSES_WITH_OLD_LOGPROBS,
     PolicyLossType,
 )
+from skyrl.train.early_backward import (
+    actual_normalization,
+    gradient_scale,
+    merge_backward_metrics,
+    merge_logprob_check_metrics,
+    provisional_normalization,
+    validate_early_backward_cfg,
+)
 from skyrl.train.generators.base import GeneratorOutput
 from skyrl.train.generators.utils import (
     concatenate_generator_outputs,
@@ -58,6 +67,7 @@ from skyrl.train.utils.metrics import ScalarGauges, TrainingPhaseGauge
 from skyrl.train.utils.trainer_utils import (
     ResumeMode,
     build_dataloader,
+    finalize_minibatch_rollout_logprob_diff_std,
     get_group_completion_metrics,
     get_intra_group_completion_time_std_cv,
     zero_variance_filter,
@@ -359,6 +369,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         self.mini_batch_size = cfg.trainer.policy_mini_batch_size
         self.max_staleness_steps = cfg.trainer.fully_async.max_staleness_steps
         self.sample_full_batch = cfg.trainer.fully_async.sample_full_batch
+        self.early_backward_min_groups = cfg.trainer.fully_async.early_backward_min_groups
 
         self._phase_gauge = TrainingPhaseGauge()
 
@@ -405,6 +416,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             "of recomputing logprobs, since stale policies are not kept for logprob computation."
         )
         self._validate_placement_and_capacity()
+        if self.early_backward_min_groups is not None:
+            validate_early_backward_cfg(self.cfg)
 
         # TODO(Charlie): need to assert we are doing TIS and returning logprobs
 
@@ -667,14 +680,27 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                         )
 
                         # 1. Wait until we have a full mini-batch buffered (dropping zero-variance groups if
-                        # sample_full_batch).
-                        (
-                            cur_generation_group_mini_batch,
-                            cur_dropped_groups,
-                            epoch_exhausted,
-                        ) = await self._collect_generation_mini_batch(
-                            generation_output_group_buffer, all_generators_done, generation_failure
-                        )
+                        # sample_full_batch). With early_backward_min_groups, train on the finished groups
+                        # meanwhile: only the optimizer step is left when the mini-batch is complete.
+                        early_backward = self.early_backward_min_groups is not None
+                        if early_backward:
+                            self._fire("on_step_start")
+                            await self._before_training_step()
+                            (
+                                cur_generation_group_mini_batch,
+                                early_backward_metrics,
+                            ) = await self._collect_mini_batch_with_early_backward(
+                                generation_output_group_buffer, generation_failure
+                            )
+                            cur_dropped_groups, epoch_exhausted = [], False
+                        else:
+                            (
+                                cur_generation_group_mini_batch,
+                                cur_dropped_groups,
+                                epoch_exhausted,
+                            ) = await self._collect_generation_mini_batch(
+                                generation_output_group_buffer, all_generators_done, generation_failure
+                            )
 
                         if epoch_exhausted:
                             # Exhausted mid mini-batch: discard the partial batch (marked consumed so it
@@ -700,7 +726,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                                     await asyncio.to_thread(self.save_models)
                             break
 
-                        self._fire("on_step_start")
+                        if not early_backward:
+                            self._fire("on_step_start")
 
                         if self.sample_full_batch:
                             # The collect loop returns exactly mini_batch_size kept groups here.
@@ -723,9 +750,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             )
 
                         # 3. Run training and update consumed UIDs.
-                        await self._before_training_step()
+                        if not early_backward:
+                            await self._before_training_step()
                         with self._phase_gauge.timed_phase("run_training", self.all_timings):
-                            status = await self._run_training(training_input)
+                            if early_backward:
+                                status = await self._step_after_early_backward(training_input, early_backward_metrics)
+                            else:
+                                status = await self._run_training(training_input)
                             await self.async_train_dataloader.mark_consumed_uids(
                                 [g.uid for g in cur_generation_group_mini_batch]
                             )
@@ -1010,6 +1041,125 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     raise
             buffer_pbar.close()
         return kept_groups, dropped_groups, epoch_exhausted
+
+    async def _collect_mini_batch_with_early_backward(
+        self, buffer: asyncio.Queue, failure: BackgroundFailure
+    ) -> Tuple[List[GeneratedOutputGroup], List[Tuple[Dict[str, float], Dict[str, float]]]]:
+        """Pull a full mini-batch of generated groups, and accumulate the gradient of the finished groups meanwhile.
+
+        Each round waits for ``early_backward_min_groups`` groups (or the rest of the mini-batch, if smaller), takes
+        every group that is finished at that moment, and runs the backward on them.
+
+        Returns the groups in training order, and the metrics of each round from :meth:`_backward_on_groups`.
+        """
+        groups: List[GeneratedOutputGroup] = []
+        round_metrics = []
+        self.all_metrics["async/gen_buffer_qsize_at_wait_start"] = buffer.qsize()
+        while len(groups) < self.mini_batch_size:
+            remaining = self.mini_batch_size - len(groups)
+            new_groups: List[GeneratedOutputGroup] = []
+            with self._phase_gauge.timed_phase("wait_for_generation_buffer", self.all_timings):
+                while len(new_groups) < min(self.early_backward_min_groups, remaining):
+                    new_groups.append(await failure.guard(buffer.get()))
+            while len(new_groups) < remaining and not buffer.empty():
+                new_groups.append(buffer.get_nowait())
+            groups.extend(new_groups)
+            if len(groups) == self.mini_batch_size:
+                self.all_metrics["async/early_backward_groups_in_last_round"] = len(new_groups)
+            with self._phase_gauge.timed_phase("early_backward", self.all_timings):
+                # In a thread, so that the event loop keeps serving the generation requests.
+                round_metrics.append(await asyncio.to_thread(self._backward_on_groups, new_groups))
+        self.all_metrics["async/early_backward_rounds"] = len(round_metrics)
+        return groups, round_metrics
+
+    def _provisional_normalization(self):
+        generator_cfg = self.cfg.generator
+        return provisional_normalization(
+            self.mini_batch_size,
+            generator_cfg.n_samples_per_prompt,
+            generator_cfg.sampling_params.max_generate_length,
+        )
+
+    def _backward_on_groups(self, groups: List[GeneratedOutputGroup]) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Forward and backward on ``groups``, a part of the mini-batch, without an optimizer step.
+
+        Returns the worker's training metrics and the trainer's logprob-check metrics of these groups. It writes
+        nothing else to ``all_metrics``: the step's other metrics are computed once, over the full mini-batch.
+        """
+        step_metrics, self.all_metrics = self.all_metrics, {}
+        try:
+            generator_output = concatenate_generator_outputs(
+                [group.generator_output for group in groups],
+                step_wise=self.cfg.generator.step_wise_trajectories,
+                routes_expected=self.cfg.generator.inference_engine.enable_return_routed_experts,
+                support_expected=self.cfg.trainer.algorithm.enable_sample_support_replay,
+                support_scores_expected=self.cfg.trainer.algorithm.enable_score_centering,
+            )
+            generator_output.pop("rollout_metrics", None)
+            uids = [group.uid for group in groups for _ in group.generator_output["response_ids"]]
+            generator_output, uids = self.postprocess_generator_output(generator_output, uids)
+            data = self.convert_to_training_input(generator_output, uids, num_prompts=len(groups))
+            with Timer("fwd_logprobs_values_reward", self.all_timings):
+                data = self.fwd_logprobs_values_reward(data)
+            data = self.compute_advantages_and_returns(data)
+            data.pop("rewards")
+            data.metadata.pop("uids")
+            data.metadata["global_step"] = self.global_step
+
+            boundaries = data.metadata["policy_mini_batch_boundaries"]
+            normalization = self._provisional_normalization()
+            data = self._normalize_advantages(
+                data, boundaries, [normalization], data.metadata["policy_prompt_boundaries"]
+            )
+            with Timer("train_critic_and_policy", self.all_timings), Timer("policy_train", self.all_timings):
+                [chunk_refs] = self.dispatch.stage_data("policy", data, boundaries)
+                status = self.dispatch.forward_backward_from_staged(
+                    "policy", chunk_refs, loss_normalization=normalization
+                )
+            return status.metrics, self.all_metrics
+        finally:
+            self.all_metrics = step_metrics
+
+    async def _step_after_early_backward(
+        self,
+        training_input: TrainingInputBatch,
+        round_metrics: List[Tuple[Dict[str, float], Dict[str, float]]],
+    ) -> Dict[str, float]:
+        """The optimizer step on the gradients that :meth:`_backward_on_groups` accumulated.
+
+        ``training_input`` is the full mini-batch. It gives the loss denominators and the step's metrics, and is not
+        trained on again.
+        """
+        for key in ("values", "base_action_log_probs", "action_log_probs"):
+            training_input[key] = None
+        with Timer("compute_advantages_and_returns", self.all_timings):
+            training_input = self.compute_advantages_and_returns(training_input)
+            training_input.pop("rewards")
+            training_input.metadata.pop("uids")
+        training_input.metadata["global_step"] = self.global_step
+        if self.cfg.trainer.dump_data_batch:
+            with Timer("dump_data_batch"):
+                self.dump_data(training_input, file_name=f"global_step_{self.global_step}_training_input")
+
+        provisional = self._provisional_normalization()
+        actual = actual_normalization(training_input, training_input.metadata["policy_prompt_boundaries"])
+        loss_scale = gradient_scale(self.cfg.trainer.algorithm.loss_reduction, provisional, actual)
+        with Timer("train_critic_and_policy", self.all_timings), Timer("policy_train", self.all_timings):
+            grad_norm = await asyncio.to_thread(self.dispatch.optim_step, "policy", grad_scale=loss_scale)
+
+        status = merge_backward_metrics(
+            [worker_metrics for worker_metrics, _ in round_metrics],
+            loss_scale=loss_scale,
+            token_scale=gradient_scale("token_mean", provisional, actual),
+        )
+        finalize_minibatch_rollout_logprob_diff_std(status)
+        if grad_norm is not None:
+            status["grad_norm"] = grad_norm
+        self.all_metrics.update({f"policy/{key}": value for key, value in status.items()})
+        self.all_metrics.update(merge_logprob_check_metrics([check for _, check in round_metrics]))
+        await asyncio.to_thread(self.dispatch.empty_cache)
+        self.all_metrics.update(await asyncio.to_thread(self.policy_mfu_metrics, training_input))
+        return status
 
     @staticmethod
     def _log_group_processing_error(group: GeneratedOutputGroup, kept_so_far: int, dropped_so_far: int) -> None:

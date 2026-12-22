@@ -1460,6 +1460,20 @@ class FullyAsyncConfig(BaseConfig):
     discards the KV cache, and the inference engines prefill the paused requests again.
     """
 
+    early_backward_min_groups: Optional[int] = None
+    """Train on finished groups while the rest of the mini-batch still generates. None (default) waits for the
+    full mini-batch.
+
+    With a value N, the trainer runs forward and backward as soon as N groups are finished, on all groups that
+    are finished at that moment. It repeats this until the mini-batch is complete, and only then runs the one
+    optimizer step. The weights do not change in between, so every group is trained on the same weights as
+    without this option, and the summed gradient is the same up to floating-point rounding.
+
+    A small N starts earlier but splits the mini-batch into more passes, which pack less well.
+
+    It needs a loss whose terms do not depend on the rest of the mini-batch. See
+    ``skyrl.train.early_backward.validate_early_backward_cfg`` for the settings it rejects."""
+
     # --- Trainer simulation (no real trainer components) ---
     simulate_training: bool = False
     """If True, run fully-async generation with a SIMULATED trainer (see ``FullyAsyncTrainerSim``).

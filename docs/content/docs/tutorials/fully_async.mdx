@@ -86,7 +86,7 @@ For fully async specifically, the following are the main knobs to tune:
 - `trainer.policy_mini_batch_size`: The mini-batch size for policy training. The trainer triggers a training step whenever the generation workers have generated this many groups of trajectories.
 - `trainer.fully_async.max_staleness_steps`: The maximum off-policy steps allowed for each training batch, trading off between throughput and off-policy bias. See [async-staleness-manager](#async-staleness-manager) for more details.
 
-  - `max_staleness_steps = 0` is equivalent to synchronous training (despite wasting throughput since we cannot overlap training and generation).
+  - `max_staleness_steps = 0` is equivalent to synchronous training (despite wasting throughput since we cannot overlap training and generation, unless `early_backward_min_groups` is set).
 - `trainer.fully_async.num_parallel_generation_workers`: The number of generation workers to spawn, where
   each worker works on a group of trajectories. It should be `&gt;= trainer.policy_mini_batch_size` to avoid wasted throughput,
   and `&lt;= trainer.policy_mini_batch_size * (trainer.fully_async.max_staleness_steps + 1)` since it would be wasted due to capacity control.
@@ -104,6 +104,19 @@ For fully async specifically, the following are the main knobs to tune:
   avoiding recomputation at the cost of using slightly stale KV cache. Set to `true` to match synchronous RL behavior.
   Note that prefix-cache blocks are still isolated per policy version by `generator.use_cache_salt` (on by default), so
   cache is reused within a weight version and not shared across versions.
+
+- `trainer.fully_async.early_backward_min_groups`: Train on finished groups while the rest of the mini-batch still
+  generates. With a value `N`, the trainer runs forward and backward as soon as `N` groups are finished, on all groups
+  that are finished at that moment. The gradients add up, and one optimizer step runs when the mini-batch is complete.
+  The weights do not change in between, so the update is the same as without the option, up to floating-point rounding.
+  - It helps most with `max_staleness_steps = 0`, where the trainer otherwise waits for the slowest group.
+  - A small `N` starts earlier, but splits the mini-batch into more passes, which pack less well.
+  - `timing/early_backward` is the time of all passes, including the last one, which starts after the last group is
+    finished. `timing/run_training` then has only the optimizer step. `async/early_backward_rounds` is the number of
+    passes, and `async/early_backward_groups_in_last_round` is the number of groups in the last one.
+  - The trainer rejects settings whose loss needs the full mini-batch: `advantage_batch_normalize`, a critic, entropy, KL
+    and draft (MTP) losses, `loss_reduction=token_mean_legacy`, `update_epochs_per_batch > 1` and `sample_full_batch`.
+    Defaults to `null` (off).
 
 On GPU placement: first disable colocation of training and generation (to keep them on the same GPUs instead, see [V. Colocated partial rollout](#v-colocated-partial-rollout)), then configure how many GPUs to dedicate to training and generation respectively. The following snippet dedicates 4 GPUs to each.
 
