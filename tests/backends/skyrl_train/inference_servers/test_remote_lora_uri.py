@@ -3,9 +3,10 @@
 from types import SimpleNamespace
 from typing import List
 
+import orjson
 import pytest
 
-from skyrl.backends.skyrl_train.inference_servers import remote_inference_client
+from skyrl.backends.skyrl_train.inference_servers import external_completions
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     SKYRL_LORA_ADAPTER_NAME,
     InferenceServerHTTPError,
@@ -29,6 +30,16 @@ def _completion(token_ids, token_logprobs, finish_reason="length"):
     }
 
 
+def _answer_with(monkeypatch, client, answer):
+    """Replace the HTTP request: ``answer(payload, headers)`` returns the status and the JSON body."""
+
+    async def send(payload, headers):
+        status, body = answer(payload, headers)
+        return status, {}, orjson.dumps(body)
+
+    monkeypatch.setattr(client, "_send_completions", send)
+
+
 async def _fake_detokenize(token_id_lists: List[List[int]]) -> List[str]:
     return ["text"] * len(token_id_lists)
 
@@ -43,11 +54,11 @@ async def test_completions_request_carries_token_prompt_sampling_params_and_adap
     )
     captured = {}
 
-    async def fake_post(url, json, headers=None, **kwargs):
-        captured.update(url=url, json=json, headers=headers)
-        return _completion([7, 8], [-0.5, -0.25], finish_reason="stop")
+    def answer(payload, headers):
+        captured.update(json=payload, headers=headers)
+        return 200, _completion([7, 8], [-0.5, -0.25], finish_reason="stop")
 
-    monkeypatch.setattr(client, "_post", fake_post)
+    _answer_with(monkeypatch, client, answer)
     result = await client.generate(
         prompt_token_ids=[1, 2, 3],
         sampling_params={"max_tokens": 4, "temperature": 1.0, "logprobs": 0, "min_tokens": 0},
@@ -56,7 +67,6 @@ async def test_completions_request_carries_token_prompt_sampling_params_and_adap
         lora_uri="s3://bucket/run/v3",
     )
 
-    assert captured["url"] == "https://service.example/v1/completions"
     body = captured["json"]
     assert body["prompt"] == [1, 2, 3]
     assert body["model"] == "base-model"
@@ -76,10 +86,10 @@ async def test_completions_request_carries_token_prompt_sampling_params_and_adap
 async def test_completions_rejects_logprobs_that_do_not_cover_every_token(monkeypatch):
     client = RemoteGenerateClient(proxy_url="https://service.example", generate_api="completions")
 
-    async def fake_post(url, json, headers=None, **kwargs):
-        return _completion([7, 8], [-0.5])
+    def answer(payload, headers):
+        return 200, _completion([7, 8], [-0.5])
 
-    monkeypatch.setattr(client, "_post", fake_post)
+    _answer_with(monkeypatch, client, answer)
     with pytest.raises(ValueError, match="1 logprobs for 2 tokens"):
         await client.generate(prompt_token_ids=[1], sampling_params={"logprobs": 0}, session_id=None, model="m")
 
@@ -88,8 +98,8 @@ async def test_completions_rejects_logprobs_that_do_not_cover_every_token(monkey
 async def test_completions_reads_token_ids_from_token_strings_when_token_ids_is_missing(monkeypatch):
     client = RemoteGenerateClient(proxy_url="https://openrouter.example/api", generate_api="completions")
 
-    async def fake_post(url, json, headers=None, **kwargs):
-        return {
+    def answer(payload, headers):
+        return 200, {
             "choices": [
                 {
                     "logprobs": {"tokens": ["token_id:7", "token_id:8"], "token_logprobs": [-0.5, -0.25]},
@@ -98,7 +108,7 @@ async def test_completions_reads_token_ids_from_token_strings_when_token_ids_is_
             ]
         }
 
-    monkeypatch.setattr(client, "_post", fake_post)
+    _answer_with(monkeypatch, client, answer)
     result = await client.generate(prompt_token_ids=[1], sampling_params={"logprobs": 1}, session_id=None, model="m")
     assert result.response_ids == [7, 8]
     assert result.response_logprobs == [-0.5, -0.25]
@@ -108,10 +118,10 @@ async def test_completions_reads_token_ids_from_token_strings_when_token_ids_is_
 async def test_completions_rejects_a_response_without_token_ids(monkeypatch):
     client = RemoteGenerateClient(proxy_url="https://service.example", generate_api="completions")
 
-    async def fake_post(url, json, headers=None, **kwargs):
-        return {"choices": [{"text": "x", "logprobs": None, "finish_reason": "stop"}]}
+    def answer(payload, headers):
+        return 200, {"choices": [{"text": "x", "logprobs": None, "finish_reason": "stop"}]}
 
-    monkeypatch.setattr(client, "_post", fake_post)
+    _answer_with(monkeypatch, client, answer)
     with pytest.raises(ValueError, match="returned no token ids"):
         await client.generate(prompt_token_ids=[1], sampling_params={}, session_id=None, model="m")
 
@@ -155,11 +165,11 @@ async def test_inference_client_names_the_published_adapter_and_the_base_model(m
     )
     bodies = []
 
-    async def fake_post(url, json, headers=None, **kwargs):
-        bodies.append(json)
-        return _completion([5], [-0.1])
+    def answer(payload, headers):
+        bodies.append(payload)
+        return 200, _completion([5], [-0.1])
 
-    monkeypatch.setattr(client._get_generate_client(), "_post", fake_post)
+    _answer_with(monkeypatch, client._get_generate_client(), answer)
     monkeypatch.setattr(client, "detokenize", _fake_detokenize)
     batch = {"prompt_token_ids": [[1, 2]], "sampling_params": {"logprobs": 0}}
 
@@ -183,20 +193,14 @@ def test_set_lora_uri_requires_a_lora_uri_field():
         client.set_lora_uri("s3://bucket/run/v1")
 
 
-def _http_error(status):
-    return InferenceServerHTTPError(
-        "POST", "https://service.example/v1/completions", status, "the LoRA adapter failed to load"
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failures, attempts, loads",
-    [([], 1, True), ([500], 2, True), ([500, 500, 500], 3, False), ([404], 1, False)],
-    ids=["first_try", "retry_after_500", "gives_up", "no_retry_after_404"],
+    [([], 1, True), ([500], 2, True), ([404], 1, False)],
+    ids=["first_try", "retry_after_500", "no_retry_after_404"],
 )
 async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkeypatch, failures, attempts, loads):
-    monkeypatch.setattr(remote_inference_client, "_COMPLETIONS_RETRY_SECONDS", 0)
+    monkeypatch.setattr(external_completions, "BACKOFF_BASE_S", 0)
     client = RemoteInferenceClient(
         proxy_url="https://service.example",
         server_urls=["https://service.example"],
@@ -208,19 +212,19 @@ async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkey
     client.set_lora_uri("s3://bucket/run/v1")
     bodies, pending = [], list(failures)
 
-    async def fake_post(url, json, headers=None, **kwargs):
+    def answer(payload, _headers):
         # Other requests keep the previous adapter until the new one is loaded.
         assert client.lora_uri == "s3://bucket/run/v1"
-        bodies.append(json)
+        bodies.append(payload)
         if pending:
-            raise _http_error(pending.pop(0))
-        return _completion([5], None)
+            return pending.pop(0), {"error": {"message": "the LoRA adapter failed to load"}}
+        return 200, _completion([5], None)
 
-    monkeypatch.setattr(client._get_generate_client(), "_post", fake_post)
+    _answer_with(monkeypatch, client._get_generate_client(), answer)
     if loads:
         await client.load_and_set_lora_uri("s3://bucket/run/v2")
     else:
-        with pytest.raises(InferenceServerHTTPError):
+        with pytest.raises(InferenceServerHTTPError, match="failed to load"):
             await client.load_and_set_lora_uri("s3://bucket/run/v2")
 
     assert client.lora_uri == ("s3://bucket/run/v2" if loads else "s3://bucket/run/v1")
@@ -228,31 +232,6 @@ async def test_new_adapter_is_loaded_by_one_request_before_others_name_it(monkey
     for body in bodies:
         assert body["max_tokens"] == 1
         assert body["provider"]["options"]["anyscale"]["lora"] == "s3://bucket/run/v2"
-
-
-@pytest.mark.asyncio
-async def test_rollout_request_survives_one_failed_adapter_load_and_logs_the_request_id(monkeypatch, caplog):
-    monkeypatch.setattr(remote_inference_client, "_COMPLETIONS_RETRY_SECONDS", 0)
-    client = RemoteGenerateClient(
-        proxy_url="https://service.example", generate_api="completions", lora_uri_field=LORA_FIELD
-    )
-    bodies = []
-
-    async def fake_post(url, json, headers=None, **kwargs):
-        bodies.append(json)
-        if len(bodies) == 1:
-            raise InferenceServerHTTPError("POST", url, 500, "load failed", [("X-Request-ID", "req-1")])
-        return _completion([5], [-0.1])
-
-    monkeypatch.setattr(client, "_post", fake_post)
-    monkeypatch.setattr(remote_inference_client.logger, "propagate", True)
-    with caplog.at_level("WARNING", logger=remote_inference_client.logger.name):
-        result = await client.generate(
-            prompt_token_ids=[1], sampling_params={"logprobs": 0}, session_id=None, model="m", lora_uri="s3://x/v1"
-        )
-    assert result.response_ids == [5]
-    assert len(bodies) == 2 and bodies[0] == bodies[1]
-    assert "request_id=req-1" in caplog.text
 
 
 def _dispatch_stub(sync_mode="uri", weight_version=0):

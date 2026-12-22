@@ -73,6 +73,7 @@ import orjson
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+from skyrl.backends.skyrl_train.inference_servers import external_completions
 from skyrl.backends.skyrl_train.inference_servers.base import (
     InferenceEngineInput,
     InferenceEngineInterface,
@@ -97,10 +98,6 @@ from skyrl.env_vars import (
 from skyrl.train.utils import deadline
 
 _DATA_PLANE_RETRIES = 30
-
-# Attempts for a /v1/completions request that an external service answers with a 5xx, and the wait between them.
-_COMPLETIONS_ATTEMPTS = 3
-_COMPLETIONS_RETRY_SECONDS = 5
 
 SKYRL_LORA_ADAPTER_NAME = "skyrl-lora"
 """Default LoRA adapter name used for single-LoRA training inside SkyRL."""
@@ -292,13 +289,6 @@ def _set_dotted(body: Dict[str, Any], dotted_path: str, value: Any) -> None:
             node[key] = child
         node = child
     node[leaf] = value
-
-
-def _token_id_from_string(token: str) -> int:
-    """The id in a ``"token_id:<id>"`` token string (vLLM ``return_tokens_as_token_ids``)."""
-    if not isinstance(token, str) or not token.startswith("token_id:"):
-        raise ValueError(f"Expected a 'token_id:<id>' token string, got {token!r}")
-    return int(token[len("token_id:") :])
 
 
 @dataclass
@@ -535,27 +525,18 @@ class RemoteGenerateClient:
             sample_support=sample_support,
         )
 
-    async def _post_completions(self, payload: Dict[str, Any], headers: Dict[str, str]) -> Any:
-        """POST to ``/v1/completions``; retry a 5xx up to ``_COMPLETIONS_ATTEMPTS`` attempts.
-
-        An external service can fail a single request, for example when a replica cannot load the adapter at
-        that moment. Without a retry, one such response ends the training run. Each failure is logged with the
-        service's request id. A 4xx is not retried: the request or the adapter is invalid.
-        """
-        for attempt in range(1, _COMPLETIONS_ATTEMPTS + 1):
-            try:
-                return await self._post(f"{self.proxy_url}/v1/completions", json=payload, headers=headers)
-            except InferenceServerHTTPError as exc:
-                if exc.status < 500:
-                    raise
-                request_id = (exc.headers or {}).get("X-Request-ID")
-                logger.warning(
-                    f"/v1/completions failed (attempt {attempt}/{_COMPLETIONS_ATTEMPTS}): status={exc.status} "
-                    f"request_id={request_id} message={exc.message!r}"
-                )
-                if attempt == _COMPLETIONS_ATTEMPTS:
-                    raise
-            await asyncio.sleep(_COMPLETIONS_RETRY_SECONDS)
+    async def _send_completions(
+        self, payload: Dict[str, Any], headers: Dict[str, str]
+    ) -> external_completions.RawAnswer:
+        """POST to ``/v1/completions`` once. The caller checks the answer and retries."""
+        session = await self._get_session()
+        async with session.post(
+            f"{self.proxy_url}/v1/completions",
+            data=orjson.dumps(payload, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY),
+            headers={"Content-Type": "application/json", **self._auth_headers(), **headers},
+            timeout=external_completions.ATTEMPT_TIMEOUT,
+        ) as resp:
+            return resp.status, resp.headers, await resp.read()
 
     async def _generate_completions(
         self,
@@ -577,6 +558,8 @@ class RemoteGenerateClient:
         The output token ids come from ``choices[0].token_ids`` (vLLM's ``return_token_ids``), or,
         when a proxy drops that field, from the ``"token_id:<id>"`` strings of ``logprobs.tokens``
         (vLLM's ``return_tokens_as_token_ids``).
+
+        ``external_completions`` checks the answer and retries, so the result is always a complete generation.
         """
         payload: Dict[str, Any] = {
             **sampling_params,
@@ -598,29 +581,19 @@ class RemoteGenerateClient:
         headers = {}
         if session_id:
             headers["X-Session-ID"] = str(session_id)
-        response = await self._post_completions(payload, headers)
-        choice = response["choices"][0]
-        logprobs = choice.get("logprobs")
-        token_ids = choice.get("token_ids")
-        if token_ids is None and logprobs is not None and logprobs.get("tokens") is not None:
-            token_ids = [_token_id_from_string(token) for token in logprobs["tokens"]]
-        if token_ids is None:
-            raise ValueError(
-                "/v1/completions returned no token ids: the response needs choices[0].token_ids, "
-                "or 'token_id:<id>' strings in logprobs.tokens"
+        try:
+            completion = await external_completions.request_completion(
+                lambda: self._send_completions(payload, headers),
+                logprobs_requested=payload.get("logprobs") is not None,
             )
-        response_logprobs = None
-        if logprobs is not None and logprobs.get("token_logprobs") is not None:
-            response_logprobs = list(logprobs["token_logprobs"])
-            if len(response_logprobs) != len(token_ids):
-                raise ValueError(
-                    f"/v1/completions returned {len(response_logprobs)} logprobs for {len(token_ids)} tokens"
-                )
+        except external_completions.RequestRejected as exc:
+            url = f"{self.proxy_url}/v1/completions"
+            raise InferenceServerHTTPError("POST", url, exc.status, exc.message) from exc
         return RemoteGenerateResult(
-            raw_response=response,
-            response_ids=list(token_ids),
-            response_logprobs=response_logprobs,
-            stop_reason=choice["finish_reason"],
+            raw_response=completion.raw_response,
+            response_ids=completion.token_ids,
+            response_logprobs=completion.logprobs,
+            stop_reason=completion.finish_reason,
             routed_experts=None,
             sample_support=None,
         )
