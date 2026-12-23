@@ -33,7 +33,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
     FusedLinearChunkedDistributedLogprob,
     _compute_distributed_log_softmax,
 )
-from skyrl.train.utils.utils import get_free_port
+from skyrl.backends.skyrl_train.distributed.utils import get_free_port
 
 # Run as part of the Megatron GPU CI suite (`-m megatron`, --extra megatron).
 pytestmark = pytest.mark.megatron
