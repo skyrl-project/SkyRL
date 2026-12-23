@@ -16,6 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from collections import defaultdict
 from enum import StrEnum
 from functools import wraps
@@ -41,7 +42,7 @@ from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     sampler_ratio,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean, safe_exp_delta
-from skyrl.train.config import AlgorithmConfig
+from skyrl.train.config import ADAPOConfig, AlgorithmConfig
 
 # Import cloudpickle for function serialization
 try:
@@ -78,6 +79,44 @@ class FixedKLController:
 
     def update(self, current, n_steps):
         pass
+
+
+class ADAPOController:
+    """
+    Adaptive asymmetric clipping (ADAPO) controller described in the paper:
+    https://arxiv.org/pdf/2603.11682
+
+    Once per iteration, scales ``eps_clip_high`` up when policy entropy is below the target and down
+    when it is above, clamped to ``[eps_clip_high_min, eps_clip_high_max]``. When no target is
+    configured, the entropy from the first update becomes the target.
+    """
+
+    def __init__(self, cfg: ADAPOConfig):
+        self.cfg = cfg
+        self.eps_clip_high = cfg.eps_clip_high_init
+        self.target_entropy = cfg.target_entropy
+
+    def update(self, current_entropy: float) -> None:
+        # Store a plain float so the controller never holds a device tensor and checkpoints load anywhere.
+        current_entropy = float(current_entropy)
+        if not math.isfinite(current_entropy):
+            # A NaN target would freeze the controller for the rest of training.
+            logger.warning(f"ADAPO: skipping update for non-finite policy entropy {current_entropy}")
+            return
+        if self.target_entropy is None:
+            self.target_entropy = current_entropy
+            return
+        if current_entropy < self.target_entropy:
+            self.eps_clip_high = min(self.eps_clip_high * self.cfg.increase_factor, self.cfg.eps_clip_high_max)
+        elif current_entropy > self.target_entropy:
+            self.eps_clip_high = max(self.eps_clip_high * self.cfg.decrease_factor, self.cfg.eps_clip_high_min)
+
+    def state_dict(self) -> dict:
+        return {"eps_clip_high": self.eps_clip_high, "target_entropy": self.target_entropy}
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        self.eps_clip_high = state_dict["eps_clip_high"]
+        self.target_entropy = state_dict["target_entropy"]
 
 
 def get_kl_controller(algorithm_cfg: AlgorithmConfig):
@@ -586,14 +625,22 @@ def ppo_policy_loss(
     surr1 = ratio * advantages
     surr2 = ratio.clamp(1 - config.eps_clip_low, 1 + config.eps_clip_high) * advantages
     loss = -torch.min(surr1, surr2)
-    clip_ratio = masked_mean((-surr2 > -surr1).float(), loss_mask).mean().detach().item()
+    is_clipped = -surr2 > -surr1
+    clip_ratio = masked_mean(is_clipped.float(), loss_mask).mean().detach().item()
+    # A binding clip on a positive advantage means ratio > 1 + eps_clip_high; on a negative one, ratio < 1 - eps_clip_low.
+    clip_high_ratio = masked_mean((is_clipped & (advantages > 0)).float(), loss_mask).mean().detach().item()
+    clip_low_ratio = masked_mean((is_clipped & (advantages < 0)).float(), loss_mask).mean().detach().item()
     clip_pg_losses1 = loss
     if config.policy_loss_type == "dual_clip":
         pg_losses3 = -advantages * config.clip_ratio_c
         clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
         loss = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
 
-    loss_metrics = {"clip_ratio": clip_ratio}
+    loss_metrics = {
+        "clip_ratio": clip_ratio,
+        "clip_high_ratio": clip_high_ratio,
+        "clip_low_ratio": clip_low_ratio,
+    }
 
     # apply off policy correction
     loss, loss_mask, off_policy_metrics = apply_off_policy_correction(

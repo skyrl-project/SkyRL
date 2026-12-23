@@ -629,6 +629,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
     from skyrl.backends.skyrl_train.utils.ppo_utils import (
         AdvantageEstimatorRegistry,
         PolicyLossRegistry,
+        PolicyLossType,
         repopulate_all_registries,
     )
 
@@ -676,6 +677,22 @@ def validate_cfg(cfg: SkyRLTrainConfig):
     assert (
         cfg.trainer.algorithm.policy_loss_type in available_policy_losses
     ), f"invalid policy_loss_type: {cfg.trainer.algorithm.policy_loss_type}. Must be one of {available_policy_losses}"
+
+    if cfg.trainer.algorithm.adapo.enabled:
+        policy_loss_type = cfg.trainer.algorithm.policy_loss_type
+        adapo_losses = ["regular", "dual_clip", "gspo", "rollout_is", "clip_cov"]
+        is_builtin_loss = policy_loss_type in set(PolicyLossType)
+        if is_builtin_loss and policy_loss_type not in adapo_losses:
+            raise ValueError(
+                f"`trainer.algorithm.adapo` adapts `eps_clip_high`, which `policy_loss_type="
+                f"{policy_loss_type}` does not use. Supported built-in policy losses: {adapo_losses}"
+            )
+        # Custom losses can't be checked statically, so allow them and leave it to the loss to read the bound.
+        if not is_builtin_loss:
+            logger.warning(
+                f"ADAPO is enabled with custom policy loss `{policy_loss_type}`. It only has an effect if the "
+                "loss reads `config.eps_clip_high`."
+            )
 
     available_advantage_estimators = AdvantageEstimatorRegistry.list_available()
     assert cfg.trainer.algorithm.advantage_estimator in available_advantage_estimators, (
