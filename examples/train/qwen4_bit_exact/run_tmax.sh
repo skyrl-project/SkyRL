@@ -13,9 +13,8 @@
 # The defaults are a 2-step smoke run. The recipe's own scale: NUM_PROMPTS=8 GROUP_SIZE=32 STEPS=500
 # MAX_MODEL_LEN=67584 TURN_TOKENS=16384 AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true.
 #
-# EARLY_BACKWARD=N starts the backward passes when all samples of N prompts are finished, while the other trials still run
-# (trainer.early_backward_min_prompts). With local rollouts, the engines then get their own NUM_ENGINES GPUs next to the
-# trainer's NUM_GPUS (default: the same number, so twice as many GPUs in all).
+# EARLY_BACKWARD=N (remote only) starts the backward passes when all samples of N prompts are finished, while the other
+# trials still run (trainer.early_backward_min_prompts). Local engines share the trainer's GPUs, which are then never idle.
 #
 # Needs DAYTONA_API_KEY. The policy metric policy/rollout_train_logprobs_bit_mismatches is the mismatch count.
 set -euo pipefail
@@ -50,20 +49,14 @@ export DPPO_RATIO_CAP="${DPPO_RATIO_CAP:-10}"
 ENGINE=generator.inference_engine
 case "$ROLLOUT" in
   local)
-    if [[ -n "${EARLY_BACKWARD:-}" ]]; then
-      # Generation and training run at the same time, so they need separate GPUs.
-      COLOCATE=false MEMORY_UTILIZATION=0.85
-    else
-      COLOCATE=true MEMORY_UTILIZATION=0.5
-      [[ "${NUM_ENGINES:-$NUM_GPUS}" == "$NUM_GPUS" ]] || { echo "NUM_ENGINES needs EARLY_BACKWARD" >&2; exit 1; }
-    fi
+    [[ -z "${EARLY_BACKWARD:-}" ]] || { echo "EARLY_BACKWARD needs ROLLOUT=remote" >&2; exit 1; }
     ROLLOUT_ARGS=(
-      trainer.placement.colocate_all=$COLOCATE
+      trainer.placement.colocate_all=true
       trainer.policy.model.lora.sync_mode=memory
       $ENGINE.run_engines_locally=true
-      $ENGINE.num_engines="${NUM_ENGINES:-$NUM_GPUS}"
+      $ENGINE.num_engines="$NUM_GPUS"
       $ENGINE.weight_sync_backend=nccl
-      $ENGINE.gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-$MEMORY_UTILIZATION}"
+      $ENGINE.gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-0.5}"
       $ENGINE.max_num_seqs="${MAX_NUM_SEQS:-64}"
       $ENGINE.served_model_name="$(basename "$MODEL_ID")"
     ) ;;

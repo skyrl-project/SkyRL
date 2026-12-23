@@ -45,7 +45,7 @@ script uses per-request LoRA, and its defaults are a 2-step smoke run.
   step, and each request names the adapter. The count is 0 only if the service runs this folder's vLLM build and engine
   settings. Otherwise the loss corrects the difference with the ratio of the trainer and rollout probabilities.
 - `EARLY_BACKWARD=N` sets `trainer.early_backward_min_prompts`: the trainer runs the backward passes on finished prompts
-  while the slower trials still run. With `ROLLOUT=local`, the engines then use `NUM_ENGINES` GPUs of their own.
+  while the slower trials still run. It needs `ROLLOUT=remote`: local engines share the trainer's GPUs.
 
 The environment needs the `tmax` extra: `uv run --frozen --project examples/train/qwen4_bit_exact --extra tmax`.
 
