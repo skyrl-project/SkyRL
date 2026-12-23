@@ -15,7 +15,7 @@ from tests.backends.skyrl_train.gpu.utils import (
     make_dummy_training_batch,
 )
 
-PROVISIONAL_OVER_ACTUAL = 4.0
+PLACEHOLDER_OVER_ACTUAL = 4.0
 
 
 @pytest.mark.parametrize("strategy", ["fsdp", pytest.param("megatron", marks=pytest.mark.megatron)])
@@ -44,14 +44,14 @@ def test_split_backward_has_the_full_batch_gradient_norm(ray_init_fixture, strat
     full = optim_step()
     assert full > 0
 
-    batch["advantages"] = batch["advantages"] / PROVISIONAL_OVER_ACTUAL
+    batch["advantages"] = batch["advantages"] / PLACEHOLDER_OVER_ACTUAL
     forward_backward(batch[:half])
     # A forward pass between two backward passes, as with `check_logprobs_mismatch=true`, keeps the gradient.
     ray.get(group.async_run_ray_method("mesh", "forward", data=batch[half:]))
     forward_backward(batch[half:])
-    assert optim_step(grad_scale=PROVISIONAL_OVER_ACTUAL) == pytest.approx(full, rel=0.02)
+    assert optim_step(grad_scale=PLACEHOLDER_OVER_ACTUAL) == pytest.approx(full, rel=0.02)
 
     # The step cleared the gradient.
-    batch["advantages"] = batch["advantages"] * PROVISIONAL_OVER_ACTUAL
+    batch["advantages"] = batch["advantages"] * PLACEHOLDER_OVER_ACTUAL
     forward_backward(batch)
     assert optim_step() == pytest.approx(full, rel=0.02)

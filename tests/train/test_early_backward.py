@@ -88,7 +88,7 @@ def _cfg(loss_reduction="token_mean", min_prompts=None):
 
 def _output(i):
     """The rollouts of prompt ``i``. Responses have different lengths, so every denominator differs from the
-    provisional one. Both samples of prompt 2 have the same reward, so the zero-variance filter masks that prompt."""
+    placeholder one. Both samples of prompt 2 have the same reward, so the zero-variance filter masks that prompt."""
     responses = [[3 + i + j + k for k in range(2 + 3 * i + j)] for j in range(SAMPLES)]
     return {
         "prompt_token_ids": [[5, 6 + i]] * SAMPLES,

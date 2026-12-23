@@ -5,8 +5,8 @@ once per step, after all rollouts of the step.
 
 The policy loss of a step is a sum over tokens, divided by one denominator of the whole batch (tokens, sequences or
 prompts, depending on `trainer.algorithm.loss_reduction`). That denominator is known only when the last rollout is
-finished. So every partial backward divides by the same provisional denominator, and the optimizer step multiplies the
-accumulated gradient by provisional / actual. The result is the gradient of the full batch, up to floating-point
+finished. So every partial backward divides by the same placeholder denominator, and the optimizer step multiplies the
+accumulated gradient by placeholder / actual. The result is the gradient of the full batch, up to floating-point
 rounding.
 """
 
@@ -79,7 +79,7 @@ def validate_early_backward_cfg(cfg: Any) -> None:
         raise ValueError("trainer.early_backward_min_prompts does not support: " + "; ".join(reasons))
 
 
-def provisional_normalization(num_prompts: int, samples_per_prompt: int, tokens_per_sample: int):
+def placeholder_normalization(num_prompts: int, samples_per_prompt: int, tokens_per_sample: int):
     """The denominators that every partial backward of a step shares. Their values do not matter, except that they
     keep the accumulated gradient at a normal magnitude."""
     num_sequences = float(num_prompts * samples_per_prompt)
@@ -111,11 +111,11 @@ def actual_normalization(
 
 
 def gradient_scale(
-    loss_reduction: str, provisional: MinibatchLossNormalization, actual: MinibatchLossNormalization
+    loss_reduction: str, placeholder: MinibatchLossNormalization, actual: MinibatchLossNormalization
 ) -> float:
-    """provisional / actual for the denominator of ``loss_reduction``."""
+    """placeholder / actual for the denominator of ``loss_reduction``."""
     name = _DENOMINATOR[loss_reduction]
-    return getattr(provisional, name) / max(1.0, getattr(actual, name))
+    return getattr(placeholder, name) / max(1.0, getattr(actual, name))
 
 
 def merge_backward_metrics(chunks: List[Dict[str, float]], loss_scale: float, token_scale: float) -> Dict[str, float]:

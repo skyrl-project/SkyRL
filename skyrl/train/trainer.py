@@ -72,7 +72,7 @@ from skyrl.train.early_backward import (
     gradient_scale,
     merge_backward_metrics,
     merge_logprob_check_metrics,
-    provisional_normalization,
+    placeholder_normalization,
     validate_early_backward_cfg,
 )
 from skyrl.train.evaluate import evaluate
@@ -1207,9 +1207,9 @@ class RayPPOTrainer:
             support_scores_expected=self.cfg.trainer.algorithm.enable_score_centering,
         )
 
-    def _provisional_normalization(self) -> MinibatchLossNormalization:
+    def _placeholder_normalization(self) -> MinibatchLossNormalization:
         generator_cfg = self.cfg.generator
-        return provisional_normalization(
+        return placeholder_normalization(
             self.cfg.trainer.train_batch_size,
             generator_cfg.n_samples_per_prompt,
             generator_cfg.sampling_params.max_generate_length,
@@ -1240,7 +1240,7 @@ class RayPPOTrainer:
             data.metadata["global_step"] = self.global_step
 
             boundaries = data.metadata["policy_mini_batch_boundaries"]
-            normalization = self._provisional_normalization()
+            normalization = self._placeholder_normalization()
             data = self._normalize_advantages(
                 data, boundaries, [normalization], data.metadata["policy_prompt_boundaries"]
             )
@@ -1262,16 +1262,16 @@ class RayPPOTrainer:
 
         ``training_input`` is the full batch. It gives the loss denominators, and is not trained on again.
         """
-        provisional = self._provisional_normalization()
+        placeholder = self._placeholder_normalization()
         actual = actual_normalization(training_input, training_input.metadata["policy_prompt_boundaries"])
-        loss_scale = gradient_scale(self.cfg.trainer.algorithm.loss_reduction, provisional, actual)
+        loss_scale = gradient_scale(self.cfg.trainer.algorithm.loss_reduction, placeholder, actual)
         with Timer("policy_train", self.all_timings):
             grad_norm = self.dispatch.optim_step("policy", grad_scale=loss_scale)
 
         status = merge_backward_metrics(
             [worker_metrics for worker_metrics, _ in round_metrics],
             loss_scale=loss_scale,
-            token_scale=gradient_scale("token_mean", provisional, actual),
+            token_scale=gradient_scale("token_mean", placeholder, actual),
         )
         finalize_minibatch_rollout_logprob_diff_std(status)
         if grad_norm is not None:
