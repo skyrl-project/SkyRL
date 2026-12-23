@@ -21,8 +21,11 @@ uv run --isolated --extra fsdp --extra harbor --extra skycap \
   generator.inference_engine.served_model_name=policy \
   generator.step_wise_trajectories=true generator.merge_stepwise_output=false \
   trainer.algorithm.max_seq_len=32768 \
-  data.train_data="['/path/to/harbor/tasks']"
+  data.train_data="['/path/to/harbor/tasks']" \
+  trainer.eval_interval=-1
 ```
+
+`trainer.eval_interval=-1` turns eval off; [Eval](#eval) says how to run it.
 
 The rest of the configuration is the sibling's: `harbor_trial_config` holds
 Harbor's `TrialConfig`, with defaults from `../harbor/harbor_trial_config/default.yaml`.
@@ -31,6 +34,29 @@ the idle TTL, the renderer pool size, which paths train and how agents inside
 remote sandboxes reach skycap ([below](#agents-inside-remote-sandboxes)).
 skycap renders every prompt, so `generator.chat_template_kwargs` (e.g.
 `generator.chat_template_kwargs.reasoning_effort=0.9`) goes to its renderer.
+
+### Eval
+
+With `data.val_data` set and `trainer.eval_interval > 0`, SkyRL's eval runs its
+trials through the same generator. Two things differ from training:
+
+- **Each trial is scored on its own.** In training, `harbor/masking.py` masks a
+  task's whole group when one of its trials failed, or when at least
+  `generator.timeout_mask_instance_fraction` (0.25) of them timed out; below that,
+  only the timed-out trials are masked. In eval, a trial that timed out or failed
+  scores 0 alone, and the task's other trials keep their rewards. The counts reach
+  W&B as `eval/all/generate/skycap/num_timeout_trajectories` and
+  `eval/all/generate/skycap/num_error_trajectories`.
+- **Eval samples with `generator.sampling_params`.** skycap applies them to every
+  call, so the trainer's logprobs match what was sampled. The entrypoint raises at
+  startup when `generator.eval_sampling_params` differ in temperature, top_p, top_k
+  or min_p.
+
+The trials of both phases go to `<trials_dir>/<phase>/global_step_<N>/`, so a
+step's held-out trajectories can be read apart from its training ones.
+
+Eval metrics are grouped by the directories in `data.val_data`
+(`eval/<directory name>/avg_score`, `pass_at_<n>`).
 
 ## Which paths train
 
