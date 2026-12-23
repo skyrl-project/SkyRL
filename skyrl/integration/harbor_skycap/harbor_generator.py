@@ -195,6 +195,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         uri = self.inference_engine_client.lora_uri
         if uri is not None and uri != self._lora_uri:
             await self._set_lora_uri(uri)
+            if uri != self._lora_uri:  # with early backward, each prompt's call gets here
+                logger.info(f"skycap's model calls now name the adapter {uri}")
             self._lora_uri = uri
 
     async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
