@@ -26,7 +26,7 @@ import re
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -108,6 +108,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         records: Optional[RecordLog] = None,
         include_images: bool = False,
         check_first_batch: bool = True,
+        set_lora_uri: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> None:
         """
         Args:
@@ -121,6 +122,10 @@ class HarborSkycapGenerator(GeneratorInterface):
             include_images: the model takes images; each row carries its path's ``pixel_values`` and ``image_grid_thw``.
             check_first_batch: raise when not one trajectory of the first ``generate`` call has anything to train
                 (``skycap.check_first_batch``).
+            set_lora_uri: tells the skycap servers which adapter their model calls name, for an external service that
+                loads adapters by URI (``lora.sync_mode=uri``). Called with ``inference_engine_client.lora_uri`` when a
+                batch starts after a weight sync. Trajectories still open then move to the new adapter, as they do with
+                local engines.
         """
         # Imported here too, so a bad import path fails at startup rather than at the first finish.
         load_rule(train_paths)
@@ -142,8 +147,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         self.inference_engine_client = inference_engine_client
         self.records = records
         served = generator_cfg.inference_engine.served_model_name
-        if served is None or "/" in served:
-            raise ValueError("generator.inference_engine.served_model_name must be set, without '/'")
+        if not served:
+            raise ValueError("generator.inference_engine.served_model_name must be set")
         self._served_model_name = served
 
         self._template = deepcopy(harbor_cfg)
@@ -154,12 +159,15 @@ class HarborSkycapGenerator(GeneratorInterface):
             # Harbor's mini-swe-agent refuses to start unless this process's environment holds a key for the
             # model's provider, and ``hosted_vllm`` has none it knows; skycap checks no key.
             os.environ.setdefault("MSWEA_API_KEY", PLACEHOLDER_API_KEY)
-        agent["model_name"] = f"hosted_vllm/{served}"
+        # Only a label for the agent, which must not contain '/': skycap sends the engine its own model name.
+        agent["model_name"] = f"hosted_vllm/{served.split('/')[-1]}"
         kwargs = agent.setdefault("kwargs", {})
         # skycap has the tokens exactly; asking Harbor for them too is what forces the sibling to ban summarization.
         kwargs.pop("collect_rollout_details", None)
         self.include_images = include_images
         self._check_first_batch = check_first_batch
+        self._set_lora_uri = set_lora_uri
+        self._lora_uri: Optional[str] = None
         self._first_batch_done = False
         self._rate_limiter = create_rate_limiter(getattr(generator_cfg, "rate_limit", None))
 
@@ -175,6 +183,15 @@ class HarborSkycapGenerator(GeneratorInterface):
             return None
         return build_vllm_cache_salt(weight_version, self._served_model_name)
 
+    async def _sync_lora_uri(self) -> None:
+        """Pass the adapter of the last weight sync on to the skycap servers."""
+        if self._set_lora_uri is None:
+            return
+        uri = self.inference_engine_client.lora_uri
+        if uri is not None and uri != self._lora_uri:
+            await self._set_lora_uri(uri)
+            self._lora_uri = uri
+
     async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
         prompts = input_batch["prompts"]
         trajectory_ids = input_batch["trajectory_ids"]
@@ -186,6 +203,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         step = getattr(metadata, "global_step", None)
         phase = getattr(metadata, "training_phase", "train")
         cache_salt = self._cache_salt()
+        await self._sync_lora_uri()
 
         outcomes: List[Optional[TrialOutcome]] = [None] * len(prompts)
         attempts = [TrialAttempts() for _ in prompts]

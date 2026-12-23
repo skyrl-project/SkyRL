@@ -34,6 +34,20 @@ counts the tokens whose FP32 logprobs differ, and it must be 0. `RESULTS.md` has
 In fully async training with `trainer.fully_async.max_staleness_steps` above 0, the count is not 0: rollouts use older
 weights than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0`.
 
+## Tmax: multi-turn terminal tasks
+
+`run_tmax.sh` trains with the Tmax recipe (`examples/train_integrations/harbor_skycap/tmax`): agents solve terminal tasks
+in Daytona sandboxes, and skycap captures the tokens of each model call. The loss is the recipe's `dppo_capped`. The
+script uses per-request LoRA, and its defaults are a 2-step smoke run.
+
+- `ROLLOUT=local` samples on vLLM engines of this environment. The mismatch count must be 0.
+- `ROLLOUT=remote` samples on an inference service through `/v1/completions`. The trainer uploads the adapter after each
+  step, and each request names the adapter. The count is 0 only if the service runs this folder's vLLM build and engine
+  settings. Otherwise the loss corrects the difference with the ratio of the trainer and rollout probabilities.
+- `EARLY_BACKWARD=N` sets `trainer.early_backward_min_prompts`. It needs `ROLLOUT=remote`.
+
+The environment needs the `tmax` extra: `uv run --frozen --project examples/train/qwen4_bit_exact --extra tmax`.
+
 ## How it works
 
 | File | Content |
@@ -43,7 +57,7 @@ weights than the trainer, so their logprobs differ. To check fully async trainin
 | `layers.py`, `model.py` | The Megatron layer forward on those ops, and the provider and bridge subclasses that use it. |
 | `logprobs.py` | The `vllm_bit_exact` LM-head backend. |
 | `config.py` | The config checks, and the engine settings that the trainer copies. |
-| `main.py`, `main_dapo.py` | Apply `config.py`, then run the stock SkyRL entrypoints. |
+| `main.py`, `main_dapo.py`, `main_tmax.py` | Apply `config.py`, then run the stock SkyRL entrypoints. |
 
 The trainer calls the kernels of the installed vLLM. So one vLLM pin gives the engine and the trainer the same kernels.
 
@@ -72,7 +86,7 @@ Router adapters and `experts_shared_outer_loras` are not supported.
 ## Tests
 
 ```bash
-uv run --frozen --project examples/train/qwen4_bit_exact --extra dev pytest examples/train/qwen4_bit_exact/tests --ignore=examples/train/qwen4_bit_exact/tests/gpu
+uv run --frozen --project examples/train/qwen4_bit_exact --extra dev --extra tmax pytest examples/train/qwen4_bit_exact/tests --ignore=examples/train/qwen4_bit_exact/tests/gpu
 ```
 
 Run each file in `tests/gpu` in its own process with `VLLM_BATCH_INVARIANT=1`.

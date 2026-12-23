@@ -9,6 +9,7 @@ exact tokens instead of re-rendering what the model sampled.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import queue
@@ -122,6 +123,22 @@ def join_pieces(pieces: Sequence[str]) -> tuple[str, list[int]]:
         offsets.append(cursor)
         cursor += len(piece.encode("utf-8"))
     return "".join(pieces), offsets
+
+
+def _tiktoken_pieces(tokenizer: Any, token_ids: Sequence[int], context: Sequence[int]) -> list[str] | None:
+    """What each token adds to the decoded text, for a tokenizer built on a ``tiktoken.Encoding`` (Qwen4, Kimi).
+
+    None for any other tokenizer. As with ``DecodeStream``, a token that ends inside a character adds nothing, and
+    the token that completes the character adds all of it.
+    """
+    encoding = getattr(tokenizer, "model", None)
+    token_bytes = getattr(encoding, "decode_single_token_bytes", None)
+    if token_bytes is None:
+        return None
+    stream = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    for token in context:
+        stream.decode(token_bytes(int(token)))
+    return [stream.decode(token_bytes(int(token))) for token in token_ids]
 
 
 def tool_call_id(completion_ids: Sequence[int], index: int) -> str:
@@ -422,6 +439,9 @@ class RenderersRenderer:
         with self._checkout() as (_, tokenizer):
             backend = getattr(tokenizer, "backend_tokenizer", None) or getattr(tokenizer, "_tokenizer", None)
             if backend is None:
+                pieces = _tiktoken_pieces(tokenizer, token_ids, context)
+                if pieces is not None:
+                    return join_pieces(pieces)
                 raise TypeError(f"decoding token spans needs a fast tokenizer; {self.name} loaded a slow one")
             stream = DecodeStream(skip_special_tokens=False)
             for token in context:

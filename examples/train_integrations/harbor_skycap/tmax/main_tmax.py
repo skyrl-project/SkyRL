@@ -14,10 +14,15 @@ from examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap im
 from examples.train_integrations.harbor_skycap.tmax.dppo_capped import register_dppo_capped
 
 
-def main() -> None:
+def register_loss() -> None:
+    """Register ``dppo_capped`` with the cap of ``DPPO_RATIO_CAP``. Call it before Ray starts."""
     ratio_cap = float(os.environ.get("DPPO_RATIO_CAP", "10"))
     if ratio_cap != 0:
         register_dppo_capped(ratio_cap)
+
+
+def main() -> None:
+    register_loss()
     harbor_skycap_main()
 
 

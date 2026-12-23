@@ -11,6 +11,8 @@ routes to agents inside remote sandboxes: the actor builds its own ``Exposure``
 from the name and kwargs, and skycap opens and closes it with the server.
 """
 
+import asyncio
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,6 +27,16 @@ from skyrl.backends.skyrl_train.inference_servers.common import (
 )
 
 
+@dataclass
+class ExternalCompletions:
+    """An external inference service that skycap calls through ``/v1/completions`` instead of SkyRL's router
+    (``generator.inference_engine.external_*``)."""
+
+    api_key_env: Optional[str] = None
+    extra_body: Dict[str, Any] = field(default_factory=dict)
+    lora_uri_field: Optional[str] = None
+
+
 @ray.remote(num_cpus=0)
 class SkycapServerActor:
     def __init__(
@@ -34,16 +46,28 @@ class SkycapServerActor:
         ttl: float,
         exposure: Optional[Tuple[str, Dict[str, Any]]] = None,
         sample_support_logprobs: bool = False,
+        external: Optional[ExternalCompletions] = None,
     ) -> None:
         from skycap import CaptureService
         from skycap.exposure import load_exposure
 
-        from .engine import SkyRLEngine
+        from .engine import CompletionsEngine, SkyRLEngine
 
         node_ip = get_node_ip()
+        if external is None:
+            self.engine = SkyRLEngine(sample_support_logprobs=sample_support_logprobs)
+        else:
+            self.engine = CompletionsEngine(extra_body=external.extra_body, lora_uri_field=external.lora_uri_field)
+            if external.api_key_env:
+                # Read here, so the token is in no actor argument.
+                if not os.environ.get(external.api_key_env):
+                    raise RuntimeError(
+                        f"Environment variable {external.api_key_env} (inference API key) is not set on {node_ip}"
+                    )
+                settings = {**settings, "api_key": os.environ[external.api_key_env]}
         self.service = CaptureService(
             mode="tokens",
-            engine=SkyRLEngine(sample_support_logprobs=sample_support_logprobs),
+            engine=self.engine,
             record_dir=record_dir,
             ttl=ttl,
             host=default_bind_host(node_ip),
@@ -59,6 +83,9 @@ class SkycapServerActor:
     def stop(self, timeout: float) -> bool:
         return self.service.stop(timeout)
 
+    def set_lora_uri(self, uri: str) -> None:
+        self.engine.lora_uri = uri
+
 
 @dataclass
 class SkycapServers:
@@ -69,6 +96,10 @@ class SkycapServers:
     pg: Any
     stop_timeout: float = 600.0
     _stopped: bool = field(default=False, repr=False)
+
+    async def set_lora_uri(self, uri: str) -> None:
+        """Make every server's model calls from now on name the adapter at ``uri`` (``ExternalCompletions``)."""
+        await asyncio.gather(*[actor.set_lora_uri.remote(uri) for actor in self.actors])
 
     def stop(self) -> None:
         """Stop every server, writing the trajectories still in memory. Idempotent."""
@@ -95,6 +126,7 @@ def start_servers(
     exposure: Optional[str] = None,
     exposure_kwargs: Optional[Dict[str, Any]] = None,
     sample_support_logprobs: bool = False,
+    external: Optional[ExternalCompletions] = None,
 ) -> SkycapServers:
     """``num_servers`` skycap servers in token mode, in front of SkyRL's router.
 
@@ -102,6 +134,7 @@ def start_servers(
     ``exposure`` names a ``skycap.exposure`` way in for agents in remote sandboxes, built in each actor
     with ``exposure_kwargs``; for ``external_host``, server ``i`` gets ``port + i``.
     ``sample_support_logprobs`` asks the engine for the sampler's logprob of each support member.
+    ``external`` calls an external service's ``/v1/completions`` at ``upstream_url`` instead of the router.
     """
     if num_servers < 1:
         raise ValueError("skycap.num_servers must be at least 1")
@@ -111,7 +144,9 @@ def start_servers(
         SkycapServerActor.options(
             num_cpus=num_cpus_per_server,
             scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=i),
-        ).remote(settings, record_dir, ttl, exposure_for(exposure, exposure_kwargs, i), sample_support_logprobs)
+        ).remote(
+            settings, record_dir, ttl, exposure_for(exposure, exposure_kwargs, i), sample_support_logprobs, external
+        )
         for i in range(num_servers)
     ]
     try:

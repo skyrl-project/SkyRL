@@ -597,9 +597,7 @@ def test_the_generator_refuses_configs_it_cannot_serve() -> None:
     with pytest.raises(ValueError, match="merge_stepwise_output"):
         HarborSkycapGenerator(generator_cfg(merge_stepwise_output=True), {}, ["http://x"])
     with pytest.raises(ValueError, match="served_model_name"):
-        HarborSkycapGenerator(
-            generator_cfg(inference_engine=SimpleNamespace(served_model_name="a/b")), {}, ["http://x"]
-        )
+        HarborSkycapGenerator(generator_cfg(inference_engine=SimpleNamespace(served_model_name=None)), {}, ["http://x"])
     with pytest.raises(ValueError, match="pkg.module:function"):
         HarborSkycapGenerator(generator_cfg(), {}, ["http://x"], train_paths="longest")
     with pytest.raises(ModuleNotFoundError):
