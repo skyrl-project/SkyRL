@@ -1,7 +1,7 @@
 """Backward passes on a part of the training batch, before the rest of its rollouts are finished.
 
-`RayPPOTrainer` uses this with `trainer.early_backward_min_microbatches`. The training stays synchronous: the
-weights change once per step, after all rollouts of the step.
+`RayPPOTrainer` uses this with `trainer.early_backward_min_prompts`. The training stays synchronous: the weights change
+once per step, after all rollouts of the step.
 
 The policy loss of a step is a sum over tokens, divided by one denominator of the whole batch (tokens, sequences or
 prompts, depending on `trainer.algorithm.loss_reduction`). That denominator is known only when the last rollout is
@@ -22,7 +22,6 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     count_trained_prompts,
 )
 from skyrl.backends.skyrl_train.workers.worker_utils import MINIBATCH_SUM_METRICS
-from skyrl.train.generators.base import GeneratorOutput
 
 # The advantage of a row depends only on the rows of the same prompt.
 _PER_PROMPT_ESTIMATORS = (AdvantageEstimator.GRPO, AdvantageEstimator.RLOO, AdvantageEstimator.MAXRL)
@@ -43,10 +42,12 @@ _NUM_TOKENS = "policy/rollout_train_logprobs_num_tokens"
 def validate_early_backward_cfg(cfg: Any) -> None:
     """Reject the settings with which a partial backward would not add up to the full batch's gradient."""
     trainer, algorithm = cfg.trainer, cfg.trainer.algorithm
-    min_microbatches = trainer.early_backward_min_microbatches
+    min_prompts = trainer.early_backward_min_prompts
     megatron = trainer.strategy == "megatron"
     rejected = {
-        f"early_backward_min_microbatches={min_microbatches}: it must be above 0": min_microbatches <= 0,
+        f"early_backward_min_prompts={min_prompts}: it must be between 1 and train_batch_size": not (
+            1 <= min_prompts <= trainer.train_batch_size
+        ),
         "policy_mini_batch_size != train_batch_size: it does one optimizer step per training batch": (
             trainer.policy_mini_batch_size != trainer.train_batch_size
         ),
@@ -75,20 +76,7 @@ def validate_early_backward_cfg(cfg: Any) -> None:
     }
     reasons = [reason for reason, is_rejected in rejected.items() if is_rejected]
     if reasons:
-        raise ValueError("trainer.early_backward_min_microbatches does not support: " + "; ".join(reasons))
-
-
-def filled_microbatches(generator_output: GeneratorOutput, trainer_cfg: Any, dp_size: int) -> float:
-    """How many micro-batches these rollouts fill on each data-parallel rank."""
-    lengths = [
-        len(prompt) + len(response)
-        for prompt, response in zip(generator_output["prompt_token_ids"], generator_output["response_ids"])
-    ]
-    max_tokens = trainer_cfg.max_tokens_per_microbatch
-    if max_tokens > 0:
-        # A longer response gets one micro-batch of its own.
-        return sum(min(length, max_tokens) for length in lengths) / max_tokens / dp_size
-    return len(lengths) / trainer_cfg.micro_train_batch_size_per_gpu / dp_size
+        raise ValueError("trainer.early_backward_min_prompts does not support: " + "; ".join(reasons))
 
 
 def placeholder_normalization(num_prompts: int, samples_per_prompt: int, tokens_per_sample: int):

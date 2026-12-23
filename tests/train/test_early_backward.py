@@ -1,4 +1,4 @@
-"""Backward passes on finished prompts (`trainer.early_backward_min_microbatches`) give the full batch's gradient."""
+"""Backward passes on finished prompts (`trainer.early_backward_min_prompts`) give the full batch's gradient."""
 
 import asyncio
 import time
@@ -10,7 +10,6 @@ import torch
 
 from skyrl.backends.skyrl_train.training_batch import pad_training_input_batch
 from skyrl.train.early_backward import (
-    filled_microbatches,
     merge_backward_metrics,
     merge_logprob_check_metrics,
     validate_early_backward_cfg,
@@ -22,7 +21,6 @@ from tests.train.test_rl_callbacks import DummyDataset, _build_test_cfg
 
 NUM_PROMPTS = 4
 SAMPLES = 2
-ANY_PROMPT = 0.01  # A value of `early_backward_min_microbatches` that any finished prompt reaches.
 
 
 class ToyDispatch:
@@ -31,9 +29,6 @@ class ToyDispatch:
     def __init__(self):
         self.logits = torch.linspace(-1, 1, 32, dtype=torch.float64).requires_grad_()
         self.passes, self.applied_grad = [], None
-
-    def dp_size(self, model):
-        return self.get_lcm_dp_size()
 
     def get_lcm_dp_size(self):
         return 3  # Not a divisor of the row counts, so batches carry padding rows.
@@ -55,7 +50,7 @@ class ToyDispatch:
         assert self.applied_grad is None
         loss = -(data["advantages"] * self._logprobs(data) * data["loss_mask"]).sum()
         loss.backward()
-        self.passes.append(data)
+        self.passes.append(len(data["sequences"]))
         return SimpleNamespace(metrics={"policy_loss": loss.item(), "num_microbatches": 1.0})
 
     def optim_step(self, model, grad_scale=None):
@@ -72,13 +67,12 @@ class ToyDispatch:
         pass
 
 
-def _cfg(loss_reduction="token_mean", min_microbatches=None):
+def _cfg(loss_reduction="token_mean", min_prompts=None):
     cfg = _build_test_cfg()
     cfg.trainer.eval_interval = 0
     cfg.trainer.enable_ray_gpu_monitor = False
     cfg.trainer.train_batch_size = cfg.trainer.policy_mini_batch_size = NUM_PROMPTS
-    cfg.trainer.early_backward_min_microbatches = min_microbatches
-    cfg.trainer.micro_train_batch_size_per_gpu = 1
+    cfg.trainer.early_backward_min_prompts = min_prompts
     cfg.trainer.algorithm.policy_loss_type = "rollout_is"
     cfg.trainer.algorithm.advantage_estimator = "grpo"
     cfg.trainer.algorithm.advantage_batch_normalize = False
@@ -94,14 +88,13 @@ def _cfg(loss_reduction="token_mean", min_microbatches=None):
 
 def _output(i):
     """The rollouts of prompt ``i``. Responses have different lengths, so every denominator differs from the
-    placeholder one. Both samples of prompt 2 have the same reward, so the zero-variance filter masks that prompt. The
-    first response of prompt 1 is masked, as a truncated response is."""
+    placeholder one. Both samples of prompt 2 have the same reward, so the zero-variance filter masks that prompt."""
     responses = [[3 + i + j + k for k in range(2 + 3 * i + j)] for j in range(SAMPLES)]
     return {
         "prompt_token_ids": [[5, 6 + i]] * SAMPLES,
         "response_ids": responses,
         "rewards": [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 1.0]][i],
-        "loss_masks": [[int((i, j) != (1, 0))] * len(response) for j, response in enumerate(responses)],
+        "loss_masks": [[1] * len(response) for response in responses],
         "stop_reasons": ["stop"] * SAMPLES,
         "rollout_logprobs": [[-1.0] * len(response) for response in responses],
         "rollout_metrics": {},
@@ -187,8 +180,7 @@ def _train(trainer):
 @pytest.mark.parametrize("loss_reduction", ["token_mean", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean"])
 @pytest.mark.parametrize("waves", [[[0], [1], [2], [3]], [[3], [0, 1, 2]], [[1, 2], [3], [0]], [[0, 1, 2, 3]]])
 def test_accumulated_gradient_equals_the_full_batch_gradient(loss_reduction, waves):
-    full = _trainer(_cfg(loss_reduction))
-    early = _trainer(_cfg(loss_reduction, min_microbatches=ANY_PROMPT), waves)
+    full, early = _trainer(_cfg(loss_reduction)), _trainer(_cfg(loss_reduction, min_prompts=1), waves)
     full_log, early_log = _train(full), _train(early)
 
     # One weight update per step, after every rollout. The first sync is the one before training.
@@ -214,25 +206,14 @@ def test_accumulated_gradient_equals_the_full_batch_gradient(loss_reduction, wav
             assert early_log[key] == pytest.approx(value, rel=1e-5, nan_ok=True), key
 
 
-def test_a_round_waits_for_enough_microbatches_but_not_beyond_the_batch():
-    # A prompt has 2 responses, which fill 2/3 of a micro-batch on each of the 3 ranks.
-    trainer = _trainer(_cfg(min_microbatches=1.9), [[0, 1, 3], [2]])
+def test_a_round_waits_for_min_prompts_but_not_beyond_the_batch():
+    trainer = _trainer(_cfg(min_prompts=3), [[0, 1, 3], [2]])
     _train(trainer)
     assert trainer.events == ["sync", [0, 1, 3], [2], "optim_step", "sync"]
 
 
-def test_filled_microbatches():
-    cfg = _cfg().trainer
-    output = _output(1)  # Two responses, of 7 and 8 tokens with their prompt.
-    assert filled_microbatches(output, cfg, dp_size=2) == 1.0
-    cfg.max_tokens_per_microbatch = 10
-    assert filled_microbatches(output, cfg, dp_size=2) == pytest.approx(15 / 10 / 2)
-    cfg.max_tokens_per_microbatch = 4  # A response longer than a micro-batch still fills only one.
-    assert filled_microbatches(output, cfg, dp_size=2) == 1.0
-
-
 def test_generate_time_ends_with_the_last_rollout_not_with_the_backward():
-    trainer = _trainer(_cfg(min_microbatches=ANY_PROMPT), [[0, 1, 2, 3]])
+    trainer = _trainer(_cfg(min_prompts=1), [[0, 1, 2, 3]])
     generate, backward = trainer.generator.generate, trainer._backward_on_prompts
 
     async def _generate(input_batch, disable_tqdm=False):
@@ -251,7 +232,7 @@ def test_generate_time_ends_with_the_last_rollout_not_with_the_backward():
 
 
 def test_failed_rollout_ends_the_step_and_cancels_the_others():
-    trainer = _trainer(_cfg(min_microbatches=1), [[0], [1, 2, 3]])
+    trainer = _trainer(_cfg(min_prompts=2), [[0], [1, 2, 3]])
     generate = trainer.generator.generate
 
     async def _generate(input_batch, disable_tqdm=False):
@@ -268,7 +249,7 @@ def test_failed_rollout_ends_the_step_and_cancels_the_others():
 
 
 def test_failed_backward_restores_the_step_metrics():
-    trainer = _trainer(_cfg(min_microbatches=ANY_PROMPT))
+    trainer = _trainer(_cfg(min_prompts=1))
     trainer.all_metrics = {"kept": 1}
     trainer.dispatch.forward_backward_from_staged = MagicMock(side_effect=RuntimeError("boom"))
     with pytest.raises(RuntimeError, match="boom"):
@@ -282,9 +263,9 @@ def test_trainers_with_their_own_loop_are_rejected():
             pass
 
     with pytest.raises(ValueError, match="_OwnLoop: it has its own `train`"):
-        _trainer(_cfg(min_microbatches=ANY_PROMPT), trainer_cls=_OwnLoop)
+        _trainer(_cfg(min_prompts=1), trainer_cls=_OwnLoop)
 
-    cfg = _cfg(min_microbatches=ANY_PROMPT)
+    cfg = _cfg(min_prompts=1)
     cfg.trainer.fully_async.enabled = True
     with pytest.raises(ValueError, match="option of the synchronous trainer"):
         _trainer(cfg, trainer_cls=FullyAsyncRayPPOTrainer)
@@ -344,7 +325,8 @@ def test_backward_metrics_are_reduced_by_kind():
 @pytest.mark.parametrize(
     "path, value, match",
     [
-        ("trainer.early_backward_min_microbatches", 0, "above 0"),
+        ("trainer.early_backward_min_prompts", 0, "between 1 and"),
+        ("trainer.early_backward_min_prompts", NUM_PROMPTS + 1, "between 1 and"),
         ("trainer.fully_async.enabled", True, "fully_async"),
         ("trainer.policy_mini_batch_size", NUM_PROMPTS // 2, "policy_mini_batch_size"),
         ("trainer.algorithm.dynamic_sampling.type", "replace", "dynamic_sampling"),
@@ -358,7 +340,7 @@ def test_backward_metrics_are_reduced_by_kind():
     ],
 )
 def test_settings_that_need_the_full_batch_are_rejected(path, value, match):
-    cfg = _cfg(min_microbatches=ANY_PROMPT)
+    cfg = _cfg(min_prompts=1)
     cfg.trainer.placement.colocate_all = False
     validate_early_backward_cfg(cfg)
     *parents, leaf = path.split(".")

@@ -69,7 +69,6 @@ from skyrl.train.dataset.preprocess import (
 )
 from skyrl.train.early_backward import (
     actual_normalization,
-    filled_microbatches,
     gradient_scale,
     merge_backward_metrics,
     merge_logprob_check_metrics,
@@ -330,12 +329,12 @@ class RayPPOTrainer:
         callbacks: Optional[List[TrainingCallback]] = None,
     ):
         self.cfg = cfg
-        if cfg.trainer.early_backward_min_microbatches is not None:
+        if cfg.trainer.early_backward_min_prompts is not None:
             validate_early_backward_cfg(cfg)
             for name in ("train", "generate", "generate_on_input_batch"):
                 if getattr(type(self), name) is not getattr(RayPPOTrainer, name):
                     raise ValueError(
-                        f"trainer.early_backward_min_microbatches does not support {type(self).__name__}: "
+                        f"trainer.early_backward_min_prompts does not support {type(self).__name__}: "
                         f"it has its own `{name}`"
                     )
         self.colocate_all = cfg.trainer.placement.colocate_all
@@ -621,7 +620,7 @@ class RayPPOTrainer:
                         # 1.1. generation phase
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.resume()
-                        early_backward = self.cfg.trainer.early_backward_min_microbatches is not None
+                        early_backward = self.cfg.trainer.early_backward_min_prompts is not None
                         if early_backward:
                             # Also runs forward and backward on every rollout; only the optimizer step is left.
                             generator_output, early_backward_metrics = await self._generate_with_early_backward(
@@ -1139,9 +1138,8 @@ class RayPPOTrainer:
     ) -> Tuple[GeneratorOutput, List[Tuple[Dict[str, float], Dict[str, float]]]]:
         """Generate the rollouts of the step, and accumulate the gradient of the finished ones meanwhile.
 
-        Each round waits until the finished prompts fill ``early_backward_min_microbatches`` micro-batches per
-        data-parallel rank (or until no rollout is left), takes every prompt that is finished at that moment, and runs
-        the backward on them.
+        Each round waits until all samples of ``early_backward_min_prompts`` prompts are finished (or of the remaining
+        prompts, if fewer), takes every prompt that is finished at that moment, and runs the backward on them.
 
         Returns the output of the full batch in the order of ``input_batch``, and the metrics of each round from
         :meth:`_backward_on_prompts`.
@@ -1168,18 +1166,14 @@ class RayPPOTrainer:
         tasks = [asyncio.create_task(_generate_prompt(start, end)) for start, end in boundaries]
         index = {task: i for i, task in enumerate(tasks)}
         pending, round_metrics = set(tasks), []
-        min_microbatches = self.cfg.trainer.early_backward_min_microbatches
-        dp_size = self.dispatch.dp_size("policy")
         try:
             while pending:
                 finished: List[int] = []
-                filled = 0.0
                 with Timer("wait_for_rollouts", self.all_timings), deadline.operation("generate"):
-                    while pending and filled < min_microbatches:
+                    while pending and len(finished) < self.cfg.trainer.early_backward_min_prompts:
                         done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                         for task in done:
-                            # `result` raises the error of a failed rollout.
-                            filled += filled_microbatches(task.result(), self.cfg.trainer, dp_size)
+                            task.result()  # Raises the error of a failed rollout.
                             finished.append(index[task])
                 if not pending:
                     self.all_timings["generate"] = self.all_timings.get("generate", 0.0) + last_finish_time - start_time

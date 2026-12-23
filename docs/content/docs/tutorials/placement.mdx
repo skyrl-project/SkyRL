@@ -77,15 +77,15 @@ also consider `trainer.policy.fsdp_config.cpu_offload=true`.
 
 ## Training on Finished Rollouts Early
 
-With `colocate_all=false`, the training GPUs of the synchronous trainer are idle until the slowest rollout of the step is finished. Set `trainer.early_backward_min_microbatches=N` to use that time:
+With `colocate_all=false`, the training GPUs of the synchronous trainer are idle until the slowest rollout of the step is finished. Set `trainer.early_backward_min_prompts=N` to use that time:
 
-1. The trainer waits until the finished prompts fill `N` micro-batches on each data-parallel rank. A prompt is finished when all its samples are. `max_tokens_per_microbatch` gives the size of a micro-batch.
+1. The trainer waits until all samples of `N` prompts are finished.
 2. It runs forward and backward on all prompts that are finished at that moment. The gradients add up.
 3. It repeats this until the training batch is complete. Then it runs one optimizer step and syncs the weights.
 
 This is still synchronous training. All rollouts of a step come from the same weights, and the weights change once, after the last rollout. The update is the same as without the option, up to floating-point rounding.
 
-- `1` is a good first value. A smaller `N` starts earlier, but splits the batch into more passes, which pack less well.
+- A small `N` starts earlier, but splits the batch into more passes, which pack less well.
 - `timing/wait_for_rollouts` is the time the training GPUs still wait. `timing/early_backward` is the time of all passes. The last pass starts after the last rollout, so it is not part of `timing/generate`.
 - `trainer/early_backward_rounds` is the number of passes, and `trainer/early_backward_prompts_in_last_round` is the number of prompts in the last one.
 - It needs `policy_mini_batch_size=train_batch_size`. The trainer rejects settings that need the full batch: `advantage_batch_normalize`, a critic, entropy, KL and draft (MTP) losses, `loss_reduction=token_mean_legacy`, `update_epochs_per_batch > 1` and dynamic sampling. Defaults to `null` (off).
