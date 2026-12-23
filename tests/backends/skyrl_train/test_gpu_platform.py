@@ -13,6 +13,7 @@ import torch
 from skyrl.backends.skyrl_train.gpu_platform import (
     check_driver_device_masks,
     default_vllm_attention_backend,
+    default_vllm_extensible_kv_cache,
     is_rocm,
     ray_masks_amd_gpus,
     rocm_unsupported,
@@ -42,6 +43,14 @@ def test_default_vllm_attention_backend_is_triton_on_rocm(rocm):
 
 def test_default_vllm_attention_backend_leaves_the_choice_to_vllm_on_a_cuda_build(not_rocm):
     assert default_vllm_attention_backend() is None
+
+
+def test_default_vllm_extensible_kv_cache_is_off_on_rocm(rocm):
+    assert default_vllm_extensible_kv_cache() is False
+
+
+def test_default_vllm_extensible_kv_cache_leaves_the_choice_to_vllm_on_a_cuda_build(not_rocm):
+    assert default_vllm_extensible_kv_cache() is None
 
 
 @pytest.mark.parametrize(

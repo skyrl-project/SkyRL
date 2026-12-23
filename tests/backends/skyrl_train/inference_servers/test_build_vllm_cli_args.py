@@ -225,6 +225,39 @@ def test_engine_init_kwargs_override_the_rocm_attention_backend(monkeypatch, cho
 
 
 @pytest.mark.vllm
+def test_extensible_kv_cache_is_off_on_rocm_for_every_engine_role(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+    cfg = SkyRLTrainConfig()
+
+    assert build_vllm_cli_args(cfg).enable_extensible_kv_cache is False
+    frozen = build_frozen_vllm_cli_args("Qwen/Qwen3-32B", cfg.generator.inference_engine, seed=0)
+    assert frozen.enable_extensible_kv_cache is False
+
+
+@pytest.mark.vllm
+def test_extensible_kv_cache_is_left_to_vllm_on_a_cuda_build(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+
+    assert build_vllm_cli_args(SkyRLTrainConfig()).enable_extensible_kv_cache is None  # vLLM's unset value
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("chosen", [True, None])
+def test_engine_init_kwargs_override_the_rocm_extensible_kv_cache(monkeypatch, chosen):
+    import torch
+
+    monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+    cfg = SkyRLTrainConfig()
+    cfg.generator.inference_engine.engine_init_kwargs = {"enable_extensible_kv_cache": chosen}
+
+    assert build_vllm_cli_args(cfg).enable_extensible_kv_cache is chosen  # null leaves the choice to vLLM
+
+
+@pytest.mark.vllm
 def test_default_logprobs_mode_is_processed_logprobs():
     args = build_vllm_cli_args(SkyRLTrainConfig())
 

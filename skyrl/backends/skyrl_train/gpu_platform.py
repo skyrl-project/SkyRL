@@ -42,6 +42,23 @@ def default_vllm_attention_backend() -> Optional[str]:
     return ROCM_VLLM_ATTENTION_BACKEND if is_rocm() else None
 
 
+def default_vllm_extensible_kv_cache() -> Optional[bool]:
+    """Returns the ``enable_extensible_kv_cache`` value SkyRL selects for a vLLM engine, or None for vLLM's own.
+
+    None on a CUDA build. False on ROCm: with vLLM's default, the extensible KV cache, an engine that shares
+    its GPUs with the trainer takes memory until a GPU is full. In that mode vLLM sizes the KV cache after
+    warmup and lets PyTorch reserve everything that was free when the engine started, which is before the
+    trainer is on the GPU. Measured with vLLM 0.35.0 on MI355X (288 GiB a GPU) with a 35B model at
+    ``gpu_memory_utilization`` 0.7, a budget of 201.6 GiB: with the extensible cache an engine process reached
+    269 GiB in the fifth step's generation and the run stopped with the GPU out of memory, three runs of three;
+    with it off the same run was at step 28 without stopping and the process had peaked at 261 GiB.
+
+    The value is a default: ``generator.inference_engine.engine_init_kwargs.enable_extensible_kv_cache``
+    overrides it, and null there leaves the choice to vLLM.
+    """
+    return False if is_rocm() else None
+
+
 def ray_masks_amd_gpus(env: Optional[Mapping[str, str]] = None) -> bool:
     """Returns True when Ray writes a per-process ``HIP_VISIBLE_DEVICES`` for GPU actors on an AMD node.
 
