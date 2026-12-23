@@ -10,6 +10,10 @@ from skyrl.train.config import SkyRLTrainConfig
 # The policy workers import it to build the bit-exact model.
 MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
 
+# The engine's batch-invariant sparse attention (vLLM's bi_qsa_superblock128_meta) attends to nothing from this position
+# on: the generated tokens are garbage and their logprobs are not finite.
+MAX_ENGINE_LEN = 16384
+
 
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
     """Check ``cfg``, fill in the values that follow from it, and set the environment that the workers inherit."""
@@ -62,6 +66,13 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
             f"{name} needs generator.inference_engine.engine_init_kwargs.kv_cache_dtype=nvfp4 and "
             f"engine_init_kwargs.attention_config.indexer_kv_dtype=fp8, got {kv_dtype!r} and {indexer_dtype!r}"
         )
+    if cfg.generator.inference_engine.run_engines_locally:
+        max_model_len = engine_kwargs.get("max_model_len")
+        if max_model_len is None or int(max_model_len) > MAX_ENGINE_LEN:
+            raise ValueError(
+                f"{name} needs generator.inference_engine.engine_init_kwargs.max_model_len of at most "
+                f"{MAX_ENGINE_LEN}, got {max_model_len}: the engine's output is broken past that length"
+            )
     # The engines' attention must run unsplit, and the trainer must know their expert parallel size: an engine at
     # EP n sums its MoE output from n per-rank partials.
     engine = cfg.generator.inference_engine

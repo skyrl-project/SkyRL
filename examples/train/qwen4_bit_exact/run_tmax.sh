@@ -11,7 +11,7 @@
 #     INFERENCE_API_KEY=<key> SANDBOX_OWNER=<you> MODEL_PATH=... bash examples/train/qwen4_bit_exact/run_tmax.sh
 #
 # The defaults are a 2-step smoke run. The recipe's own scale: NUM_PROMPTS=8 GROUP_SIZE=32 STEPS=500
-# MAX_MODEL_LEN=67584 TURN_TOKENS=16384 AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true.
+# MAX_MODEL_LEN=67584 (remote only; local engines take at most 16384) TURN_TOKENS=16384 AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true.
 #
 # EARLY_BACKWARD=N (remote only) starts the backward passes when all samples of N prompts are finished, while the other
 # trials still run (trainer.early_backward_min_prompts). Local engines share the trainer's GPUs, which are then never idle.
@@ -30,7 +30,8 @@ NUM_GPUS="${NUM_GPUS:-1}"
 NUM_PROMPTS="${NUM_PROMPTS:-2}"
 GROUP_SIZE="${GROUP_SIZE:-4}"
 STEPS="${STEPS:-2}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+# The local engines' bit-exact attention is broken past 16384 tokens (config.py rejects more).
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-$([[ "$ROLLOUT" == local ]] && echo 16384 || echo 32768)}"
 TURN_TOKENS="${TURN_TOKENS:-4096}"
 AGENT_STEPS="${AGENT_STEPS:-16}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-8}"
