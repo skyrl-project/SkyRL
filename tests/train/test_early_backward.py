@@ -1,25 +1,24 @@
-"""Backward passes on finished groups (`trainer.fully_async.early_backward_min_groups`) give the full batch's gradient."""
+"""Backward passes on finished prompts (`trainer.early_backward_min_prompts`) give the full batch's gradient."""
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from skyrl.backends.skyrl_train.training_batch import pad_training_input_batch
 from skyrl.train.early_backward import (
     merge_backward_metrics,
     merge_logprob_check_metrics,
     validate_early_backward_cfg,
 )
-from skyrl.train.fully_async_trainer import (
-    FullyAsyncRayPPOTrainer,
-    GeneratedOutputGroup,
-)
-from skyrl.train.utils.async_utils import BackgroundFailure
+from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+from skyrl.train.generators.utils import concatenate_generator_outputs
+from skyrl.train.trainer import RayPPOTrainer
 from tests.train.test_rl_callbacks import DummyDataset, _build_test_cfg
 
-NUM_GROUPS = 4
+NUM_PROMPTS = 4
 SAMPLES = 2
 
 
@@ -29,16 +28,17 @@ class ToyDispatch:
     def __init__(self):
         self.logits = torch.linspace(-1, 1, 32, dtype=torch.float64).requires_grad_()
         self.passes, self.applied_grad = [], None
-        self.save_weights_for_sampler = AsyncMock()
 
     def get_lcm_dp_size(self):
         return 3  # Not a divisor of the row counts, so batches carry padding rows.
 
     def stage_data(self, model, data, boundaries):
-        return [data[start:end] for start, end in boundaries]
+        # As in the real dispatch, each mini-batch is padded to the data-parallel size.
+        batches = [data[start:end] for start, end in boundaries]
+        return [pad_training_input_batch(batch, -len(batch) % self.get_lcm_dp_size()) for batch in batches]
 
     def _logprobs(self, data):
-        response_len = data["loss_mask"].shape[1]
+        response_len = data.metadata["response_length"]
         return torch.log_softmax(self.logits, -1)[data["sequences"][:, -response_len:]]
 
     def forward_from_staged(self, model, data, **_kwargs):
@@ -59,17 +59,19 @@ class ToyDispatch:
     def empty_cache(self, *_args):
         pass
 
+    def get_timing_metrics(self):
+        return {}
+
     def finalize_pending_saves(self, *_args, **_kwargs):
         pass
 
 
-def _cfg(loss_reduction="token_mean", min_groups=None):
+def _cfg(loss_reduction="token_mean", min_prompts=None):
     cfg = _build_test_cfg()
-    cfg.trainer.train_batch_size = cfg.trainer.policy_mini_batch_size = NUM_GROUPS
-    cfg.trainer.fully_async.enabled = True
-    cfg.trainer.fully_async.max_staleness_steps = 0
-    cfg.trainer.fully_async.num_parallel_generation_workers = NUM_GROUPS
-    cfg.trainer.fully_async.early_backward_min_groups = min_groups
+    cfg.trainer.eval_interval = 0
+    cfg.trainer.enable_ray_gpu_monitor = False
+    cfg.trainer.train_batch_size = cfg.trainer.policy_mini_batch_size = NUM_PROMPTS
+    cfg.trainer.early_backward_min_prompts = min_prompts
     cfg.trainer.algorithm.policy_loss_type = "rollout_is"
     cfg.trainer.algorithm.advantage_estimator = "grpo"
     cfg.trainer.algorithm.advantage_batch_normalize = False
@@ -77,14 +79,57 @@ def _cfg(loss_reduction="token_mean", min_groups=None):
     cfg.trainer.algorithm.max_seq_len = 64
     cfg.trainer.algorithm.zero_variance_filter = True
     cfg.trainer.algorithm.use_kl_loss = False
-    cfg.trainer.algorithm.check_logprobs_mismatch = False
+    cfg.trainer.algorithm.check_logprobs_mismatch = True
     cfg.trainer.critic.model.path = None
-    cfg.generator.batched = False
     cfg.generator.n_samples_per_prompt = SAMPLES
     return cfg
 
 
-def _trainer(cfg, trainer_cls=FullyAsyncRayPPOTrainer):
+def _output(i):
+    """The rollouts of prompt ``i``. Responses have different lengths, so every denominator differs from the
+    provisional one. Both samples of prompt 2 have the same reward, so the zero-variance filter masks that prompt."""
+    responses = [[3 + i + j + k for k in range(2 + 3 * i + j)] for j in range(SAMPLES)]
+    return {
+        "prompt_token_ids": [[5, 6 + i]] * SAMPLES,
+        "response_ids": responses,
+        "rewards": [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 1.0]][i],
+        "loss_masks": [[1] * len(response) for response in responses],
+        "stop_reasons": ["stop"] * SAMPLES,
+        "rollout_logprobs": [[-1.0] * len(response) for response in responses],
+        "rollout_metrics": {},
+    }
+
+
+class WaveGenerator:
+    """Finishes the prompts of wave ``k`` only after ``k`` backward passes."""
+
+    def __init__(self, waves):
+        self.waves = waves
+        self.calls, self.cancelled = [], 0
+        self.backwards = 0
+
+    async def generate(self, input_batch, disable_tqdm=False):
+        prompts = list(dict.fromkeys(tid.instance_id for tid in input_batch["trajectory_ids"]))
+        self.calls.append(len(prompts))
+        if len(prompts) == NUM_PROMPTS:
+            return concatenate_generator_outputs([_output(i) for i in range(NUM_PROMPTS)])
+        [i] = [int(uid) for uid in prompts]
+        wave = next(k for k, members in enumerate(self.waves) if i in members)
+        try:
+            while self.backwards < wave:
+                await asyncio.sleep(0.001)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        return _output(i)
+
+
+class PromptDataset(DummyDataset):
+    def __getitem__(self, idx):
+        return {"prompt": [{"role": "user", "content": "q"}], "env_class": None, "env_extras": {}, "uid": str(idx)}
+
+
+def _trainer(cfg, waves=(), trainer_cls=RayPPOTrainer):
     tokenizer = MagicMock()
     tokenizer.pad_token_id = 0
     tokenizer.eos_token_id = 2
@@ -93,155 +138,117 @@ def _trainer(cfg, trainer_cls=FullyAsyncRayPPOTrainer):
         cfg=cfg,
         tracker=MagicMock(),
         tokenizer=tokenizer,
-        train_dataset=DummyDataset(size=NUM_GROUPS),
+        train_dataset=PromptDataset(size=NUM_PROMPTS),
         eval_dataset=DummyDataset(size=2),
         inference_engine_client=None,
-        generator=MagicMock(),
+        generator=WaveGenerator(waves),
     )
     trainer.dispatch = ToyDispatch()
-    trainer.global_step = 1
-    trainer.trajectory_logger = None
+    trainer.init_weight_sync_state = lambda: None
+    trainer.save_checkpoints = MagicMock()
+    trainer._remove_tail_data = lambda prompts: sorted(prompts, key=lambda prompt: prompt["uid"])
+
+    trainer.events = events = []
+    backward, optim_step = trainer._backward_on_prompts, trainer.dispatch.optim_step
+
+    def _backward(outputs, uids):
+        result = backward(outputs, uids)
+        events.append([int(uid) for uid in uids])
+        trainer.generator.backwards += 1
+        return result
+
+    def _optim_step(*args, **kwargs):
+        events.append("optim_step")
+        return optim_step(*args, **kwargs)
+
+    async def _sync():
+        events.append("sync")
+
+    trainer._backward_on_prompts = _backward
+    trainer.dispatch.optim_step = _optim_step
+    trainer.dispatch.save_weights_for_sampler = _sync
     return trainer
 
 
-def _groups():
-    """Responses of different lengths, so every denominator differs from the provisional one. Both samples of group 2
-    have the same reward, so the zero-variance filter masks that group."""
-    groups = []
-    for i, rewards in enumerate([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 1.0]]):
-        responses = [[3 + i + j + k for k in range(2 + 3 * i + j)] for j in range(SAMPLES)]
-        output = {
-            "prompt_token_ids": [[5, 6 + i]] * SAMPLES,
-            "response_ids": responses,
-            "rewards": rewards,
-            "loss_masks": [[1] * len(response) for response in responses],
-            "stop_reasons": ["stop"] * SAMPLES,
-            "rollout_logprobs": [[-1.0] * len(response) for response in responses],
-            "rollout_metrics": {},
-        }
-        groups.append(GeneratedOutputGroup(generator_output=output, uid=f"uid-{i}", global_step_when_scheduled=1))
-    return groups
-
-
-async def _run_step(trainer, waves):
-    """One training step. ``waves`` lists how many groups finish before each backward."""
-    buffer, failure = asyncio.Queue(), BackgroundFailure()
-    groups = iter(_groups())
-    waves = [[next(groups) for _ in range(count)] for count in waves]
-    if trainer.early_backward_min_groups is None:
-        batch = [group for wave in waves for group in wave]
-        training_input = trainer.convert_generation_group_mini_batch_to_training_input(batch)
-        return await trainer._run_training(training_input)
-
-    def finish_wave():
-        for group in waves.pop(0) if waves else []:
-            buffer.put_nowait(group)
-
-    backward = trainer._backward_on_groups
-
-    def backward_then_finish_next_wave(new_groups):
-        result = backward(new_groups)
-        finish_wave()
-        return result
-
-    trainer._backward_on_groups = backward_then_finish_next_wave
-    finish_wave()
-    batch, round_metrics = await trainer._collect_mini_batch_with_early_backward(buffer, failure)
-    assert trainer.dispatch.applied_grad is None
-    training_input = trainer.convert_generation_group_mini_batch_to_training_input(batch)
-    return await trainer._step_after_early_backward(training_input, round_metrics)
+def _train(trainer):
+    """Runs the training loop, one step, and returns what it logged."""
+    asyncio.run(asyncio.wait_for(trainer.train(), timeout=60))
+    return next(c.args[0] for c in trainer.tracker.log.call_args_list if "policy/policy_loss" in c.args[0])
 
 
 @pytest.mark.parametrize("loss_reduction", ["token_mean", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean"])
-@pytest.mark.parametrize("waves", [[1, 1, 1, 1], [1, 3], [2, 1, 1], [4]])
+@pytest.mark.parametrize("waves", [[[0], [1], [2], [3]], [[3], [0, 1, 2]], [[1, 2], [3], [0]], [[0, 1, 2, 3]]])
 def test_accumulated_gradient_equals_the_full_batch_gradient(loss_reduction, waves):
-    full, early = _trainer(_cfg(loss_reduction)), _trainer(_cfg(loss_reduction, min_groups=1))
-    full_status = asyncio.run(_run_step(full, waves))
-    early_status = asyncio.run(_run_step(early, waves))
+    full, early = _trainer(_cfg(loss_reduction)), _trainer(_cfg(loss_reduction, min_prompts=1), waves)
+    full_log, early_log = _train(full), _train(early)
 
-    assert len(full.dispatch.passes) == 1 and len(early.dispatch.passes) == len(waves)
+    # One weight update per step, after every rollout. The first sync is the one before training.
+    assert full.events == ["sync", "optim_step", "sync"]
+    assert early.events == ["sync", *waves, "optim_step", "sync"]
+    assert full.generator.calls == [NUM_PROMPTS] and early.generator.calls == [1] * NUM_PROMPTS
+
     # The advantages are float32, and the gradient of a token that no response has cancels to about 0.
     largest = full.dispatch.applied_grad.abs().max().item()
     assert largest > 0
     torch.testing.assert_close(early.dispatch.applied_grad, full.dispatch.applied_grad, rtol=0, atol=1e-6 * largest)
-    for key in ("policy_loss", "grad_norm"):
-        assert early_status[key] == pytest.approx(full_status[key], rel=1e-5)
 
-    # The step's metrics describe the full mini-batch, not the last round.
-    assert early.all_metrics["async/early_backward_rounds"] == len(waves)
-    assert early.all_metrics["async/early_backward_groups_in_last_round"] == waves[-1]
-    for key, value in full.all_metrics.items():
-        assert key in early.all_metrics, key
-        if not key.startswith(("timing", "async/gen_buffer")) and key != "policy/num_microbatches":
-            assert early.all_metrics[key] == pytest.approx(value, rel=1e-5, nan_ok=True), key
-
-
-def test_a_round_waits_for_min_groups_but_not_beyond_the_mini_batch():
-    trainer = _trainer(_cfg(min_groups=3))
-    asyncio.run(_run_step(trainer, [3, 1]))
-    # 3 groups first, then the single remaining group. A group has 2 rows.
-    assert trainer.dispatch.passes == [6, 2]
+    # The step's metrics describe the full batch, not the last round.
+    assert early_log["trainer/early_backward_rounds"] == len(waves)
+    assert early_log["trainer/early_backward_prompts_in_last_round"] == len(waves[-1])
+    assert "policy/rollout_train_logprobs_bit_mismatches" in full_log
+    for key, value in full_log.items():
+        assert key in early_log, key
+        if not key.startswith("timing/") and key not in (
+            "policy/num_microbatches",
+            "trainer/tokens_per_second_per_gpu",
+        ):
+            assert early_log[key] == pytest.approx(value, rel=1e-5, nan_ok=True), key
 
 
-def test_training_loop_runs_backward_before_the_mini_batch_is_complete(monkeypatch):
-    """`train()` calls the hooks once per step, and the last group of the step finishes after the first backward."""
-    events = []
+def test_a_round_waits_for_min_prompts_but_not_beyond_the_batch():
+    trainer = _trainer(_cfg(min_prompts=3), [[0, 1, 3], [2]])
+    _train(trainer)
+    assert trainer.events == ["sync", [0, 1, 3], [2], "optim_step", "sync"]
 
-    class _Recorded(FullyAsyncRayPPOTrainer):
-        async def _before_training_step(self):
-            events.append("before")
 
-        async def _sync_weights_after_training_step(self):
-            events.append("sync")
+def test_failed_rollout_ends_the_step_and_cancels_the_others():
+    trainer = _trainer(_cfg(min_prompts=2), [[0], [1, 2, 3]])
+    generate = trainer.generator.generate
 
-    trainer = _trainer(_cfg(min_groups=1), _Recorded)
-    trainer.dispatch = MagicMock(wraps=trainer.dispatch)
-    trainer.dispatch.save_weights_for_sampler = AsyncMock()
-    trainer.dispatch.get_timing_metrics = MagicMock(return_value={})
-    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
-    monkeypatch.setattr(trainer, "eval", AsyncMock(return_value={}))
-    monkeypatch.setattr(trainer, "save_checkpoints", MagicMock())
-    monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
-    groups, first_backward = iter(_groups()), asyncio.Event()
+    async def _generate(input_batch, disable_tqdm=False):
+        if input_batch["trajectory_ids"][0].instance_id == "0":
+            await asyncio.sleep(0.01)
+            raise RuntimeError("boom")
+        return await generate(input_batch)
 
-    async def _generate(buffer, _failure):
-        group = next(groups)
-        if group.uid == f"uid-{NUM_GROUPS - 1}":
-            await first_backward.wait()
-        await buffer.put(group)
-
-    backward, optim_step = trainer._backward_on_groups, trainer.dispatch.optim_step
-
-    async def _run():
-        loop = asyncio.get_running_loop()
-
-        def _backward(new_groups):
-            result = backward(new_groups)
-            events.append("backward")
-            loop.call_soon_threadsafe(first_backward.set)
-            return result
-
-        monkeypatch.setattr(trainer, "_backward_on_groups", _backward)
-        monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", _generate)
-        trainer.dispatch.optim_step = lambda *a, **k: (events.append("optim_step"), optim_step(*a, **k))[1]
-        await asyncio.wait_for(trainer.train(), timeout=60)
-
-    asyncio.run(_run())
-    backwards = events.count("backward")
-    assert backwards >= 2
-    assert events == ["before"] + ["backward"] * backwards + ["optim_step", "sync"]
-    payload = next(c.args[0] for c in trainer.tracker.log.call_args_list if "policy/policy_loss" in c.args[0])
-    assert payload["async/early_backward_rounds"] == backwards
-    assert "timing/early_backward" in payload
+    trainer.generator.generate = _generate
+    with pytest.raises(RuntimeError, match="boom"):
+        _train(trainer)
+    assert trainer.generator.cancelled == NUM_PROMPTS - 1
+    assert "optim_step" not in trainer.events
 
 
 def test_failed_backward_restores_the_step_metrics():
-    trainer = _trainer(_cfg(min_groups=1))
+    trainer = _trainer(_cfg(min_prompts=1))
     trainer.all_metrics = {"kept": 1}
     trainer.dispatch.forward_backward_from_staged = MagicMock(side_effect=RuntimeError("boom"))
     with pytest.raises(RuntimeError, match="boom"):
-        trainer._backward_on_groups(_groups()[:1])
+        trainer._backward_on_prompts([_output(0)], ["0"])
     assert trainer.all_metrics == {"kept": 1}
+
+
+def test_trainers_with_their_own_loop_are_rejected():
+    class _OwnLoop(RayPPOTrainer):
+        async def train(self):
+            pass
+
+    with pytest.raises(ValueError, match="_OwnLoop: it has its own `train`"):
+        _trainer(_cfg(min_prompts=1), trainer_cls=_OwnLoop)
+
+    cfg = _cfg(min_prompts=1)
+    cfg.trainer.fully_async.enabled = True
+    with pytest.raises(ValueError, match="option of the synchronous trainer"):
+        _trainer(cfg, trainer_cls=FullyAsyncRayPPOTrainer)
 
 
 def test_logprob_check_metrics_equal_those_over_all_tokens():
@@ -298,9 +305,11 @@ def test_backward_metrics_are_reduced_by_kind():
 @pytest.mark.parametrize(
     "path, value, match",
     [
-        ("trainer.fully_async.early_backward_min_groups", 0, "between 1 and"),
-        ("trainer.fully_async.early_backward_min_groups", NUM_GROUPS + 1, "between 1 and"),
-        ("trainer.fully_async.sample_full_batch", True, "sample_full_batch"),
+        ("trainer.early_backward_min_prompts", 0, "between 1 and"),
+        ("trainer.early_backward_min_prompts", NUM_PROMPTS + 1, "between 1 and"),
+        ("trainer.fully_async.enabled", True, "fully_async"),
+        ("trainer.policy_mini_batch_size", NUM_PROMPTS // 2, "policy_mini_batch_size"),
+        ("trainer.algorithm.dynamic_sampling.type", "replace", "dynamic_sampling"),
         ("trainer.placement.colocate_all", True, "colocate_all"),
         ("trainer.update_epochs_per_batch", 2, "update_epochs_per_batch"),
         ("trainer.algorithm.advantage_batch_normalize", True, "advantage_batch_normalize"),
@@ -310,8 +319,8 @@ def test_backward_metrics_are_reduced_by_kind():
         ("trainer.mtp.enabled", True, "mtp"),
     ],
 )
-def test_settings_that_need_the_full_mini_batch_are_rejected(path, value, match):
-    cfg = _cfg(min_groups=1)
+def test_settings_that_need_the_full_batch_are_rejected(path, value, match):
+    cfg = _cfg(min_prompts=1)
     cfg.trainer.placement.colocate_all = False
     validate_early_backward_cfg(cfg)
     *parents, leaf = path.split(".")

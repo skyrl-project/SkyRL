@@ -1,10 +1,13 @@
-"""Backward passes on a part of the mini-batch, before the rest of its rollouts are finished.
+"""Backward passes on a part of the training batch, before the rest of its rollouts are finished.
 
-`FullyAsyncRayPPOTrainer` uses this with `trainer.fully_async.early_backward_min_groups`. The policy loss of a step is a
-sum over tokens, divided by one denominator of the whole mini-batch (tokens, sequences or prompts, depending on
-`trainer.algorithm.loss_reduction`). That denominator is known only when the last rollout is finished. So every partial
-backward divides by the same provisional denominator, and the optimizer step multiplies the accumulated gradient by
-provisional / actual. The result is the gradient of the full mini-batch, up to floating-point rounding.
+`RayPPOTrainer` uses this with `trainer.early_backward_min_prompts`. The training stays synchronous: the weights change
+once per step, after all rollouts of the step.
+
+The policy loss of a step is a sum over tokens, divided by one denominator of the whole batch (tokens, sequences or
+prompts, depending on `trainer.algorithm.loss_reduction`). That denominator is known only when the last rollout is
+finished. So every partial backward divides by the same provisional denominator, and the optimizer step multiplies the
+accumulated gradient by provisional / actual. The result is the gradient of the full batch, up to floating-point
+rounding.
 """
 
 import math
@@ -37,25 +40,27 @@ _NUM_TOKENS = "policy/rollout_train_logprobs_num_tokens"
 
 
 def validate_early_backward_cfg(cfg: Any) -> None:
-    """Reject the settings with which a partial backward would not add up to the full mini-batch's gradient."""
+    """Reject the settings with which a partial backward would not add up to the full batch's gradient."""
     trainer, algorithm = cfg.trainer, cfg.trainer.algorithm
-    min_groups = trainer.fully_async.early_backward_min_groups
+    min_prompts = trainer.early_backward_min_prompts
     megatron = trainer.strategy == "megatron"
     rejected = {
-        f"early_backward_min_groups={min_groups}: it must be between 1 and policy_mini_batch_size": not (
-            1 <= min_groups <= trainer.policy_mini_batch_size
+        f"early_backward_min_prompts={min_prompts}: it must be between 1 and train_batch_size": not (
+            1 <= min_prompts <= trainer.train_batch_size
         ),
+        "policy_mini_batch_size != train_batch_size: it does one optimizer step per training batch": (
+            trainer.policy_mini_batch_size != trainer.train_batch_size
+        ),
+        "trainer.fully_async.enabled=true: it is an option of the synchronous trainer": trainer.fully_async.enabled,
         "trainer.placement.colocate_all=true: generation and training must run at the same time": (
             trainer.placement.colocate_all
         ),
-        "trainer.fully_async.sample_full_batch=true: it can discard a partial mini-batch": (
-            trainer.fully_async.sample_full_batch
-        ),
-        "trainer.update_epochs_per_batch > 1: it needs the full mini-batch again": trainer.update_epochs_per_batch != 1,
+        "dynamic_sampling: it selects from the full batch": algorithm.dynamic_sampling.type is not None,
+        "trainer.update_epochs_per_batch > 1: it needs the full batch again": trainer.update_epochs_per_batch != 1,
         "a critic model": trainer.critic.model.path is not None,
         f"advantage_estimator={algorithm.advantage_estimator}: it must be one of "
         f"{[e.value for e in _PER_PROMPT_ESTIMATORS]}": algorithm.advantage_estimator not in _PER_PROMPT_ESTIMATORS,
-        "advantage_batch_normalize=true: it needs the advantages of the full mini-batch": (
+        "advantage_batch_normalize=true: it needs the advantages of the full batch": (
             algorithm.advantage_batch_normalize
         ),
         f"loss_reduction={algorithm.loss_reduction}: it must be one of {list(_DENOMINATOR)}": (
@@ -71,7 +76,7 @@ def validate_early_backward_cfg(cfg: Any) -> None:
     }
     reasons = [reason for reason, is_rejected in rejected.items() if is_rejected]
     if reasons:
-        raise ValueError("trainer.fully_async.early_backward_min_groups does not support: " + "; ".join(reasons))
+        raise ValueError("trainer.early_backward_min_prompts does not support: " + "; ".join(reasons))
 
 
 def provisional_normalization(num_prompts: int, samples_per_prompt: int, tokens_per_sample: int):
@@ -93,7 +98,7 @@ def provisional_normalization(num_prompts: int, samples_per_prompt: int, tokens_
 def actual_normalization(
     full_batch: TrainingInputBatch, prompt_boundaries: List[Tuple[int, int]]
 ) -> MinibatchLossNormalization:
-    """The denominators of the complete mini-batch."""
+    """The denominators of the complete batch."""
     counted = MinibatchLossNormalization.from_batch(full_batch)
     return MinibatchLossNormalization(
         counted.num_sequences,
@@ -114,7 +119,7 @@ def gradient_scale(
 
 
 def merge_backward_metrics(chunks: List[Dict[str, float]], loss_scale: float, token_scale: float) -> Dict[str, float]:
-    """Combine the metrics of a step's partial backwards into the metrics of the full mini-batch.
+    """Combine the metrics of a step's partial backwards into the metrics of the full batch.
 
     ``loss_scale`` corrects the policy loss as it corrects the gradient. ``token_scale`` does so for the entropy, which
     is always a mean over tokens. Other means are weighted by the micro-batches of each chunk.

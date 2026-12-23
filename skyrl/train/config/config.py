@@ -1469,20 +1469,6 @@ class FullyAsyncConfig(BaseConfig):
     discards the KV cache, and the inference engines prefill the paused requests again.
     """
 
-    early_backward_min_groups: Optional[int] = None
-    """Train on finished groups while the rest of the mini-batch still generates. None (default) waits for the
-    full mini-batch.
-
-    With a value N, the trainer runs forward and backward as soon as N groups are finished, on all groups that
-    are finished at that moment. It repeats this until the mini-batch is complete, and only then runs the one
-    optimizer step. The weights do not change in between, so every group is trained on the same weights as
-    without this option, and the summed gradient is the same up to floating-point rounding.
-
-    A small N starts earlier but splits the mini-batch into more passes, which pack less well.
-
-    It needs a loss whose terms do not depend on the rest of the mini-batch. See
-    ``skyrl.train.early_backward.validate_early_backward_cfg`` for the settings it rejects."""
-
     # --- Trainer simulation (no real trainer components) ---
     simulate_training: bool = False
     """If True, run fully-async generation with a SIMULATED trainer (see ``FullyAsyncTrainerSim``).
@@ -2055,6 +2041,20 @@ class TrainerConfig(BaseConfig):
     updates) per training batch. This is the *global* mini batch size, counted in prompts — the
     per-worker mini batch is
     ``policy_mini_batch_size * generator.n_samples_per_prompt / number of DP ranks``."""
+    early_backward_min_prompts: Optional[int] = None
+    """Start the backward passes of a synchronous training step while the step's other rollouts still generate.
+    None (default) generates the full training batch first.
+
+    With a value N, the trainer runs forward and backward as soon as all samples of N prompts are finished, on all
+    prompts that are finished at that moment. It repeats this until the training batch is complete, and only then runs
+    the one optimizer step. The weights do not change in between, so the training stays synchronous: all rollouts of
+    a step come from the same weights, and the summed gradient is that of the full batch up to floating-point rounding.
+
+    A small N starts earlier but splits the batch into more passes, which pack less well.
+
+    It needs separate GPUs for training and generation, ``policy_mini_batch_size=train_batch_size``, and a loss whose
+    terms do not depend on the rest of the batch. See ``skyrl.train.early_backward.validate_early_backward_cfg`` for
+    the settings it rejects."""
     critic_mini_batch_size: int = 256
     """Like ``policy_mini_batch_size``, but for the critic model.
     The critic generally tolerates off-policy updates better than the policy, so setting this lower than
