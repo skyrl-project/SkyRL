@@ -36,8 +36,7 @@ weights than the trainer, so their logprobs differ. To check fully async trainin
 
 In sync training the trainer waits for the slowest rollout of each step. Set
 `trainer.early_backward_min_microbatches=1` to run forward and backward on the finished rollouts meanwhile. The weights
-change only at the end of the step, so the count stays 0. `trainer.skip_masked_responses=true` leaves truncated responses
-out of these passes when the loss mask already excludes them.
+change only at the end of the step, so the count stays 0.
 
 ## How it works
 

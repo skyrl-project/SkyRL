@@ -88,7 +88,6 @@ This is still synchronous training. All rollouts of a step come from the same we
 - `1` is a good first value. A smaller `N` starts earlier, but splits the batch into more passes, which pack less well.
 - `timing/wait_for_rollouts` is the time the training GPUs still wait. `timing/early_backward` is the time of all passes. The last pass starts after the last rollout, so it is not part of `timing/generate`.
 - `trainer/early_backward_rounds` is the number of passes, and `trainer/early_backward_prompts_in_last_round` is the number of prompts in the last one.
-- Set `trainer.skip_masked_responses=true` to leave responses without a loss token out of the policy passes, for example truncated ones with `generator.apply_overlong_filtering=true`. They are often the last to finish. This option also works without early backward, and does not change the gradient. `trainer/masked_response_token_fraction` is the share of tokens it can save.
 - It needs `policy_mini_batch_size=train_batch_size`. The trainer rejects settings that need the full batch: `advantage_batch_normalize`, a critic, entropy, KL and draft (MTP) losses, `loss_reduction=token_mean_legacy`, `update_epochs_per_batch > 1` and dynamic sampling. Defaults to `null` (off).
 
 ## CPU Offloading vs. Colocation Offloading

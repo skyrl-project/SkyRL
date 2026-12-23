@@ -18,8 +18,6 @@ from skyrl.train.early_backward import (
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.generators.utils import concatenate_generator_outputs
 from skyrl.train.trainer import RayPPOTrainer
-from skyrl.train.utils.trainer_utils import trained_row_indices
-from skyrl.train.utils.utils import _validate_skip_masked_responses
 from tests.train.test_rl_callbacks import DummyDataset, _build_test_cfg
 
 NUM_PROMPTS = 4
@@ -74,13 +72,12 @@ class ToyDispatch:
         pass
 
 
-def _cfg(loss_reduction="token_mean", min_microbatches=None, skip=False):
+def _cfg(loss_reduction="token_mean", min_microbatches=None):
     cfg = _build_test_cfg()
     cfg.trainer.eval_interval = 0
     cfg.trainer.enable_ray_gpu_monitor = False
     cfg.trainer.train_batch_size = cfg.trainer.policy_mini_batch_size = NUM_PROMPTS
     cfg.trainer.early_backward_min_microbatches = min_microbatches
-    cfg.trainer.skip_masked_responses = skip
     cfg.trainer.micro_train_batch_size_per_gpu = 1
     cfg.trainer.algorithm.policy_loss_type = "rollout_is"
     cfg.trainer.algorithm.advantage_estimator = "grpo"
@@ -189,10 +186,9 @@ def _train(trainer):
 
 @pytest.mark.parametrize("loss_reduction", ["token_mean", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean"])
 @pytest.mark.parametrize("waves", [[[0], [1], [2], [3]], [[3], [0, 1, 2]], [[1, 2], [3], [0]], [[0, 1, 2, 3]]])
-@pytest.mark.parametrize("skip", [False, True])
-def test_accumulated_gradient_equals_the_full_batch_gradient(loss_reduction, waves, skip):
+def test_accumulated_gradient_equals_the_full_batch_gradient(loss_reduction, waves):
     full = _trainer(_cfg(loss_reduction))
-    early = _trainer(_cfg(loss_reduction, min_microbatches=ANY_PROMPT, skip=skip), waves)
+    early = _trainer(_cfg(loss_reduction, min_microbatches=ANY_PROMPT), waves)
     full_log, early_log = _train(full), _train(early)
 
     # One weight update per step, after every rollout. The first sync is the one before training.
@@ -218,61 +214,6 @@ def test_accumulated_gradient_equals_the_full_batch_gradient(loss_reduction, wav
             assert early_log[key] == pytest.approx(value, rel=1e-5, nan_ok=True), key
 
 
-@pytest.mark.parametrize("loss_reduction", ["token_mean", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean"])
-def test_skipping_masked_responses_keeps_the_gradient_of_a_normal_step(loss_reduction):
-    full, skip = _trainer(_cfg(loss_reduction)), _trainer(_cfg(loss_reduction, skip=True))
-    full_log, skip_log = _train(full), _train(skip)
-
-    largest = full.dispatch.applied_grad.abs().max().item()
-    assert largest > 0
-    torch.testing.assert_close(skip.dispatch.applied_grad, full.dispatch.applied_grad, rtol=0, atol=1e-6 * largest)
-
-    # 5 of the 8 responses are trained. The 6th row pads the batch to the data-parallel size of 3.
-    [full_pass], [skip_pass] = full.dispatch.passes, skip.dispatch.passes
-    assert len(full_pass) == 9 and len(skip_pass) == 6
-    assert skip_pass["real_sample_mask"].tolist() == [True] * 5 + [False]
-    assert (skip_pass["loss_mask"][:5] > 0).any(dim=-1).all()
-    # The logprobs of the forward pass are still next to their own tokens.
-    logprobs = skip.dispatch._logprobs(skip_pass).detach().float()
-    torch.testing.assert_close(skip_pass["action_log_probs"], logprobs)
-
-    # Rows: prompts of 2 tokens, responses of 2, 3 | 5, 6 | 8, 9 | 11, 12. Masked: 5, 8 and 9.
-    assert skip_log["trainer/masked_response_token_fraction"] == pytest.approx((7 + 10 + 11) / 72)
-    for key, value in full_log.items():
-        if not key.startswith("timing/") and key != "trainer/tokens_per_second_per_gpu":
-            assert skip_log[key] == pytest.approx(value, rel=1e-5, nan_ok=True), key
-
-
-def test_skipping_masked_responses_with_several_mini_batches():
-    applied = []
-    for skip in (False, True):
-        cfg = _cfg(skip=skip)
-        cfg.trainer.policy_mini_batch_size = NUM_PROMPTS // 2
-        trainer = _trainer(cfg)
-
-        def _optim_step(model, dispatch=trainer.dispatch):
-            applied.append(dispatch.logits.grad.clone())
-            dispatch.logits.grad = None
-            return 1.0
-
-        trainer.dispatch.optim_step = _optim_step
-        log = _train(trainer)
-        for data in trainer.dispatch.passes:
-            torch.testing.assert_close(data["action_log_probs"], trainer.dispatch._logprobs(data).detach().float())
-        assert log["policy/rollout_train_logprobs_num_tokens"] == 2 + 3 + 6 + 11 + 12
-    for full, skipped in zip(applied[:2], applied[2:], strict=True):
-        torch.testing.assert_close(skipped, full, rtol=0, atol=1e-6 * full.abs().max().item())
-
-
-def test_a_mini_batch_without_trained_responses_keeps_its_shortest_row():
-    loss_mask = torch.tensor([[1, 0], [0, 0], [0, 1], [0, 0], [0, 0]])
-    lengths = torch.tensor([9, 9, 5, 9, 7])
-    attention_mask = (torch.arange(9) < lengths[:, None]).long()
-    rows, boundaries = trained_row_indices(loss_mask, attention_mask, [(0, 3), (3, 5)])
-    assert rows.tolist() == [2, 0, 4]
-    assert boundaries == [(0, 2), (2, 3)]
-
-
 def test_a_round_waits_for_enough_microbatches_but_not_beyond_the_batch():
     # A prompt has 2 responses, which fill 2/3 of a micro-batch on each of the 3 ranks.
     trainer = _trainer(_cfg(min_microbatches=1.9), [[0, 1, 3], [2]])
@@ -282,33 +223,12 @@ def test_a_round_waits_for_enough_microbatches_but_not_beyond_the_batch():
 
 def test_filled_microbatches():
     cfg = _cfg().trainer
-    output = _output(1)  # A masked response of 7 tokens with its prompt, and a trained one of 8.
+    output = _output(1)  # Two responses, of 7 and 8 tokens with their prompt.
     assert filled_microbatches(output, cfg, dp_size=2) == 1.0
     cfg.max_tokens_per_microbatch = 10
     assert filled_microbatches(output, cfg, dp_size=2) == pytest.approx(15 / 10 / 2)
-    cfg.skip_masked_responses = True
-    assert filled_microbatches(output, cfg, dp_size=2) == pytest.approx(8 / 10 / 2)
-    cfg.max_tokens_per_microbatch = 4  # The response is longer than a micro-batch, and still fills only one.
-    assert filled_microbatches(output, cfg, dp_size=2) == 0.5
-
-
-@pytest.mark.parametrize(
-    "path, value, match",
-    [
-        ("trainer.mtp.enabled", True, "mtp"),
-        ("trainer.recompute_old_logprobs_per_minibatch", False, "recompute_old_logprobs_per_minibatch"),
-    ],
-)
-def test_settings_that_read_masked_responses_reject_the_skip(path, value, match):
-    cfg = _cfg(skip=True)
-    _validate_skip_masked_responses(cfg)
-    *parents, leaf = path.split(".")
-    node = cfg
-    for name in parents:
-        node = getattr(node, name)
-    setattr(node, leaf, value)
-    with pytest.raises(ValueError, match=match):
-        _validate_skip_masked_responses(cfg)
+    cfg.max_tokens_per_microbatch = 4  # A response longer than a micro-batch still fills only one.
+    assert filled_microbatches(output, cfg, dp_size=2) == 1.0
 
 
 def test_generate_time_ends_with_the_last_rollout_not_with_the_backward():

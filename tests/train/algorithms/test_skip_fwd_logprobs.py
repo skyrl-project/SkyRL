@@ -208,7 +208,7 @@ def _forward_trainer(check_logprobs_mismatch):
         check_logprobs_mismatch=check_logprobs_mismatch,
     )
     trainer = SimpleNamespace(
-        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm, skip_masked_responses=False)),
+        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)),
         has_critic=False,
         ref_model=None,
         dispatch=MagicMock(),
@@ -255,8 +255,6 @@ def test_an_explicit_mismatch_check_keeps_the_policy_forward_of_rollout_is(check
     from skyrl.train.trainer import RayPPOTrainer
 
     algorithm = AlgorithmConfig(policy_loss_type="rollout_is", check_logprobs_mismatch=check)
-    trainer = SimpleNamespace(
-        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm, skip_masked_responses=False))
-    )
+    trainer = SimpleNamespace(cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)))
     batch = _Batch(rollout_logprobs=torch.zeros(1, 3))
     assert RayPPOTrainer._skip_policy_forward(trainer, batch) is skipped

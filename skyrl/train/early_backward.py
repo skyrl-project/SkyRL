@@ -1,7 +1,7 @@
 """Backward passes on a part of the training batch, before the rest of its rollouts are finished.
 
-`RayPPOTrainer` uses this with `trainer.early_backward_min_microbatches`. The training stays synchronous: the weights change
-once per step, after all rollouts of the step.
+`RayPPOTrainer` uses this with `trainer.early_backward_min_microbatches`. The training stays synchronous: the
+weights change once per step, after all rollouts of the step.
 
 The policy loss of a step is a sum over tokens, divided by one denominator of the whole batch (tokens, sequences or
 prompts, depending on `trainer.algorithm.loss_reduction`). That denominator is known only when the last rollout is
@@ -79,16 +79,10 @@ def validate_early_backward_cfg(cfg: Any) -> None:
 
 
 def filled_microbatches(generator_output: GeneratorOutput, trainer_cfg: Any, dp_size: int) -> float:
-    """How many micro-batches per data-parallel rank these rollouts fill, without the ones the trainer skips.
-
-    It reads the loss masks of the generator. Responses that the trainer masks later (zero-variance filter) still count.
-    """
+    """How many micro-batches these rollouts fill on each data-parallel rank."""
     lengths = [
         len(prompt) + len(response)
-        for prompt, response, loss_mask in zip(
-            generator_output["prompt_token_ids"], generator_output["response_ids"], generator_output["loss_masks"]
-        )
-        if any(loss_mask) or not trainer_cfg.skip_masked_responses
+        for prompt, response in zip(generator_output["prompt_token_ids"], generator_output["response_ids"])
     ]
     max_tokens = trainer_cfg.max_tokens_per_microbatch
     if max_tokens > 0:

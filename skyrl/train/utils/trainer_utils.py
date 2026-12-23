@@ -970,27 +970,3 @@ def build_dataloader(
         logger.info(f"Validation set size: {len(dataloader)}")
 
     return dataloader
-
-
-def trained_row_indices(
-    loss_mask: torch.Tensor, attention_mask: torch.Tensor, mini_batch_boundaries: List[Tuple[int, int]]
-) -> Tuple[torch.Tensor, List[Tuple[int, int]]]:
-    """The rows of each mini-batch that have a loss token, and the mini-batch boundaries among these rows.
-
-    The shortest row of a mini-batch comes first, because dispatch pads a mini-batch with copies of its first row.
-    A mini-batch without any loss token keeps its shortest row, so that its optimizer step still has a backward.
-
-    Example: rows 1 and 3 are masked, the lengths are [9, 9, 5, 9, 7], and the boundaries are [(0, 3), (3, 5)].
-    The result is rows [2, 0, 4] and boundaries [(0, 2), (2, 3)].
-    """
-    trained = (loss_mask > 0).any(dim=-1).tolist()
-    lengths = attention_mask.sum(dim=-1).tolist()
-    rows: List[int] = []
-    boundaries: List[Tuple[int, int]] = []
-    for start, end in mini_batch_boundaries:
-        candidates = [row for row in range(start, end) if trained[row]] or list(range(start, end))
-        shortest = min(candidates, key=lambda row: lengths[row])
-        kept = [shortest] + [row for row in candidates if row != shortest and trained[row]]
-        boundaries.append((len(rows), len(rows) + len(kept)))
-        rows.extend(kept)
-    return torch.tensor(rows, dtype=torch.long), boundaries
