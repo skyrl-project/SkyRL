@@ -197,6 +197,7 @@ def test_rl_trainer_times_policy_train_and_counts_epochs():
         dispatch=object(),
         all_timings={"policy_train": 3.0, "critic_train": 9.0},
         cfg=SimpleNamespace(trainer=SimpleNamespace(update_epochs_per_batch=2)),
+        _policy_rows=lambda batch: (batch, None),
     )
     assert RayPPOTrainer.policy_mfu_metrics(trainer, _padded_batch([4])) == {"trainer/mfu": 0.5}
     assert tracker.calls == [(3.0, 2)]

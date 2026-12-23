@@ -467,6 +467,12 @@ class TensorBatch(dict, Generic[DictType]):
         sliced_batch.metadata = self.metadata
         return sliced_batch
 
+    def select_rows(self, rows: torch.Tensor) -> "TensorBatch[DictType]":
+        """A new batch with the given row indices, in that order. ``metadata`` is shared, not selected."""
+        selected = self.__class__({key: None if value is None else value[rows] for key, value in self.items()})
+        selected.metadata = self.metadata
+        return selected
+
     def save(self, path: str):
         """Save the data to a pickle file"""
         with open(path, "wb") as f:

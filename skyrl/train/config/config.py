@@ -2041,16 +2041,28 @@ class TrainerConfig(BaseConfig):
     updates) per training batch. This is the *global* mini batch size, counted in prompts — the
     per-worker mini batch is
     ``policy_mini_batch_size * generator.n_samples_per_prompt / number of DP ranks``."""
-    early_backward_min_prompts: Optional[int] = None
+    skip_masked_responses: bool = False
+    """Leave responses without any loss token out of the policy's forward and backward passes.
+
+    ``generator.apply_overlong_filtering`` and ``algorithm.zero_variance_filter`` mask such responses. They add
+    nothing to the policy gradient, but take as long to train on as the others. Rewards, advantages and loss
+    denominators are still computed over all responses, so the gradient is the same up to floating-point rounding.
+    Policy metrics that are averaged over micro-batches change, because no micro-batch is fully masked any more.
+
+    ``trainer/masked_response_token_fraction`` is the share of tokens in such responses. It does not work with
+    ``mtp.enabled`` or a MoE load-balancing loss, which train on all tokens, and it needs
+    ``recompute_old_logprobs_per_minibatch=true``."""
+    early_backward_min_microbatches: Optional[float] = None
     """Start the backward passes of a synchronous training step while the step's other rollouts still generate.
     None (default) generates the full training batch first.
 
-    With a value N, the trainer runs forward and backward as soon as all samples of N prompts are finished, on all
-    prompts that are finished at that moment. It repeats this until the training batch is complete, and only then runs
-    the one optimizer step. The weights do not change in between, so the training stays synchronous: all rollouts of
+    With a value N, the trainer runs forward and backward as soon as the finished prompts fill N micro-batches on each
+    data-parallel rank, on all prompts that are finished at that moment. A prompt is finished when all its samples are.
+    ``max_tokens_per_microbatch`` gives the size of a micro-batch, or ``micro_train_batch_size_per_gpu`` when it is not
+    set. The trainer repeats this until the training batch is complete, and only then runs the one optimizer step. The weights do not change in between, so the training stays synchronous: all rollouts of
     a step come from the same weights, and the summed gradient is that of the full batch up to floating-point rounding.
 
-    A small N starts earlier but splits the batch into more passes, which pack less well.
+    1 is a good first value. A small N starts earlier but splits the batch into more passes, which pack less well.
 
     It needs separate GPUs for training and generation, ``policy_mini_batch_size=train_batch_size``, and a loss whose
     terms do not depend on the rest of the batch. See ``skyrl.train.early_backward.validate_early_backward_cfg`` for

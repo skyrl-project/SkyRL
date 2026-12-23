@@ -69,6 +69,7 @@ from skyrl.train.dataset.preprocess import (
 )
 from skyrl.train.early_backward import (
     actual_normalization,
+    filled_microbatches,
     gradient_scale,
     merge_backward_metrics,
     merge_logprob_check_metrics,
@@ -112,6 +113,7 @@ from skyrl.train.utils.trainer_utils import (
     extract_step_from_path,
     finalize_minibatch_rollout_logprob_diff_std,
     run_on_each_node,
+    trained_row_indices,
     validate_consistency_for_latest_checkpoint,
     validate_generator_output,
     zero_variance_filter,
@@ -329,12 +331,12 @@ class RayPPOTrainer:
         callbacks: Optional[List[TrainingCallback]] = None,
     ):
         self.cfg = cfg
-        if cfg.trainer.early_backward_min_prompts is not None:
+        if cfg.trainer.early_backward_min_microbatches is not None:
             validate_early_backward_cfg(cfg)
             for name in ("train", "generate", "generate_on_input_batch"):
                 if getattr(type(self), name) is not getattr(RayPPOTrainer, name):
                     raise ValueError(
-                        f"trainer.early_backward_min_prompts does not support {type(self).__name__}: "
+                        f"trainer.early_backward_min_microbatches does not support {type(self).__name__}: "
                         f"it has its own `{name}`"
                     )
         self.colocate_all = cfg.trainer.placement.colocate_all
@@ -417,6 +419,7 @@ class RayPPOTrainer:
         """
         if self._mfu_tracker is None:
             return {}
+        training_input, _ = self._policy_rows(training_input)
         return self._mfu_tracker.step_metrics(
             self.dispatch,
             training_input,
@@ -620,7 +623,7 @@ class RayPPOTrainer:
                         # 1.1. generation phase
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.resume()
-                        early_backward = self.cfg.trainer.early_backward_min_prompts is not None
+                        early_backward = self.cfg.trainer.early_backward_min_microbatches is not None
                         if early_backward:
                             # Also runs forward and backward on every rollout; only the optimizer step is left.
                             generator_output, early_backward_metrics = await self._generate_with_early_backward(
@@ -785,7 +788,8 @@ class RayPPOTrainer:
                     # Throughput metrics
                     train_time = self.all_timings.get("train_critic_and_policy", 0.0)
                     if train_time > 0 and training_input.get("attention_mask") is not None:
-                        total_tokens = int(training_input["attention_mask"].sum().item())
+                        policy_input, _ = self._policy_rows(training_input)
+                        total_tokens = int(policy_input["attention_mask"].sum().item())
                         self.all_metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (
                             train_time * self._num_training_gpus
                         )
@@ -1060,9 +1064,12 @@ class RayPPOTrainer:
         training_input.metadata["response_length"] = training_input["response_mask"].shape[1]
         batch_num_seq, batch_padded_seq_len = training_input["sequences"].shape
         logger.info(f"batch_num_seq: {batch_num_seq}, batch_padded_seq_len: {batch_padded_seq_len}")
+        row_lengths = training_input["attention_mask"].sum(dim=-1)
+        masked_rows = ~(training_input["loss_mask"] > 0).any(dim=-1)
         batch_metrics = {
             "generate/batch_num_seq": batch_num_seq,
             "generate/batch_padded_seq_len": batch_padded_seq_len,
+            "trainer/masked_response_token_fraction": (row_lengths[masked_rows].sum() / row_lengths.sum()).item(),
         }
         # Add metrics for sample support replay if enabled
         rollout_sample_support_tensor = training_input[SAMPLE_SUPPORT_FIELD]
@@ -1138,8 +1145,9 @@ class RayPPOTrainer:
     ) -> Tuple[GeneratorOutput, List[Tuple[Dict[str, float], Dict[str, float]]]]:
         """Generate the rollouts of the step, and accumulate the gradient of the finished ones meanwhile.
 
-        Each round waits until all samples of ``early_backward_min_prompts`` prompts are finished (or of the remaining
-        prompts, if fewer), takes every prompt that is finished at that moment, and runs the backward on them.
+        Each round waits until the finished prompts fill ``early_backward_min_microbatches`` micro-batches per
+        data-parallel rank (or until no rollout is left), takes every prompt that is finished at that moment, and runs
+        the backward on them.
 
         Returns the output of the full batch in the order of ``input_batch``, and the metrics of each round from
         :meth:`_backward_on_prompts`.
@@ -1166,14 +1174,18 @@ class RayPPOTrainer:
         tasks = [asyncio.create_task(_generate_prompt(start, end)) for start, end in boundaries]
         index = {task: i for i, task in enumerate(tasks)}
         pending, round_metrics = set(tasks), []
+        min_microbatches = self.cfg.trainer.early_backward_min_microbatches
+        dp_size = self.dispatch.dp_size("policy")
         try:
             while pending:
                 finished: List[int] = []
+                filled = 0.0
                 with Timer("wait_for_rollouts", self.all_timings), deadline.operation("generate"):
-                    while pending and len(finished) < self.cfg.trainer.early_backward_min_prompts:
+                    while pending and filled < min_microbatches:
                         done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                         for task in done:
-                            task.result()  # Raises the error of a failed rollout.
+                            # `result` raises the error of a failed rollout.
+                            filled += filled_microbatches(task.result(), self.cfg.trainer, dp_size)
                             finished.append(index[task])
                 if not pending:
                     self.all_timings["generate"] = self.all_timings.get("generate", 0.0) + last_finish_time - start_time
@@ -1245,7 +1257,7 @@ class RayPPOTrainer:
                 data, boundaries, [normalization], data.metadata["policy_prompt_boundaries"]
             )
             with Timer("train_critic_and_policy", self.all_timings), Timer("policy_train", self.all_timings):
-                [chunk_refs] = self.dispatch.stage_data("policy", data, boundaries)
+                [chunk_refs] = self.dispatch.stage_data("policy", *self._policy_rows(data))
                 status = self.dispatch.forward_backward_from_staged(
                     "policy", chunk_refs, loss_normalization=normalization
                 )
@@ -1513,6 +1525,17 @@ class RayPPOTrainer:
         data_save_dir.mkdir(parents=True, exist_ok=True)
         data.save(data_save_dir / f"{file_name}.pkl")
 
+    def _policy_rows(self, data: TrainingInputBatch) -> Tuple[TrainingInputBatch, Optional[List[Tuple[int, int]]]]:
+        """The rows the policy trains on, and their mini-batch boundaries. With ``trainer.skip_masked_responses``,
+        this leaves out the rows without a loss token. Otherwise it returns ``data`` itself."""
+        boundaries = data.metadata.get("policy_mini_batch_boundaries")
+        if not self.cfg.trainer.skip_masked_responses:
+            return data, boundaries
+        rows, boundaries = trained_row_indices(data["loss_mask"], data["attention_mask"], boundaries)
+        selected = data.select_rows(rows)
+        selected.metadata = {**(data.metadata or {}), "pad_size": 0}
+        return selected, boundaries
+
     def _execute_forward_pass(
         self,
         model: str,
@@ -1540,9 +1563,12 @@ class RayPPOTrainer:
             # the packing — and resulting logprobs/values — match what forward_backward recomputes.
             all_chunk_refs = self.dispatch.stage_data(model, data_fwd_pass, mini_batch_boundaries)
             combined_outputs: List[Dict[str, Any]] = []
-            for chunk_refs in all_chunk_refs:
+            for chunk_refs, (start, end) in zip(all_chunk_refs, mini_batch_boundaries, strict=True):
                 mb_output = self.dispatch.forward_from_staged(model, chunk_refs)
-                combined_outputs.extend(mb_output.loss_fn_outputs)
+                # Without the rows that `stage_data` padded this mini-batch with.
+                combined_outputs.extend(mb_output.loss_fn_outputs[: end - start])
+            # The padding rows of `data_fwd_pass` are in no mini-batch. They get zeros.
+            combined_outputs.extend({key: []} for _ in range(len(data_fwd_pass) - len(combined_outputs)))
             return loss_fn_outputs_to_tensor(combined_outputs, key=key)
 
         output = self.dispatch.forward(model, data_fwd_pass)
@@ -1644,6 +1670,18 @@ class RayPPOTrainer:
             action_log_probs = None
         elif from_rollout:
             action_log_probs = training_input["rollout_logprobs"].clone()
+        elif self.cfg.trainer.skip_masked_responses:
+            # The same rows and mini-batches as in the training step. The skipped rows get zeros, which no loss reads.
+            rows, boundaries = trained_row_indices(
+                training_input["loss_mask"],
+                training_input["attention_mask"],
+                training_input.metadata["policy_mini_batch_boundaries"],
+            )
+            trained_log_probs = self._execute_forward_pass(
+                "policy", data_fwd_pass.select_rows(rows), key="logprobs", mini_batch_boundaries=boundaries
+            )
+            action_log_probs = trained_log_probs.new_zeros(len(training_input), trained_log_probs.shape[1])
+            action_log_probs[rows] = trained_log_probs
         else:
             action_log_probs = self._execute_forward_pass(
                 "policy",
@@ -1825,6 +1863,7 @@ class RayPPOTrainer:
             # Normalize advantages for policy training; critic training does not need this
             prompt_boundaries = data.metadata.get("policy_prompt_boundaries")
             data = self._normalize_advantages(data, boundaries, normalizations, prompt_boundaries)
+            data, boundaries = self._policy_rows(data)
 
         all_metrics: Dict[str, List[float]] = defaultdict(list)
 

@@ -8,6 +8,7 @@ uv run --isolated --extra dev --extra megatron pytest tests/backends/skyrl_train
 
 import pytest
 import ray
+import torch
 
 from skyrl.train.config import SkyRLTrainConfig
 from tests.backends.skyrl_train.gpu.utils import (
@@ -55,3 +56,12 @@ def test_split_backward_has_the_full_batch_gradient_norm(ray_init_fixture, strat
     batch["advantages"] = batch["advantages"] * PLACEHOLDER_OVER_ACTUAL
     forward_backward(batch)
     assert optim_step() == pytest.approx(full, rel=0.02)
+
+    # Rows without a loss token add nothing, so a step without them has the same gradient (`skip_masked_responses`).
+    masked = batch.select_rows(torch.arange(len(batch)))
+    masked["loss_mask"][1::2] = 0
+    forward_backward(masked)
+    with_masked_rows = optim_step()
+    assert 0 < with_masked_rows != full
+    forward_backward(masked.select_rows(torch.arange(0, len(batch), 2)))
+    assert optim_step() == pytest.approx(with_masked_rows, rel=0.02)

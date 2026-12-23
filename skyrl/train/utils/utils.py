@@ -589,6 +589,23 @@ def validate_optimizer_offload_to_disk_cfg(cfg: SkyRLTrainConfig):
         raise ValueError("optimizer_offload_to_disk requires a local trainer.ckpt_path.")
 
 
+def _validate_skip_masked_responses(cfg: SkyRLTrainConfig) -> None:
+    """Reject the settings with which a response without loss tokens still changes the policy's training."""
+    trainer = cfg.trainer
+    if not trainer.skip_masked_responses:
+        return
+    rejected = {
+        "trainer.mtp.enabled=true: the draft loss trains on all tokens": trainer.mtp.enabled,
+        "a MoE load-balancing loss: it reads all tokens": (
+            trainer.strategy == "megatron" and trainer.policy.megatron_config.moe_router_load_balancing_type != "none"
+        ),
+        "trainer.recompute_old_logprobs_per_minibatch=false": not trainer.recompute_old_logprobs_per_minibatch,
+    }
+    reasons = [reason for reason, is_rejected in rejected.items() if is_rejected]
+    if reasons:
+        raise ValueError("trainer.skip_masked_responses does not support: " + "; ".join(reasons))
+
+
 def validate_cfg(cfg: SkyRLTrainConfig):
     if cfg.trainer.strategy == "fsdp2":
         import warnings
@@ -654,6 +671,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
         if use_ref_model:
             assert cfg.trainer.ref.language_model_only
     validate_batch_sizes(cfg)
+    _validate_skip_masked_responses(cfg)
 
     if cfg.trainer.max_ckpts_to_keep == 0:
         raise ValueError(
