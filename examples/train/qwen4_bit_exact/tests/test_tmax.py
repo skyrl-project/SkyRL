@@ -28,28 +28,33 @@ REMOTE = {
 }
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _loss():
+    register_loss()  # once per process: a second registration raises
+
+
 def _dry_run(tmp_path, **env) -> subprocess.CompletedProcess:
     base = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "OUTPUT_ROOT": str(tmp_path), "DRY_RUN": "1"}
     base |= {"SANDBOX_OWNER": "me", "DAYTONA_API_KEY": "key"}
     return subprocess.run(["bash", str(SCRIPT)], env=base | env, capture_output=True, text=True)
 
 
-@pytest.mark.parametrize("env", [{}, REMOTE, {**REMOTE, "EARLY_BACKWARD": "1"}], ids=["local", "remote", "early"])
-def test_the_launch_script_gives_a_valid_config(tmp_path, monkeypatch, env):
+@pytest.mark.parametrize("early_backward", [False, True])
+@pytest.mark.parametrize("rollout", ["local", "remote"])
+def test_the_launch_script_gives_a_valid_config(tmp_path, monkeypatch, rollout, early_backward):
+    env = (REMOTE if rollout == "remote" else {}) | ({"EARLY_BACKWARD": "1"} if early_backward else {})
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     result = _dry_run(tmp_path, **env)
     assert result.returncode == 0, result.stderr
-    register_loss()
     cfg = load_config(result.stdout.splitlines())
     apply_bit_exact_cfg(cfg)
     validate_cfg(cfg)
     assert cfg.trainer.algorithm.policy_loss_type == "dppo_capped" and cfg.trainer.algorithm.check_logprobs_mismatch
-    remote = cfg.generator.inference_engine.external_generate_api == "completions"
-    assert remote == bool(env) and cfg.trainer.placement.colocate_all != remote
-    if "EARLY_BACKWARD" in env:
+    assert (cfg.generator.inference_engine.external_generate_api == "completions") == (rollout == "remote")
+    # Early backward and a remote service both train on GPUs that no engine uses.
+    assert cfg.trainer.placement.colocate_all == (rollout == "local" and not early_backward)
+    assert cfg.trainer.early_backward_min_prompts == (1 if early_backward else None)
+    if early_backward:
         validate_early_backward_cfg(cfg)
-
-
-def test_early_backward_needs_remote_rollouts(tmp_path):
-    result = _dry_run(tmp_path, EARLY_BACKWARD="1")
-    assert result.returncode != 0 and "ROLLOUT=remote" in result.stderr

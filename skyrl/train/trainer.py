@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import math
 import os
 import shutil
+import time
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import asdict
@@ -65,6 +67,14 @@ from skyrl.train.dataset.preprocess import (
     compute_prompt_mini_batch_boundaries,
     rows_to_training_input,
 )
+from skyrl.train.early_backward import (
+    actual_normalization,
+    gradient_scale,
+    merge_backward_metrics,
+    merge_logprob_check_metrics,
+    placeholder_normalization,
+    validate_early_backward_cfg,
+)
 from skyrl.train.evaluate import evaluate
 from skyrl.train.generators.base import (
     GeneratorInput,
@@ -72,6 +82,7 @@ from skyrl.train.generators.base import (
     GeneratorOutput,
 )
 from skyrl.train.generators.utils import (
+    concatenate_generator_outputs,
     get_metrics_from_generator_output,
     merge_stepwise_output,
     prepare_generator_input,
@@ -318,6 +329,14 @@ class RayPPOTrainer:
         callbacks: Optional[List[TrainingCallback]] = None,
     ):
         self.cfg = cfg
+        if cfg.trainer.early_backward_min_prompts is not None:
+            validate_early_backward_cfg(cfg)
+            for name in ("train", "generate", "generate_on_input_batch"):
+                if getattr(type(self), name) is not getattr(RayPPOTrainer, name):
+                    raise ValueError(
+                        f"trainer.early_backward_min_prompts does not support {type(self).__name__}: "
+                        f"it has its own `{name}`"
+                    )
         self.colocate_all = cfg.trainer.placement.colocate_all
         self.tracker = tracker
         self.tokenizer = tokenizer
@@ -601,8 +620,15 @@ class RayPPOTrainer:
                         # 1.1. generation phase
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.resume()
-                        with Timer("generate", self.all_timings), deadline.operation("generate"):
-                            generator_output: GeneratorOutput = await self.generate(generator_input)
+                        early_backward = self.cfg.trainer.early_backward_min_prompts is not None
+                        if early_backward:
+                            # Also runs forward and backward on every rollout; only the optimizer step is left.
+                            generator_output, early_backward_metrics = await self._generate_with_early_backward(
+                                generator_input, uids
+                            )
+                        else:
+                            with Timer("generate", self.all_timings), deadline.operation("generate"):
+                                generator_output: GeneratorOutput = await self.generate(generator_input)
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.pause()
 
@@ -664,8 +690,13 @@ class RayPPOTrainer:
                             training_input: TrainingInputBatch = self.convert_to_training_input(generator_output, uids)
 
                         # 4. Inference and calculate values, log probs, rewards, kl divergence
-                        with Timer("fwd_logprobs_values_reward", self.all_timings):
-                            training_input = self.fwd_logprobs_values_reward(training_input)
+                        if early_backward:
+                            # The partial passes already did this; the full batch only gives the step's metrics.
+                            for key in ("values", "base_action_log_probs", "action_log_probs"):
+                                training_input[key] = None
+                        else:
+                            with Timer("fwd_logprobs_values_reward", self.all_timings):
+                                training_input = self.fwd_logprobs_values_reward(training_input)
 
                         # 5. apply kl divergence penalty to rewards
                         if self.cfg.trainer.algorithm.use_kl_in_reward:
@@ -691,7 +722,10 @@ class RayPPOTrainer:
                         # 7. train policy/critic model
                         # Policy model is backloaded to GPU during training
                         with Timer("train_critic_and_policy", self.all_timings):
-                            status = self.train_critic_and_policy(training_input)
+                            if early_backward:
+                                status = self._step_after_early_backward(training_input, early_backward_metrics)
+                            else:
+                                status = self.train_critic_and_policy(training_input)
 
                             # One profiler step per RL global step.
                             self._profiler_step()
@@ -982,13 +1016,17 @@ class RayPPOTrainer:
             or off_policy_correction.sequence_mask_metric is not None,
         )
 
-    def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
+    def convert_to_training_input(
+        self, generator_output: GeneratorOutput, uids: List[str], num_prompts: Optional[int] = None
+    ) -> TrainingInputBatch:
         """Converts lists to a padded batch of tensors for training
 
         Args:
             generator_output (GeneratorOutput): Generated rollouts and associated data.
             uids (List[str]): List of prompt-unique identifiers for each generator ouput in the same
                 order as `generator_output`. Used to identify which prompt each generated rollout belongs to.
+            num_prompts (Optional[int]): Set it when `generator_output` holds only that many prompts of the
+                training batch. They then form one policy mini-batch.
         Returns:
             training_input (TrainingInputBatch): Padded batch of tensors for training. It preserves the
                 order of `generator_output` and hence `uids`.
@@ -1004,8 +1042,11 @@ class RayPPOTrainer:
         train_batch_size = self.cfg.trainer.train_batch_size
         n_samples_per_prompt = self.cfg.generator.n_samples_per_prompt
         is_stepwise = self.cfg.generator.step_wise_trajectories
+        policy_mini_batch_size = self.cfg.trainer.policy_mini_batch_size
+        if num_prompts is not None:
+            policy_mini_batch_size = train_batch_size = num_prompts
         training_input.metadata["policy_mini_batch_boundaries"] = compute_prompt_mini_batch_boundaries(
-            uids, self.cfg.trainer.policy_mini_batch_size, train_batch_size, is_stepwise, n_samples_per_prompt
+            uids, policy_mini_batch_size, train_batch_size, is_stepwise, n_samples_per_prompt
         )
         # Per-prompt boundaries (used by the `prompt_mean` loss reduction). Policy-only,
         # since advantage normalization only applies to the policy.
@@ -1091,6 +1132,154 @@ class RayPPOTrainer:
         )
 
         return generator_output
+
+    async def _generate_with_early_backward(
+        self, input_batch: GeneratorInput, uids: List[str]
+    ) -> Tuple[GeneratorOutput, List[Tuple[Dict[str, float], Dict[str, float]]]]:
+        """Generate the rollouts of the step, and accumulate the gradient of the finished ones meanwhile.
+
+        Each round waits until all samples of ``early_backward_min_prompts`` prompts are finished (or of the remaining
+        prompts, if fewer), takes every prompt that is finished at that moment, and runs the backward on them.
+
+        Returns the output of the full batch in the order of ``input_batch``, and the metrics of each round from
+        :meth:`_backward_on_prompts`.
+        """
+        generate_kwargs = (
+            # One progress bar per prompt would flood the console.
+            {"disable_tqdm": True}
+            if "disable_tqdm" in inspect.signature(self.generator.generate).parameters
+            else {}
+        )
+
+        start_time = last_finish_time = time.time()
+
+        async def _generate_prompt(start: int, end: int) -> GeneratorOutput:
+            nonlocal last_finish_time
+            rows = {key: value[start:end] if isinstance(value, list) else value for key, value in input_batch.items()}
+            output = await self.generator.generate(rows, **generate_kwargs)
+            # Taken here because the last prompt can finish while the loop below waits for a backward.
+            last_finish_time = time.time()
+            return output
+
+        boundaries = compute_prompt_boundaries(uids)
+        prompt_uids = [uids[start] for start, _ in boundaries]
+        tasks = [asyncio.create_task(_generate_prompt(start, end)) for start, end in boundaries]
+        index = {task: i for i, task in enumerate(tasks)}
+        pending, round_metrics = set(tasks), []
+        try:
+            while pending:
+                finished: List[int] = []
+                with Timer("wait_for_rollouts", self.all_timings), deadline.operation("generate"):
+                    while pending and len(finished) < self.cfg.trainer.early_backward_min_prompts:
+                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
+                            task.result()  # Raises the error of a failed rollout.
+                            finished.append(index[task])
+                if not pending:
+                    self.all_timings["generate"] = self.all_timings.get("generate", 0.0) + last_finish_time - start_time
+                    self.all_metrics["trainer/early_backward_prompts_in_last_round"] = len(finished)
+                finished.sort()
+                with Timer("early_backward", self.all_timings):
+                    # In a thread, so that the event loop keeps serving the generation requests.
+                    round_metrics.append(
+                        await asyncio.to_thread(
+                            self._backward_on_prompts,
+                            [tasks[i].result() for i in finished],
+                            [prompt_uids[i] for i in finished],
+                        )
+                    )
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        self.all_metrics["trainer/early_backward_rounds"] = len(round_metrics)
+
+        generator_output = self._concatenate_prompts([task.result() for task in tasks])
+        self.all_metrics.update(generator_output.pop("rollout_metrics") or {})
+        return generator_output, round_metrics
+
+    def _concatenate_prompts(self, generator_outputs: List[GeneratorOutput]) -> GeneratorOutput:
+        return concatenate_generator_outputs(
+            generator_outputs,
+            step_wise=self.cfg.generator.step_wise_trajectories,
+            routes_expected=self.cfg.generator.inference_engine.enable_return_routed_experts,
+            support_expected=self.cfg.trainer.algorithm.enable_sample_support_replay,
+            support_scores_expected=self.cfg.trainer.algorithm.enable_score_centering,
+        )
+
+    def _placeholder_normalization(self) -> MinibatchLossNormalization:
+        generator_cfg = self.cfg.generator
+        return placeholder_normalization(
+            self.cfg.trainer.train_batch_size,
+            generator_cfg.n_samples_per_prompt,
+            generator_cfg.sampling_params.max_generate_length,
+        )
+
+    def _backward_on_prompts(
+        self, generator_outputs: List[GeneratorOutput], prompt_uids: List[str]
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Forward and backward on some prompts of the batch, without an optimizer step.
+
+        ``generator_outputs`` has one entry per prompt, with all samples of that prompt.
+
+        Returns the worker's training metrics and the trainer's logprob-check metrics of these prompts. It writes
+        nothing else to ``all_metrics``: the step's other metrics are computed once, over the full batch.
+        """
+        step_metrics, self.all_metrics = self.all_metrics, {}
+        try:
+            generator_output = self._concatenate_prompts(generator_outputs)
+            generator_output.pop("rollout_metrics", None)
+            uids = [uid for uid, output in zip(prompt_uids, generator_outputs) for _ in output["response_ids"]]
+            generator_output, uids = self.postprocess_generator_output(generator_output, uids)
+            data = self.convert_to_training_input(generator_output, uids, num_prompts=len(prompt_uids))
+            with Timer("fwd_logprobs_values_reward", self.all_timings):
+                data = self.fwd_logprobs_values_reward(data)
+            data = self.compute_advantages_and_returns(data)
+            data.pop("rewards")
+            data.metadata.pop("uids")
+            data.metadata["global_step"] = self.global_step
+
+            boundaries = data.metadata["policy_mini_batch_boundaries"]
+            normalization = self._placeholder_normalization()
+            data = self._normalize_advantages(
+                data, boundaries, [normalization], data.metadata["policy_prompt_boundaries"]
+            )
+            with Timer("train_critic_and_policy", self.all_timings), Timer("policy_train", self.all_timings):
+                [chunk_refs] = self.dispatch.stage_data("policy", data, boundaries)
+                status = self.dispatch.forward_backward_from_staged(
+                    "policy", chunk_refs, loss_normalization=normalization
+                )
+            return status.metrics, self.all_metrics
+        finally:
+            self.all_metrics = step_metrics
+
+    def _step_after_early_backward(
+        self,
+        training_input: TrainingInputBatch,
+        round_metrics: List[Tuple[Dict[str, float], Dict[str, float]]],
+    ) -> Dict[str, float]:
+        """The optimizer step on the gradients that :meth:`_backward_on_prompts` accumulated.
+
+        ``training_input`` is the full batch. It gives the loss denominators, and is not trained on again.
+        """
+        placeholder = self._placeholder_normalization()
+        actual = actual_normalization(training_input, training_input.metadata["policy_prompt_boundaries"])
+        loss_scale = gradient_scale(self.cfg.trainer.algorithm.loss_reduction, placeholder, actual)
+        with Timer("policy_train", self.all_timings):
+            grad_norm = self.dispatch.optim_step("policy", grad_scale=loss_scale)
+
+        status = merge_backward_metrics(
+            [worker_metrics for worker_metrics, _ in round_metrics],
+            loss_scale=loss_scale,
+            token_scale=gradient_scale("token_mean", placeholder, actual),
+        )
+        finalize_minibatch_rollout_logprob_diff_std(status)
+        if grad_norm is not None:
+            status["grad_norm"] = grad_norm
+        self.all_metrics.update({f"policy/{key}": value for key, value in status.items()})
+        self.all_metrics.update(merge_logprob_check_metrics([check for _, check in round_metrics]))
+        self.dispatch.empty_cache()
+        return status
 
     @torch.no_grad()
     def postprocess_generator_output(

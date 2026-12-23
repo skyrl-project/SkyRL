@@ -229,6 +229,8 @@ class HarborSkycapExp(HarborExp):
             self.skycap = start_skycap(cfg, inference_engine_client.get_endpoint_url())
         if self.records is None and cfg.skycap.wandb.enabled and cfg.trainer.logger == "wandb":
             self.records = RecordLog()
+        # With early backward, the trainer calls the generator once per prompt.
+        early_backward = cfg.trainer.early_backward_min_prompts is not None
         self.generator = HarborSkycapGenerator(
             generator_cfg=cfg.generator,
             harbor_cfg=cfg.harbor_trial_config,
@@ -238,6 +240,9 @@ class HarborSkycapExp(HarborExp):
             records=self.records,
             include_images=cfg.skycap.include_images,
             check_first_batch=cfg.skycap.check_first_batch,
+            first_batch_trials=(
+                cfg.trainer.train_batch_size * cfg.generator.n_samples_per_prompt if early_backward else None
+            ),
             set_lora_uri=self.skycap.set_lora_uri if _lora_by_uri(cfg) else None,
         )
         return self.generator

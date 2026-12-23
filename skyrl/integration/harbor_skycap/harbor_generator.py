@@ -108,6 +108,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         records: Optional[RecordLog] = None,
         include_images: bool = False,
         check_first_batch: bool = True,
+        first_batch_trials: Optional[int] = None,
         set_lora_uri: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> None:
         """
@@ -122,6 +123,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             include_images: the model takes images; each row carries its path's ``pixel_values`` and ``image_grid_thw``.
             check_first_batch: raise when not one trajectory of the first ``generate`` call has anything to train
                 (``skycap.check_first_batch``).
+            first_batch_trials: how many trajectories that check covers, for a trainer that splits a batch over several
+                ``generate`` calls. Defaults to those of the first call.
             set_lora_uri: tells the skycap servers which adapter their model calls name, for an external service that
                 loads adapters by URI (``lora.sync_mode=uri``). Called with ``inference_engine_client.lora_uri`` when a
                 batch starts after a weight sync. Trajectories still open then move to the new adapter, as they do with
@@ -169,6 +172,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         self._set_lora_uri = set_lora_uri
         self._lora_uri: Optional[str] = None
         self._first_batch_done = False
+        self._first_batch_trials = first_batch_trials
+        self._first_batch_seen = 0
         self._rate_limiter = create_rate_limiter(getattr(generator_cfg, "rate_limit", None))
 
     async def close(self) -> None:
@@ -227,12 +232,15 @@ class HarborSkycapGenerator(GeneratorInterface):
             progress.close()
 
         if self._check_first_batch and not self._first_batch_done:
-            self._first_batch_done = True
-            if not any(outcome is not None and outcome.samples for outcome in outcomes):
+            self._first_batch_seen += len(outcomes)
+            trainable = any(outcome is not None and outcome.samples for outcome in outcomes)
+            complete = self._first_batch_seen >= (self._first_batch_trials or 0)
+            self._first_batch_done = trainable or complete
+            if complete and not trainable:
                 # Where Harbor writes the trials when the template names no directory.
                 trials_dir = self._template.get("trials_dir") or TrialConfig.model_fields["trials_dir"].default
                 raise RuntimeError(
-                    f"No trajectory in the first batch ({len(outcomes)}) has anything to train; each trial's "
+                    f"No trajectory in the first batch ({self._first_batch_seen}) has anything to train; each trial's "
                     f"exception.txt and agent logs are under {trials_dir}. "
                     "skycap.check_first_batch=false skips this check."
                 )
