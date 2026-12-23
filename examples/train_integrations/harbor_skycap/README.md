@@ -32,6 +32,9 @@ remote sandboxes reach skycap ([below](#agents-inside-remote-sandboxes)).
 skycap renders every prompt, so `generator.chat_template_kwargs` (e.g.
 `generator.chat_template_kwargs.reasoning_effort=0.9`) goes to its renderer.
 
+[`tmax/`](tmax) is a complete recipe: Tmax's terminal tasks with Tmax's own
+harness, evaluated on TB-Lite.
+
 ## Which paths train
 
 `skycap.train_paths` picks the rows of each rollout:
