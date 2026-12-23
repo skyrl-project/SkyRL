@@ -66,10 +66,11 @@ class GSM8kLLMJudgeEnv(BaseTextEnv):
             )
             reply = response.choices[0].message.content.strip()
 
-            # Try to parse score from "### Final Score: x"
-            match = re.search(r"### Final Score:\s*([01](?:\.0)?)", reply)
-            if match:
-                return float(match.group(1))
+            # Parse the score from the last "### Final Score: x" line: the judge's reasoning
+            # can quote the predicted solution, which may contain the same marker.
+            matches = re.findall(r"### Final Score:\s*([01](?:\.0)?)", reply)
+            if matches:
+                return float(matches[-1])
 
             # Fallback: raw "1" or "0"
             if reply.strip() in {"1", "0"}:
