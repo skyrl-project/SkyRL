@@ -445,6 +445,8 @@ class HFModelWrapper(nn.Module):
             # The logits are a view, e.g. of a vocab-padded head sliced to the real vocab. FSDP2 registers the root
             # module's pre-backward all-gather as a hook on this tensor; an in-place op on a view would drop it.
             logits_BSV = logits_BSV / temperature
+            # Like the in-place branch, leave the scaled logits in `output` (and drop the unscaled tensor).
+            output["logits"] = logits_BSV
         else:
             logits_BSV.div_(temperature)
 

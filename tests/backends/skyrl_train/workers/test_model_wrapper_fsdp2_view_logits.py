@@ -84,3 +84,27 @@ def test_backward_under_fsdp2(padded_vocab, temperature):
         failures = manager.dict()
         mp.spawn(_worker, args=(_free_port(), padded_vocab, temperature, failures), nprocs=WORLD_SIZE, join=True)
         assert dict(failures) == {rank: [] for rank in range(WORLD_SIZE)}
+
+
+@pytest.mark.parametrize("padded_vocab", [False, True], ids=["plain_logits", "view_logits"])
+def test_returned_logits_are_temperature_scaled(padded_vocab):
+    from skyrl.backends.skyrl_train.workers.model_wrapper import HFModelWrapper
+
+    config = LlamaConfig(
+        vocab_size=PADDED_VOCAB,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+    )
+    torch.manual_seed(0)
+    model = (PaddedVocabLlama if padded_vocab else LlamaForCausalLM)(config)
+    sequences = torch.randint(0, VOCAB, (2, 12))
+    attention_mask = torch.ones_like(sequences)
+    with torch.no_grad():
+        unscaled = model(sequences, attention_mask=attention_mask).logits
+        _, output = HFModelWrapper(model)(
+            sequences, NUM_ACTIONS, attention_mask=attention_mask, temperature=0.5, return_output=True
+        )
+    assert torch.allclose(output["logits"], unscaled / 0.5, atol=1e-5)
