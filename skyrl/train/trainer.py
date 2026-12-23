@@ -1151,15 +1151,21 @@ class RayPPOTrainer:
             else {}
         )
 
+        start_time = last_finish_time = time.time()
+
         async def _generate_prompt(start: int, end: int) -> GeneratorOutput:
+            nonlocal last_finish_time
             rows = {key: value[start:end] if isinstance(value, list) else value for key, value in input_batch.items()}
-            return await self.generator.generate(rows, **generate_kwargs)
+            output = await self.generator.generate(rows, **generate_kwargs)
+            # Taken here because the last prompt can finish while the loop below waits for a backward.
+            last_finish_time = time.time()
+            return output
 
         boundaries = compute_prompt_boundaries(uids)
         prompt_uids = [uids[start] for start, _ in boundaries]
         tasks = [asyncio.create_task(_generate_prompt(start, end)) for start, end in boundaries]
         index = {task: i for i, task in enumerate(tasks)}
-        pending, round_metrics, start_time = set(tasks), [], time.time()
+        pending, round_metrics = set(tasks), []
         try:
             while pending:
                 finished: List[int] = []
@@ -1170,7 +1176,7 @@ class RayPPOTrainer:
                             task.result()  # Raises the error of a failed rollout.
                             finished.append(index[task])
                 if not pending:
-                    self.all_timings["generate"] = self.all_timings.get("generate", 0.0) + time.time() - start_time
+                    self.all_timings["generate"] = self.all_timings.get("generate", 0.0) + last_finish_time - start_time
                     self.all_metrics["trainer/early_backward_prompts_in_last_round"] = len(finished)
                 finished.sort()
                 with Timer("early_backward", self.all_timings):

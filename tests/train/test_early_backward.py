@@ -1,6 +1,7 @@
 """Backward passes on finished prompts (`trainer.early_backward_min_prompts`) give the full batch's gradient."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -209,6 +210,25 @@ def test_a_round_waits_for_min_prompts_but_not_beyond_the_batch():
     trainer = _trainer(_cfg(min_prompts=3), [[0, 1, 3], [2]])
     _train(trainer)
     assert trainer.events == ["sync", [0, 1, 3], [2], "optim_step", "sync"]
+
+
+def test_generate_time_ends_with_the_last_rollout_not_with_the_backward():
+    trainer = _trainer(_cfg(min_prompts=1), [[0, 1, 2, 3]])
+    generate, backward = trainer.generator.generate, trainer._backward_on_prompts
+
+    async def _generate(input_batch, disable_tqdm=False):
+        if input_batch["trajectory_ids"][0].instance_id != "0":
+            await asyncio.sleep(0.1)
+        return await generate(input_batch)
+
+    def _slow_backward(outputs, uids):
+        time.sleep(1.0)
+        return backward(outputs, uids)
+
+    trainer.generator.generate, trainer._backward_on_prompts = _generate, _slow_backward
+    log = _train(trainer)
+    assert log["trainer/early_backward_rounds"] >= 2
+    assert 0.1 <= log["timing/generate"] < 0.9
 
 
 def test_failed_rollout_ends_the_step_and_cancels_the_others():
