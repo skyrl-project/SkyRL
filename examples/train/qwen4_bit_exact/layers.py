@@ -506,6 +506,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
             indexer_budget=config.qwen4_indexer_budget,
             mrope_section=tuple(config.qwen4_mrope_section),
             eps=eps,
+            engine_max_model_len=config.qwen4_bit_exact_engine_max_model_len,
             **adapters(lambda: attention_lora(layer.self_attention, config)),
             **(dict(cp_layout=layout) if layout is not None else {}),
         )

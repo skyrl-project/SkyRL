@@ -959,11 +959,16 @@ def qsa_cp_heads(num_heads: int, num_kv_heads: int, layout) -> Tuple[int, int]:
     return heads, (layout.rank * heads) // group
 
 
-def qsa_paged_layout(cu_seqlens: Tensor, compress_ratio: int, device: torch.device) -> dict:
+def qsa_paged_layout(
+    cu_seqlens: Tensor, compress_ratio: int, device: torch.device, engine_max_model_len: int = 0
+) -> dict:
     """The paged-cache metadata vLLM's QSA kernels read, for one packed prefill.
 
     Each sequence gets contiguous pages of the main KV cache and of the compressed-key cache (block 0 of
     each is vLLM's null block), and one row of the raw-key state cache that holds its open block.
+
+    ``engine_max_model_len``: the main block table covers at least this many tokens, as the engine's does. vLLM
+    selects the attention path, and with it the bits, from the length that the table covers.
 
     The result is stored on ``cu_seqlens``: the sparse-attention layers of one micro-batch build it once. The
     kernels only read it.
@@ -972,20 +977,23 @@ def qsa_paged_layout(cu_seqlens: Tensor, compress_ratio: int, device: torch.devi
     if cache is None:
         cache = {}
         setattr(cu_seqlens, _PAGED_LAYOUTS, cache)
-    key = (compress_ratio, torch.device(device))
+    key = (compress_ratio, torch.device(device), engine_max_model_len)
     if key not in cache:
-        cache[key] = _build_qsa_paged_layout(host_bounds(cu_seqlens), compress_ratio, device)
+        cache[key] = _build_qsa_paged_layout(host_bounds(cu_seqlens), compress_ratio, device, engine_max_model_len)
     return cache[key]
 
 
-def _build_qsa_paged_layout(bounds: List[int], compress_ratio: int, device: torch.device) -> dict:
+def _build_qsa_paged_layout(
+    bounds: List[int], compress_ratio: int, device: torch.device, engine_max_model_len: int
+) -> dict:
     page = _KV_PAGE_SIZE
     num_seqs, total = len(bounds) - 1, bounds[-1]
     lengths = [e - s for s, e in zip(bounds[:-1], bounds[1:])]
     main_pages = [(n + page - 1) // page for n in lengths]
     comp_pages = [max((n // compress_ratio + page - 1) // page, 1) for n in lengths]
 
-    main_table = torch.zeros((num_seqs, max(main_pages)), dtype=torch.int32)
+    engine_pages = (engine_max_model_len + page - 1) // page
+    main_table = torch.zeros((num_seqs, max(*main_pages, engine_pages)), dtype=torch.int32)
     comp_table = torch.zeros((num_seqs, max(comp_pages)), dtype=torch.int32)
     main_slots = torch.empty(total, dtype=torch.int64)
     raw_slots = torch.full((total,), -1, dtype=torch.int64)
@@ -1059,6 +1067,7 @@ def qsa_op(
     indexer_budget: int,
     mrope_section: Tuple[int, int, int],
     eps: float,
+    engine_max_model_len: int = 0,
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
@@ -1072,6 +1081,9 @@ def qsa_op(
     The kernel writes this micro-batch's keys and values to temporary paged caches in vLLM's cache formats and
     attends over them, as the engine does. The backward attends over the unquantized keys and values of the
     blocks the kernel selected: the selection and both quantizations are straight-through.
+
+    ``engine_max_model_len``: the engine's ``max_model_len``. vLLM runs one attention path up to 16384 tokens and
+    another one above, and the two do not give the same bits. With 0, the longest row of the micro-batch selects.
 
     ``cp_layout``: context parallel. ``x`` holds this rank's rows; ``positions`` and ``cu_seqlens`` cover all
     rows. The projections run on this rank's rows. The indexer runs on all rows on every rank. The attention runs
@@ -1124,7 +1136,7 @@ def qsa_op(
             index_proj = cp_ops.gather_sequence(index_proj.contiguous(), cp_layout)
             heads, kv_heads = group, 1
         index_q, raw_keys = index_proj.split([index_heads * index_head_dim, index_kv_heads * index_head_dim], dim=-1)
-        layout = qsa_paged_layout(cu_seqlens, compress_ratio, dev)
+        layout = qsa_paged_layout(cu_seqlens, compress_ratio, dev, engine_max_model_len)
         cache_head = nvfp4_kv_cache_full_dim(head_dim)
         kv_cache = torch.zeros(
             (layout["num_main_blocks"], kv_heads, _KV_PAGE_SIZE, 2 * cache_head), dtype=torch.uint8, device=dev

@@ -65,8 +65,10 @@ Router adapters and `experts_shared_outer_loras` are not supported.
 
 - Tensor and pipeline parallel must be 1, in the trainer and in the engine. The trainer supports data, expert and
   context parallel; the engine supports data and expert parallel.
-- Local engines take at most 16384 tokens per sequence (`max_model_len`). Past that, their batch-invariant sparse
-  attention gives broken output.
+- Set `engine_init_kwargs.max_model_len`. vLLM's sparse attention runs one kernel up to 16384 tokens and another one
+  above, and the two do not give the same bits. The trainer selects its kernel from the same setting.
+- Above 16384, `max_model_len` and `trainer.max_tokens_per_microbatch` can be at most 65535: the kernel for long
+  sequences cannot launch more tokens at once.
 - There is no MoE load-balancing loss, and the QSA indexer gets no gradient.
 - `transformer_config_kwargs.qwen4_bit_exact_native_backward=true` needs ByteDance's
   [Invariant-kernel](https://github.com/bytedance/Invariant-kernel), installed with `--no-deps`.
