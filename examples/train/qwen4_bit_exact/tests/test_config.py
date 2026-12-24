@@ -18,6 +18,7 @@ def _bit_exact_cfg(kv_cache_dtype="nvfp4", indexer_kv_dtype="fp8"):
     cfg.generator.inference_engine.engine_init_kwargs = {
         "kv_cache_dtype": kv_cache_dtype,
         "attention_config": {"indexer_kv_dtype": indexer_kv_dtype},
+        "max_model_len": 16384,
     }
     return cfg
 
@@ -96,3 +97,14 @@ def test_only_the_policy_workers_import_the_bit_exact_model(monkeypatch):
     apply_bit_exact_cfg(cfg)
     assert cfg.trainer.policy.megatron_config.import_modules == ["examples.train.qwen4_bit_exact.model"]
     assert cfg.trainer.ref.megatron_config.import_modules == []
+
+
+def test_config_check_limits_the_length_of_local_engines(monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    for max_model_len in (32768, None):  # None: vLLM would use the model's 262144
+        cfg = _bit_exact_cfg()
+        cfg.generator.inference_engine.engine_init_kwargs["max_model_len"] = max_model_len
+        with pytest.raises(ValueError, match="at most 16384"):
+            apply_bit_exact_cfg(cfg)
+        cfg.generator.inference_engine.run_engines_locally = False
+        apply_bit_exact_cfg(cfg)
