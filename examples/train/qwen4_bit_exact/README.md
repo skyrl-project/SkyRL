@@ -71,8 +71,7 @@ Router adapters and `experts_shared_outer_loras` are not supported.
   context parallel; the engine supports data and expert parallel.
 - Set `engine_init_kwargs.max_model_len`. vLLM's sparse attention runs one kernel up to 16384 tokens and another one
   above, and the two do not give the same bits. The trainer selects its kernel from the same setting.
-- Above 16384, `max_model_len`, `trainer.max_tokens_per_microbatch` and the engines' `max_num_batched_tokens` can be at
-  most 65535: the kernel for long sequences cannot launch more tokens at once.
+- `max_model_len` can be at most 65535: longer sequences are not tested. A micro-batch can hold more tokens than that.
 - Check the trainer's memory before you raise `max_tokens_per_microbatch`. On B200, LoRA training of the 40-layer model
   uses about 87 GB per GPU for 32768 tokens and 180 GB for 65024 tokens. With engines on the same GPUs, 65024 tokens run
   out of memory.

@@ -266,6 +266,25 @@ def test_qsa_rows_do_not_depend_on_the_longest_row(engine_max_model_len):
             assert torch.equal(run(n, m), alone), m
 
 
+def test_qsa_runs_more_rows_than_one_launch_holds():
+    """vLLM splits the 70000 rows after row 65535, inside the second sequence. No row may change."""
+    weights = _qsa_weights()
+    cos_sin = ops.rope_cos_sin_cache(65536, int(HEAD_DIM * 0.25), 1e7, torch.device("cuda"))
+    lengths = (30000, 40000)
+    x = _randn(sum(lengths), C, seed=0)
+
+    def run(t, lengths):
+        return ops.qsa_op(t, *weights, _positions(lengths), _cu(lengths), cos_sin, **QSA_GEOMETRY)
+
+    with torch.no_grad():
+        packed = run(x, lengths)
+        assert packed.isfinite().all()
+        start = 0
+        for n in lengths:
+            assert torch.equal(run(x[start : start + n], (n,)), packed[start : start + n]), n
+            start += n
+
+
 def test_qsa_has_gradients_for_every_weight():
     weights = [w.requires_grad_() for w in _qsa_weights()]
     cos_sin = ops.rope_cos_sin_cache(65536, int(HEAD_DIM * 0.25), 1e7, torch.device("cuda"))

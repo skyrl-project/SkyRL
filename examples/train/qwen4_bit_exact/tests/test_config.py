@@ -108,16 +108,14 @@ def test_the_trainer_learns_the_engine_length_that_selects_the_attention_path(mo
     kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
     assert kwargs["qwen4_bit_exact_engine_max_model_len"] == 32768
 
-    cfg.generator.inference_engine.max_num_batched_tokens = 65536
-    with pytest.raises(ValueError, match="max_num_batched_tokens of at most 65535"):
-        apply_bit_exact_cfg(cfg)
-    cfg.generator.inference_engine.max_num_batched_tokens = 8192
-
-    cfg.trainer.max_tokens_per_microbatch = 65536
-    with pytest.raises(ValueError, match="at most 65535"):
-        apply_bit_exact_cfg(cfg)
-    engine_kwargs["max_model_len"] = 16384  # superblock128 has no such limit
+    # The attention kernel splits larger batches into several launches.
+    cfg.generator.inference_engine.max_num_batched_tokens = 80000
+    cfg.trainer.max_tokens_per_microbatch = 80000
     apply_bit_exact_cfg(cfg)
+
+    engine_kwargs["max_model_len"] = 65536
+    with pytest.raises(ValueError, match="max_model_len up to 65535"):
+        apply_bit_exact_cfg(cfg)
 
     del engine_kwargs["max_model_len"]
     with pytest.raises(ValueError, match="needs .*max_model_len"):

@@ -137,7 +137,7 @@ explicit = true
 [tool.uv.sources]
 skyrl = { path = "../../..", editable = true }
 # Branch qwen4-bit-exact-on-v0.36.0rc0. RESULTS.md describes the kernels.
-vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "4ed02416cc14c58d3d3564c7c7d32a415690ba7d" }
+vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "41fbabe465327344b30514bec4cee831af02d71c" }
 skyrl-gym = { path = "../../../skyrl-gym", editable = true }
 skycap = { path = "../../../skycap", editable = true }
 # Match torch's CUDA variant (cu130).
