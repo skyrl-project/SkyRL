@@ -12,7 +12,17 @@ import logging
 import random
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import aiohttp
 import orjson
@@ -169,6 +179,67 @@ def _wait_seconds(attempt: int, headers: Mapping[str, str]) -> float:
     backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** (attempt - 1)) * random.uniform(0.5, 1.0)
     retry_after = _retry_after_seconds(headers)
     return backoff if retry_after is None else retry_after + random.uniform(0.0, BACKOFF_BASE_S)
+
+
+def _merge_body(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``base`` with ``extra`` merged in; nested dictionaries merge key by key."""
+    merged = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_body(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _set_dotted(body: Dict[str, Any], dotted_path: str, value: Any) -> None:
+    """Set ``body[a][b][c] = value`` for ``dotted_path="a.b.c"``, creating the dictionaries on the way."""
+    *parents, leaf = dotted_path.split(".")
+    node = body
+    for key in parents:
+        child = node.get(key)
+        if not isinstance(child, dict):
+            child = {}
+            node[key] = child
+        node = child
+    node[leaf] = value
+
+
+def completions_payload(
+    *,
+    prompt_token_ids: Sequence[int],
+    sampling_params: Mapping[str, Any],
+    model: Optional[str],
+    cache_salt: Optional[str] = None,
+    extra_body: Optional[Mapping[str, Any]] = None,
+    lora_uri: Optional[str] = None,
+    lora_uri_field: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The ``/v1/completions`` body for a token-id prompt, with token ids and logprobs asked for in the answer.
+
+    vLLM's completions request takes the sampling parameters as top-level fields, so they are copied into the body as
+    they are. A ``logprobs`` request is sent as at least 1: the OpenAI API (and OpenRouter) counts top alternatives
+    from 1, and ``token_logprobs`` holds the sampled token's logprob for any value. ``extra_body`` is merged in, and
+    ``lora_uri`` goes to the dotted body path ``lora_uri_field``.
+    """
+    payload: Dict[str, Any] = {
+        **sampling_params,
+        "prompt": list(prompt_token_ids),
+        "return_token_ids": True,
+        "return_tokens_as_token_ids": True,
+    }
+    if model is not None:
+        payload["model"] = model
+    if payload.get("logprobs") is not None:
+        payload["logprobs"] = max(1, int(payload["logprobs"]))
+    if cache_salt is not None:
+        payload["cache_salt"] = cache_salt
+    payload = _merge_body(payload, dict(extra_body or {}))
+    if lora_uri is not None:
+        if not lora_uri_field:
+            raise ValueError("lora_uri needs lora_uri_field")
+        _set_dotted(payload, lora_uri_field, lora_uri)
+    return payload
 
 
 async def request_completion(send: Callable[[], Awaitable[RawAnswer]], *, logprobs_requested: bool) -> Completion:
