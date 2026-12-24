@@ -58,6 +58,19 @@ def test_the_launch_script_gives_a_valid_config(tmp_path, monkeypatch, rollout, 
         validate_early_backward_cfg(cfg)
 
 
+@pytest.mark.parametrize("env", [{}, REMOTE], ids=["local", "remote"])
+def test_the_launch_script_takes_the_context_of_the_recipe(tmp_path, monkeypatch, env):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    env = env | {"NUM_GPUS": "8", "MAX_MODEL_LEN": "67584", "CONTEXT_PARALLEL": "2"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    cfg = load_config(_dry_run(tmp_path, **env).stdout.splitlines())
+    apply_bit_exact_cfg(cfg)
+    validate_cfg(cfg)
+    assert cfg.trainer.policy.megatron_config.context_parallel_size == 2
+    assert cfg.trainer.max_tokens_per_microbatch == cfg.trainer.algorithm.max_seq_len == 67584
+
+
 def test_early_backward_needs_remote_rollouts(tmp_path):
     result = _dry_run(tmp_path, EARLY_BACKWARD="1")
     assert result.returncode != 0 and "ROLLOUT=remote" in result.stderr

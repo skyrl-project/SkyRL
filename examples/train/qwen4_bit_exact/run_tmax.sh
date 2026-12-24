@@ -11,8 +11,8 @@
 #     INFERENCE_API_KEY=<key> SANDBOX_OWNER=<you> MODEL_PATH=... bash examples/train/qwen4_bit_exact/run_tmax.sh
 #
 # The defaults are a 2-step smoke run. The recipe's own scale: NUM_PROMPTS=8 GROUP_SIZE=32 STEPS=500 TURN_TOKENS=16384
-# AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true. Its context is 67584 tokens. Here MAX_MODEL_LEN can be at
-# most 65535 (longer sequences are not tested). Use up to 65024 with remote rollouts, and up to 32768 with local engines: they share the GPU memory.
+# AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true MAX_MODEL_LEN=67584. Contexts above 32768 tokens need
+# CONTEXT_PARALLEL=2 or 4, which splits each micro-batch over that many GPUs: without it they fill the GPU memory.
 #
 # EARLY_BACKWARD=N (remote only) starts the backward passes when all samples of N prompts are finished, while the other
 # trials still run (trainer.early_backward_min_prompts). Local engines share the trainer's GPUs, which are then never idle.
@@ -109,7 +109,7 @@ fi
   trainer.placement.policy_num_gpus_per_node="$NUM_GPUS" \
   $MEGATRON.tensor_model_parallel_size=1 \
   $MEGATRON.pipeline_model_parallel_size=1 \
-  $MEGATRON.context_parallel_size=1 \
+  $MEGATRON.context_parallel_size="${CONTEXT_PARALLEL:-1}" \
   $MEGATRON.expert_model_parallel_size="$NUM_GPUS" \
   $MEGATRON.expert_tensor_parallel_size=1 \
   $MEGATRON.mtp_num_layers=0 \

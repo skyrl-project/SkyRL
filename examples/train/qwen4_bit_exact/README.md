@@ -86,10 +86,11 @@ Router adapters and `experts_shared_outer_loras` are not supported.
   context parallel; the engine supports data and expert parallel.
 - Set `engine_init_kwargs.max_model_len`. vLLM's sparse attention runs one kernel up to 16384 tokens and another one
   above, and the two do not give the same bits. The trainer selects its kernel from the same setting.
-- `max_model_len` can be at most 65535: longer sequences are not tested. A micro-batch can hold more tokens than that.
+- `max_model_len` can be at most 67584: longer sequences are not tested. A micro-batch can hold more tokens than that.
 - Check the trainer's memory before you raise `max_tokens_per_microbatch`. On B200, LoRA training of the 40-layer model
   uses about 87 GB per GPU for 32768 tokens and 180 GB for 65024 tokens. With engines on the same GPUs, 65024 tokens run
-  out of memory.
+  out of memory. `context_parallel_size=2` or `4` splits each micro-batch over GPUs, so that longer ones fit: with 4,
+  67584 tokens use 61 GB per GPU.
 - There is no MoE load-balancing loss, and the QSA indexer gets no gradient.
 - `transformer_config_kwargs.qwen4_bit_exact_native_backward=true` needs ByteDance's
   [Invariant-kernel](https://github.com/bytedance/Invariant-kernel), installed with `--no-deps`.
