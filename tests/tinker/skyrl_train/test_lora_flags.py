@@ -152,10 +152,10 @@ def test_critic_receives_the_flags(monkeypatch):
 
 def test_critic_rejects_unappliable_flags_before_workers_start(monkeypatch):
     """An invalid critic request raises before any critic worker is created."""
+    overrides = FSDPBackendOverrides(**{"trainer.critic.model.lora.target_modules": ["q_proj"]})
     backend = SkyRLTrainBackend.__new__(SkyRLTrainBackend)
-    backend.config = FSDPBackendOverrides()
-    backend._cfg = _build_skyrl_train_config(BASE_MODEL, FSDPBackendOverrides(), _lora())
-    backend._cfg.trainer.critic.model.lora.target_modules = ["q_proj"]
+    backend.config = overrides
+    backend._cfg = _build_skyrl_train_config(BASE_MODEL, overrides, _lora())
     monkeypatch.setattr(skyrl_train_backend, "PPORayActorGroup", lambda *a, **k: pytest.fail("workers started"))
     with pytest.raises(ValueError, match="narrow"):
         backend._build_critic(CriticWorker=None, lora_config=_lora(train_mlp=False))
@@ -168,10 +168,10 @@ def test_critic_rejects_an_init_adapter_path_before_workers_start(monkeypatch):
     so a narrowed critic with ``trainer.critic.model.lora.init_adapter_path`` set was rejected
     only after the critic's workers had started. The regression test pins the kwarg.
     """
+    overrides = FSDPBackendOverrides(**{"trainer.critic.model.lora.init_adapter_path": "/some/adapter"})
     backend = SkyRLTrainBackend.__new__(SkyRLTrainBackend)
-    backend.config = FSDPBackendOverrides()
-    backend._cfg = _build_skyrl_train_config(BASE_MODEL, FSDPBackendOverrides(), _lora())
-    backend._cfg.trainer.critic.model.lora.init_adapter_path = "/some/adapter"
+    backend.config = overrides
+    backend._cfg = _build_skyrl_train_config(BASE_MODEL, overrides, _lora())
     monkeypatch.setattr(skyrl_train_backend, "PPORayActorGroup", lambda *a, **k: pytest.fail("workers started"))
     with pytest.raises(ValueError, match="narrow"):
         backend._build_critic(CriticWorker=None, lora_config=_lora(train_mlp=False))

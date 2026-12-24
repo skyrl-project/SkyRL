@@ -11,6 +11,7 @@ import json
 import os
 import typing
 from abc import ABC
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum, StrEnum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar, Union
@@ -2734,11 +2735,25 @@ def make_config(
     return dataclass(type("_CustomSkyRLTrainConfig", (SkyRLTrainConfig,), ns))
 
 
+def _to_plain_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _to_plain_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_plain_value(v) for v in value]
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, tuple)):
+        return [_to_plain_value(v) for v in value]
+    return value
+
+
 def get_config_as_dict(cfg: Union[dict, BaseConfig]) -> dict:
     if isinstance(cfg, dict):
         return cfg
+    if isinstance(cfg, Mapping):
+        return _to_plain_value(cfg)
+    if hasattr(cfg, "_unwrap_dataclass"):
+        return asdict(cfg._unwrap_dataclass())
     return asdict(cfg)
 
 
 def get_config_as_yaml_str(cfg: BaseConfig) -> str:
-    return yaml.dump(asdict(cfg))
+    return yaml.dump(get_config_as_dict(cfg))
