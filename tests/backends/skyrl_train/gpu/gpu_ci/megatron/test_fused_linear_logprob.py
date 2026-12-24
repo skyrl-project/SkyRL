@@ -31,7 +31,13 @@ import torch.distributed as dist
 from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
     ChunkedDistributedLogprob,
     FusedLinearChunkedDistributedLogprob,
+    _compute_distributed_log_softmax,
 )
+from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import PackedRaggedTensor
+from skyrl.backends.skyrl_train.utils.packed_tensor import cu_seqlens_from_lengths
+from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_TORCH_DTYPE
+from skyrl.backends.skyrl_train.utils.sample_support_replay import sample_support_scores
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils.utils import get_free_port
 
 # Run as part of the Megatron GPU CI suite (`-m megatron`, --extra megatron).
@@ -68,8 +74,19 @@ def _fused_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size):
     return out.detach(), h.grad.detach(), w.grad.detach()
 
 
+def _fused_entropy_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size):
+    """Return log-prob, no-grad entropy, and log-prob-only gradients."""
+    h = hidden.detach().clone().requires_grad_(True)
+    w = weight.detach().clone().requires_grad_(True)
+    out, entropy = FusedLinearChunkedDistributedLogprob.apply(
+        h, w, target, vstart, vend, chunk_size, tp_group, False, True
+    )
+    out.backward(_grad_seed(out))
+    return out.detach(), entropy, h.grad.detach(), w.grad.detach()
+
+
 def _fused_entropy_loss_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size):
-    """Return fused log-prob, entropy, and their combined gradients."""
+    """Return fused outputs and gradients from both log-prob and entropy."""
     h = hidden.detach().clone().requires_grad_(True)
     w = weight.detach().clone().requires_grad_(True)
     out, entropy = FusedLinearChunkedDistributedLogprob.apply(
@@ -188,6 +205,27 @@ def test_fused_forward_matches_liger_flce(tp_group):
     torch.testing.assert_close(out_f.reshape(-1), (-ce).float(), atol=1e-2, rtol=1e-2)
 
 
+def test_fused_reuses_projection_for_no_grad_entropy(tp_group):
+    device = torch.device("cuda")
+    torch.manual_seed(122)
+    B, S, V = 2, 31, 4096
+    hidden = torch.randn(B, S, H, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(V, H, dtype=torch.bfloat16, device=device) * (H**-0.5)
+    target = torch.randint(0, V, (B, S), device=device, dtype=torch.long)
+
+    out, entropy, grad_hidden, grad_weight = _fused_entropy_fb(hidden, weight, target, 0, V, tp_group, 7)
+    baseline_out, baseline_grad_hidden, baseline_grad_weight = _fused_fb(hidden, weight, target, 0, V, tp_group, 7)
+    logits = hidden @ weight.T
+    log_probs = torch.log_softmax(logits.float(), dim=-1)
+    expected_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
+
+    assert not entropy.requires_grad
+    torch.testing.assert_close(out, baseline_out, atol=0, rtol=0)
+    torch.testing.assert_close(entropy, expected_entropy, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(grad_hidden, baseline_grad_hidden, atol=0, rtol=0)
+    torch.testing.assert_close(grad_weight, baseline_grad_weight, atol=0, rtol=0)
+
+
 def test_fused_entropy_loss_matches_materialized_logits(tp_group):
     device = torch.device("cuda")
     torch.manual_seed(123)
@@ -202,6 +240,96 @@ def test_fused_entropy_loss_matches_materialized_logits(tp_group):
     torch.testing.assert_close(actual[1], expected[1], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(actual[2], expected[2], atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(actual[3].float(), expected[3].float(), atol=4e-2, rtol=4e-2)
+
+
+@pytest.mark.parametrize("backend", (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE))
+@pytest.mark.parametrize("entropy_requires_grad", (False, True))
+@pytest.mark.parametrize("temperature", (1.0, 0.7))
+@pytest.mark.parametrize(
+    "hidden_dtype,weight_dtype",
+    (
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ),
+)
+def test_fused_sample_support_matches_torch_candidate_projection(
+    backend, entropy_requires_grad, temperature, hidden_dtype, weight_dtype
+):
+    """Exercise irregular support rows through each fused-LM-head backend."""
+    device = torch.device("cuda")
+    torch.manual_seed(124)
+    batch, sequence, vocab, width = 2, 17, 2048, 7
+    hidden = torch.randn(batch, sequence, H, device=device, dtype=hidden_dtype)
+    weight = torch.randn(vocab, H, device=device, dtype=weight_dtype) * H**-0.5
+    lengths = torch.tensor(([0, 1, 2, 3, 7] * 7)[: batch * sequence], device=device)
+    rows = torch.arange(batch * sequence, device=device).unsqueeze(1)
+    slots = torch.arange(width, device=device).unsqueeze(0)
+    members = (rows * 37 + slots * 101) % vocab
+    # One CSR support row per position, holding that row's first ``length`` members.
+    support = PackedRaggedTensor(
+        [members[slots < lengths.unsqueeze(1)].to(SAMPLE_SUPPORT_TORCH_DTYPE)],
+        cu_seqlens_from_lengths(lengths, device=device),
+        cu_seqlens_from_lengths([batch * sequence], device=device),
+    )
+    row_ids = torch.arange(batch * sequence, device=device).reshape(batch, sequence)
+    sampled = torch.where(lengths > 0, members[:, 0], 0).reshape(batch, sequence)
+    logprob_seed = torch.linspace(0.5, 1.5, batch * sequence, device=device).reshape(batch, sequence)
+    entropy_seed = torch.linspace(-0.25, 0.75, batch * sequence, device=device).reshape(batch, sequence)
+
+    def run(selected_backend):
+        run_hidden = hidden.detach().clone().requires_grad_(True)
+        run_weight = weight.detach().clone().requires_grad_(True)
+        scores = sample_support_scores(
+            run_hidden,
+            sampled,
+            support,
+            row_ids,
+            vocab_start_index=0,
+            vocab_end_index=vocab,
+            tp_group=None,
+            compute_entropy=True,
+            entropy_requires_grad=entropy_requires_grad,
+            lm_head_weight=run_weight,
+            temperature=temperature,
+            fused_backend=selected_backend,
+        )
+        loss = (scores.logprobs * logprob_seed).sum()
+        if entropy_requires_grad:
+            loss = loss + (scores.entropy * entropy_seed).sum()
+        loss.backward()
+        return scores, run_hidden.grad, run_weight.grad
+
+    actual = run(backend)
+    expected = run(FusedLmHeadBackend.TORCH)
+    # For low-precision weights, Torch casts each reduced dot back to bf16 while
+    # Triton retains fp32 accumulation.
+    torch.testing.assert_close(actual[0].logprobs, expected[0].logprobs, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(actual[0].entropy, expected[0].entropy, atol=1e-2, rtol=1e-2)
+    assert torch.all(actual[0].logprobs[lengths.reshape(batch, sequence) <= 1] == 0.0)
+    assert torch.all(actual[0].entropy[lengths.reshape(batch, sequence) <= 1] == 0.0)
+    torch.testing.assert_close(actual[1], expected[1], atol=4e-3, rtol=2e-2)
+    torch.testing.assert_close(actual[2].float(), expected[2].float(), atol=4e-2, rtol=4e-2)
+
+
+def test_fused_sample_support_projection_accepts_strided_operands():
+    """A transposed LM-head weight and a strided hidden view project without a copy."""
+    from skyrl.backends.skyrl_train.distributed.megatron.fused_sample_support_triton import (
+        candidate_projection,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(125)
+    vocab, num_rows, num_pairs = 1024, 9, 300
+    hidden = torch.randn(num_rows, 2 * H, device=device)[:, ::2]
+    weight = torch.randn(H, vocab, device=device).t()
+    assert not hidden.is_contiguous() and not weight.is_contiguous()
+    row_ids = torch.randint(0, num_rows, (num_pairs,), device=device)
+    token_ids = torch.randint(0, vocab, (num_pairs,), device=device)
+
+    actual = candidate_projection(hidden, weight, row_ids, token_ids, temperature=0.7)
+    expected = (hidden[row_ids] * weight[token_ids]).sum(-1) / 0.7
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -241,10 +369,21 @@ def _distributed_main():
         torch.testing.assert_close(gh_f, gh_r, atol=5e-3, rtol=5e-3)
         torch.testing.assert_close(gw_f.float(), gw_r.float(), atol=5e-3, rtol=5e-3)
 
+        out_e, entropy, gh_e, gw_e = _fused_entropy_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size)
+        logits = hidden.float() @ weight.float().T
+        distributed_log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
+        expected_entropy = -(distributed_log_probs.exp() * distributed_log_probs).sum(dim=-1)
+        dist.all_reduce(expected_entropy)
+        torch.testing.assert_close(out_e, out_f, atol=0, rtol=0)
+        torch.testing.assert_close(entropy, expected_entropy, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(gh_e, gh_f, atol=0, rtol=0)
+        torch.testing.assert_close(gw_e, gw_f, atol=0, rtol=0)
+
         out_el, entropy_el, gh_el, gw_el = _fused_entropy_loss_fb(
             hidden, weight, target, vstart, vend, tp_group, chunk_size
         )
-        out_er, entropy_er, gh_er, gw_er = _materialized_entropy_loss_fb(hidden, w_full.to(dev), target)
+        full_weight = w_full.to(dev, weight.dtype)
+        out_er, entropy_er, gh_er, gw_er = _materialized_entropy_loss_fb(hidden, full_weight, target)
         torch.testing.assert_close(out_el, out_er, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(entropy_el, entropy_er, atol=1e-4, rtol=1e-4)
         # The fused op leaves grad_hidden's TP all-reduce to the caller.
@@ -257,6 +396,118 @@ def _distributed_main():
     dist.all_reduce(ok, op=dist.ReduceOp.MIN)
     if rank == 0:
         print(f"RESULT: PASS (TP={world})")
+    dist.destroy_process_group()
+
+
+def _distributed_packed_cp_entropy_main():
+    """Check differentiable fused entropy through the packed TP2/CP2 layout."""
+    from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
+        build_packed_active_metadata,
+    )
+    from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
+        _get_tokens_on_this_cp_rank,
+        from_parallel_hidden_to_logprobs_packed_sequences,
+    )
+    from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
+        TokenLayout,
+    )
+    from skyrl.train.fused_lm_head import FusedLmHeadBackend
+
+    dist.init_process_group("nccl")
+    rank = dist.get_rank()
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    tp_size = cp_size = 2
+    tp_rank = rank % tp_size
+    cp_rank = rank // tp_size
+    tp_groups = [dist.new_group([cp * tp_size + tp for tp in range(tp_size)]) for cp in range(cp_size)]
+    cp_groups = [dist.new_group([cp * tp_size + tp for cp in range(cp_size)]) for tp in range(tp_size)]
+    tp_group = tp_groups[cp_rank]
+    cp_group = cp_groups[tp_rank]
+
+    batch, sequence, hidden_size, vocab = 1, 64, H, 4096
+    generator = torch.Generator().manual_seed(4321)
+    full_hidden = torch.randn(batch, sequence, hidden_size, generator=generator, dtype=torch.float32).to(
+        device, torch.bfloat16
+    )
+    full_weight = (torch.randn(vocab, hidden_size, generator=generator) * hidden_size**-0.5).to(device)
+    target = torch.randint(0, vocab, (batch, sequence), generator=generator).to(device)
+    loss_mask = torch.zeros((batch, sequence - 1), dtype=torch.bool)
+    loss_mask[:, 8:29] = True
+    loss_mask[:, 37:] = True
+    layout = TokenLayout.build(
+        torch.ones((batch, sequence), dtype=torch.bool),
+        packed=True,
+        sub_seq_lengths=[[sequence]],
+        tp_size=tp_size,
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+    )
+    metadata = build_packed_active_metadata(loss_mask, sequence - 1, layout)
+    # The unrolled targets below take the full mask, which the scorer localizes itself.
+    full_active_mask = build_packed_active_metadata(loss_mask, sequence - 1, layout.full()).active_mask
+    local_hidden_source = _get_tokens_on_this_cp_rank(full_hidden, cp_rank, cp_size, seq_dim=1)
+    local_weight_source = full_weight[tp_rank * (vocab // tp_size) : (tp_rank + 1) * (vocab // tp_size)]
+    cu_seqlens = torch.tensor([0, sequence], device=device, dtype=torch.int32)
+    device_loss_mask = loss_mask.to(device)
+    logprob_seed = torch.linspace(0.5, 1.5, sequence - 1, device=device).unsqueeze(0)
+    entropy_seed = torch.linspace(-0.25, 0.75, sequence - 1, device=device).unsqueeze(0)
+
+    for backend in (
+        FusedLmHeadBackend.TORCH,
+        FusedLmHeadBackend.TRITON,
+        FusedLmHeadBackend.TRITON_BLOCK_SPARSE,
+    ):
+        hidden = local_hidden_source.detach().clone().requires_grad_(True)
+        weight = local_weight_source.detach().clone().requires_grad_(True)
+        block_sparse = backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+        logprobs, entropy = from_parallel_hidden_to_logprobs_packed_sequences(
+            hidden,
+            weight,
+            target,
+            cu_seqlens,
+            sequence,
+            vocab_start_index=tp_rank * (vocab // tp_size),
+            vocab_end_index=(tp_rank + 1) * (vocab // tp_size),
+            group=tp_group,
+            cp_group=cp_group,
+            chunk_size=16,
+            attention_mask=torch.ones((batch, sequence), dtype=torch.bool, device=device),
+            sub_seq_lengths=[[sequence]],
+            fused_backend=backend,
+            active_mask=full_active_mask.to(device) if block_sparse else None,
+            active_spans=metadata.active_spans if block_sparse else None,
+            return_entropy=True,
+            entropy_requires_grad=True,
+        )
+        local_loss = ((logprobs * logprob_seed + entropy * entropy_seed) * device_loss_mask).sum()
+        local_loss.backward()
+        dist.all_reduce(hidden.grad, group=tp_group)
+        dist.all_reduce(weight.grad, group=cp_group)
+
+        reference_hidden = full_hidden.detach().clone().requires_grad_(True)
+        reference_weight = full_weight.detach().clone().requires_grad_(True)
+        reference_logits = reference_hidden.float() @ reference_weight.T
+        reference_log_probs = torch.log_softmax(reference_logits, dim=-1)
+        reference_selected = reference_log_probs[:, :-1].gather(-1, target[:, 1:].unsqueeze(-1)).squeeze(-1)
+        reference_entropy = -(reference_log_probs[:, :-1].exp() * reference_log_probs[:, :-1]).sum(dim=-1)
+        ((reference_selected * logprob_seed + reference_entropy * entropy_seed) * device_loss_mask).sum().backward()
+        expected_hidden_grad = _get_tokens_on_this_cp_rank(reference_hidden.grad, cp_rank, cp_size, seq_dim=1)
+        expected_weight_grad = reference_weight.grad[tp_rank * (vocab // tp_size) : (tp_rank + 1) * (vocab // tp_size)]
+
+        expected_logprobs = (
+            reference_selected if not block_sparse else reference_selected.masked_fill(~device_loss_mask, 0.0)
+        )
+        expected_entropy = (
+            reference_entropy if not block_sparse else reference_entropy.masked_fill(~device_loss_mask, 0.0)
+        )
+        torch.testing.assert_close(logprobs, expected_logprobs, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(entropy, expected_entropy, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(hidden.grad, expected_hidden_grad, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(weight.grad, expected_weight_grad, atol=2e-2, rtol=2e-2)
+
+    if rank == 0:
+        print("RESULT: PASS (packed TP=2 CP=2 entropy gradients)")
     dist.destroy_process_group()
 
 
@@ -324,5 +575,32 @@ def test_fused_frozen_weight_skips_weight_grad(tp_group, chunk_size, monkeypatch
     torch.testing.assert_close(gh, gh_ref)
 
 
+def test_fused_entropy_loss_packed_tp2_cp2():
+    if torch.cuda.device_count() < 4:
+        pytest.skip(f"needs >= 4 GPUs, have {torch.cuda.device_count()}")
+    env = dict(
+        os.environ,
+        MASTER_ADDR="localhost",
+        MASTER_PORT=str(get_free_port()),
+        SKYRL_TEST_PACKED_CP_ENTROPY="1",
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--nproc_per_node=4",
+        "--master_port",
+        env["MASTER_PORT"],
+        __file__,
+    ]
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    assert "RESULT: PASS (packed TP=2 CP=2 entropy gradients)" in (
+        result.stdout + result.stderr
+    ), f"packed TP2/CP2 failed:\n{result.stdout}\n{result.stderr}"
+
+
 if __name__ == "__main__":
-    _distributed_main()
+    if os.environ.get("SKYRL_TEST_PACKED_CP_ENTROPY") == "1":
+        _distributed_packed_cp_entropy_main()
+    else:
+        _distributed_main()
