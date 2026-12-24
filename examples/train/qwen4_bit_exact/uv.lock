@@ -27,7 +27,7 @@ overrides = [
     { name = "torchvision", marker = "sys_platform == 'linux'", specifier = "==0.29.0", index = "https://download.pytorch.org/whl/cu130" },
     { name = "transformer-engine", extras = ["pytorch"], marker = "sys_platform == 'linux'", specifier = "==2.19.0", index = "https://wheels.astral.sh/simple/cu130/" },
     { name = "transformers", marker = "sys_platform == 'linux'", specifier = ">=5.6.1,<=5.26.0" },
-    { name = "vllm", git = "https://github.com/xinyuangui2/vllm?rev=fb2f334416f79b6b27f963e9e30a29f31e698127" },
+    { name = "vllm", git = "https://github.com/xinyuangui2/vllm?rev=4be868eea45b019a756d4581ed681a6935b88c0a" },
 ]
 
 [[package]]
@@ -4055,7 +4055,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-asyncio", marker = "extra == 'dev'" },
     { name = "skyrl", extras = ["megatron"], editable = "../../../" },
-    { name = "vllm", git = "https://github.com/xinyuangui2/vllm?rev=fb2f334416f79b6b27f963e9e30a29f31e698127" },
+    { name = "vllm", git = "https://github.com/xinyuangui2/vllm?rev=4be868eea45b019a756d4581ed681a6935b88c0a" },
 ]
 provides-extras = ["dev"]
 
@@ -4560,7 +4560,7 @@ wheels = [
 [[package]]
 name = "vllm"
 version = "0.36.0rc0+precompiled"
-source = { git = "https://github.com/xinyuangui2/vllm?rev=fb2f334416f79b6b27f963e9e30a29f31e698127#fb2f334416f79b6b27f963e9e30a29f31e698127" }
+source = { git = "https://github.com/xinyuangui2/vllm?rev=4be868eea45b019a756d4581ed681a6935b88c0a#4be868eea45b019a756d4581ed681a6935b88c0a" }
 dependencies = [
     { name = "aiohttp" },
     { name = "anthropic" },
