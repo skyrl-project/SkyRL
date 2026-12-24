@@ -82,6 +82,16 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
             f"trainer.max_tokens_per_microbatch of at most {MAX_GENERAL_PATH_TOKENS}, got {max_model_len} and "
             f"{cfg.trainer.max_tokens_per_microbatch}: the attention kernel fails on larger micro-batches"
         )
+    engine_batch = int(cfg.generator.inference_engine.max_num_batched_tokens)
+    if (
+        cfg.generator.inference_engine.run_engines_locally
+        and max_model_len > SUPERBLOCK128_MAX_LEN
+        and engine_batch > MAX_GENERAL_PATH_TOKENS
+    ):
+        raise ValueError(
+            f"{name} with max_model_len above {SUPERBLOCK128_MAX_LEN} needs "
+            f"generator.inference_engine.max_num_batched_tokens of at most {MAX_GENERAL_PATH_TOKENS}, got {engine_batch}"
+        )
     mc.transformer_config_kwargs["qwen4_bit_exact_engine_max_model_len"] = max_model_len
     # The engines' attention must run unsplit, and the trainer must know their expert parallel size: an engine at
     # EP n sums its MoE output from n per-rank partials.
