@@ -65,6 +65,8 @@ Router adapters and `experts_shared_outer_loras` are not supported.
 
 - Tensor and pipeline parallel must be 1, in the trainer and in the engine. The trainer supports data, expert and
   context parallel; the engine supports data and expert parallel.
+- Local engines take at most 16384 tokens per sequence (`max_model_len`). Past that, their batch-invariant sparse
+  attention gives broken output.
 - There is no MoE load-balancing loss, and the QSA indexer gets no gradient.
 - `transformer_config_kwargs.qwen4_bit_exact_native_backward=true` needs ByteDance's
   [Invariant-kernel](https://github.com/bytedance/Invariant-kernel), installed with `--no-deps`.
