@@ -10,8 +10,8 @@ from skyrl.train.config import SkyRLTrainConfig
 # The policy workers import it to build the bit-exact model.
 MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
 
-# The longest sequences that the GPU tests compare between the engines and the trainer, rounded up.
-MAX_TESTED_MODEL_LEN = 65535
+# GPU runs compared the engines and the trainer on sequences up to 67058 tokens, and trained on sequences up to this.
+MAX_TESTED_MODEL_LEN = 67584
 
 
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:

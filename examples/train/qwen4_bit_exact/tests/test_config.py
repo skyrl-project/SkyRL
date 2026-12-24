@@ -113,8 +113,8 @@ def test_the_trainer_learns_the_engine_length_that_selects_the_attention_path(mo
     cfg.trainer.max_tokens_per_microbatch = 80000
     apply_bit_exact_cfg(cfg)
 
-    engine_kwargs["max_model_len"] = 65536
-    with pytest.raises(ValueError, match="max_model_len up to 65535"):
+    engine_kwargs["max_model_len"] = 67585
+    with pytest.raises(ValueError, match="max_model_len up to 67584"):
         apply_bit_exact_cfg(cfg)
 
     del engine_kwargs["max_model_len"]
