@@ -69,6 +69,9 @@ Router adapters and `experts_shared_outer_loras` are not supported.
   above, and the two do not give the same bits. The trainer selects its kernel from the same setting.
 - Above 16384, `max_model_len`, `trainer.max_tokens_per_microbatch` and the engines' `max_num_batched_tokens` can be at
   most 65535: the kernel for long sequences cannot launch more tokens at once.
+- Check the trainer's memory before you raise `max_tokens_per_microbatch`. On B200, LoRA training of the 40-layer model
+  uses about 87 GB per GPU for 32768 tokens and 180 GB for 65024 tokens. With engines on the same GPUs, 65024 tokens run
+  out of memory.
 - There is no MoE load-balancing loss, and the QSA indexer gets no gradient.
 - `transformer_config_kwargs.qwen4_bit_exact_native_backward=true` needs ByteDance's
   [Invariant-kernel](https://github.com/bytedance/Invariant-kernel), installed with `--no-deps`.
