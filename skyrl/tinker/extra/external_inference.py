@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,6 +20,10 @@ if TYPE_CHECKING:
     from skyrl.tinker.api import SampleRequest
 
 
+_extract_locks: dict[Path, threading.Lock] = {}
+_extract_locks_guard = threading.Lock()
+
+
 def _extract_checkpoint_sync(checkpoint_path: AnyPath, target_dir: Path) -> None:
     """Extract a LoRA checkpoint to disk for vLLM to load.
 
@@ -27,15 +32,21 @@ def _extract_checkpoint_sync(checkpoint_path: AnyPath, target_dir: Path) -> None
     """
     target_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    # Extract the checkpoint if it doesn't already exist
-    if not target_dir.exists():
-        try:
-            with download_and_unpack(checkpoint_path) as extracted_path:
-                extracted_path.rename(target_dir)
-        except FileExistsError:
-            # This could happen if two processes try to download the file.
-            # In that case the other process won the race and created target_dir.
-            pass
+    # The first samples for a new checkpoint arrive together. Concurrent downloads of one
+    # object share cloudpathlib's cache file, and a reader that sees another's partial
+    # download as newer than the object raises, so extract once and let the others wait.
+    with _extract_locks_guard:
+        lock = _extract_locks.setdefault(target_dir, threading.Lock())
+    with lock:
+        if not target_dir.exists():
+            try:
+                with download_and_unpack(checkpoint_path) as extracted_path:
+                    extracted_path.rename(target_dir)
+            except OSError:
+                # Another process may have extracted it; renaming onto its non-empty
+                # directory raises ENOTEMPTY rather than FileExistsError.
+                if not target_dir.exists():
+                    raise
 
 
 class ExternalInferenceClient:
