@@ -13,6 +13,8 @@ MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
 # The engine's batch-invariant sparse attention (vLLM's bi_qsa_superblock128_meta) attends to nothing from this position
 # on: the generated tokens are garbage and their logprobs are not finite.
 MAX_ENGINE_LEN = 16384
+# A micro-batch with a row longer than MAX_ENGINE_LEN takes another attention kernel, whose launch fails above this.
+MAX_LONG_MICROBATCH_TOKENS = 65535
 
 
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
@@ -73,6 +75,14 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
                 f"{name} needs generator.inference_engine.engine_init_kwargs.max_model_len of at most "
                 f"{MAX_ENGINE_LEN}, got {max_model_len}: the engine's output is broken past that length"
             )
+    row_len = max(int(engine_kwargs.get("max_model_len") or 0), int(cfg.trainer.algorithm.max_seq_len or 0))
+    microbatch_len = max(row_len, int(cfg.trainer.max_tokens_per_microbatch or 0))
+    if row_len > MAX_ENGINE_LEN and microbatch_len > MAX_LONG_MICROBATCH_TOKENS:
+        raise ValueError(
+            f"{name} on sequences longer than {MAX_ENGINE_LEN} tokens needs max_model_len and "
+            f"trainer.max_tokens_per_microbatch of at most {MAX_LONG_MICROBATCH_TOKENS}, got {row_len} and "
+            f"{cfg.trainer.max_tokens_per_microbatch}: the trainer's attention kernel fails on larger micro-batches"
+        )
     # The engines' attention must run unsplit, and the trainer must know their expert parallel size: an engine at
     # EP n sums its MoE output from n per-rank partials.
     engine = cfg.generator.inference_engine

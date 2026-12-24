@@ -10,8 +10,9 @@
 #   ROLLOUT=remote SERVICE_URL=<url without /v1> PUBLISH_URI=<cloud directory that the service can read> \
 #     INFERENCE_API_KEY=<key> SANDBOX_OWNER=<you> MODEL_PATH=... bash examples/train/qwen4_bit_exact/run_tmax.sh
 #
-# The defaults are a 2-step smoke run. The recipe's own scale: NUM_PROMPTS=8 GROUP_SIZE=32 STEPS=500
-# MAX_MODEL_LEN=67584 (remote only; local engines take at most 16384) TURN_TOKENS=16384 AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true.
+# The defaults are a 2-step smoke run. The recipe's own scale: NUM_PROMPTS=8 GROUP_SIZE=32 STEPS=500 TURN_TOKENS=16384
+# AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true. Its context is 67584 tokens. Here MAX_MODEL_LEN can be at
+# most 65535 (use 65024) with remote rollouts and 16384 with local engines.
 #
 # EARLY_BACKWARD=N (remote only) starts the backward passes when all samples of N prompts are finished, while the other
 # trials still run (trainer.early_backward_min_prompts). Local engines share the trainer's GPUs, which are then never idle.

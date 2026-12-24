@@ -108,3 +108,20 @@ def test_config_check_limits_the_length_of_local_engines(monkeypatch):
             apply_bit_exact_cfg(cfg)
         cfg.generator.inference_engine.run_engines_locally = False
         apply_bit_exact_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "max_model_len, max_tokens, is_valid",
+    [(65024, 65024, True), (67584, 65024, False), (32768, 65536, False), (16384, 131072, True)],
+)
+def test_config_check_limits_micro_batches_with_long_rows(monkeypatch, max_model_len, max_tokens, is_valid):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    cfg = _bit_exact_cfg()
+    cfg.generator.inference_engine.run_engines_locally = False
+    cfg.generator.inference_engine.engine_init_kwargs["max_model_len"] = max_model_len
+    cfg.trainer.max_tokens_per_microbatch = max_tokens
+    if is_valid:
+        apply_bit_exact_cfg(cfg)
+    else:
+        with pytest.raises(ValueError, match="at most 65535"):
+            apply_bit_exact_cfg(cfg)
