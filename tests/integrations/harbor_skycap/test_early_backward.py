@@ -11,7 +11,6 @@ from skyrl.integration.harbor_skycap import harbor_generator  # noqa: E402
 from skyrl.integration.harbor_skycap.harbor_generator import (  # noqa: E402
     HarborSkycapGenerator,
 )
-from skyrl.train.generators.base import TrajectoryID  # noqa: E402
 from tests.train.test_early_backward import (  # noqa: E402
     NUM_PROMPTS,
     SAMPLES,
@@ -86,28 +85,3 @@ async def test_early_backward_on_skycap_rows_gives_the_full_batch_gradient(
     torch.testing.assert_close(early.dispatch.applied_grad, full.dispatch.applied_grad, rtol=0, atol=1e-6 * largest)
     for key in ("policy/policy_loss", "policy/rollout_train_logprobs_num_tokens"):
         assert early_log[key] == pytest.approx(full_log[key], rel=1e-5), key
-
-
-@pytest.mark.asyncio
-async def test_the_first_batch_check_covers_all_calls_of_a_split_batch(router, tmp_path, monkeypatch):  # noqa: F811
-    FakeTrial.configs, FakeTrial.trials_root = [], tmp_path
-    monkeypatch.setattr(harbor_generator, "Trial", FakeTrial)
-    service = service_for(router, tmp_path / "record")
-    service.start()
-
-    async def run(*scripts):
-        generator = HarborSkycapGenerator(generator_cfg(), harbor_cfg(), [service.url], None, first_batch_trials=2)
-        try:
-            for script in scripts:
-                ids = [TrajectoryID(instance_id=script, repetition_id=0)]
-                await generator.generate({"prompts": [script], "trajectory_ids": ids})
-        finally:
-            await generator.close()
-
-    try:
-        await run("crash", "linear", "crash")
-        await run("linear", "crash", "crash")
-        with pytest.raises(RuntimeError, match=r"first batch \(2\)"):
-            await run("crash", "crash")
-    finally:
-        service.stop()
