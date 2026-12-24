@@ -345,8 +345,8 @@ def _base_vllm_cli_args(model_path: str, ie_cfg: InferenceEngineConfig, seed: in
     attention_backend = default_vllm_attention_backend()
     if attention_backend is not None:
         overrides["attention_backend"] = attention_backend
-    # On ROCm SkyRL turns off vLLM's extensible KV cache; elsewhere vLLM chooses (gpu_platform.py has the reason).
-    # Overridable via engine_init_kwargs.enable_extensible_kv_cache below; null there leaves the choice to vLLM.
+    # On ROCm SkyRL turns off vLLM's extensible KV cache, overridable via
+    # engine_init_kwargs.enable_extensible_kv_cache below. Refer to `gpu_platform.py` for the reason.
     extensible_kv_cache = default_vllm_extensible_kv_cache()
     if extensible_kv_cache is not None:
         overrides["enable_extensible_kv_cache"] = extensible_kv_cache

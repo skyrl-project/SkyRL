@@ -48,13 +48,13 @@ def default_vllm_extensible_kv_cache() -> Optional[bool]:
     None on a CUDA build. False on ROCm: with vLLM's default, the extensible KV cache, an engine that shares
     its GPUs with the trainer takes memory until a GPU is full. In that mode vLLM sizes the KV cache after
     warmup and lets PyTorch reserve everything that was free when the engine started, which is before the
-    trainer is on the GPU. Measured with vLLM 0.35.0 on MI355X (288 GiB a GPU) with a 35B model at
-    ``gpu_memory_utilization`` 0.7, a budget of 201.6 GiB: with the extensible cache an engine process reached
-    269 GiB in the fifth step's generation and the run stopped with the GPU out of memory, three runs of three;
-    with it off the same run was at step 28 without stopping and the process had peaked at 261 GiB.
+    trainer is on the GPU, which may start causing OOMs.
 
     The value is a default: ``generator.inference_engine.engine_init_kwargs.enable_extensible_kv_cache``
     overrides it, and null there leaves the choice to vLLM.
+
+    Note: In NVIDIA's case, the memory barely did not OOM. We might have to consider just turning
+        extensible kv cache off for colocation mode instead.
     """
     return False if is_rocm() else None
 
