@@ -208,7 +208,7 @@ def _forward_trainer(check_logprobs_mismatch):
         check_logprobs_mismatch=check_logprobs_mismatch,
     )
     trainer = SimpleNamespace(
-        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)),
+        cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm, fused_lm_head_logprob_backend="torch")),
         has_critic=False,
         ref_model=None,
         dispatch=MagicMock(),
