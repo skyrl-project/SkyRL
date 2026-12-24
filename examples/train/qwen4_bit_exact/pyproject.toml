@@ -146,7 +146,7 @@ explicit = true
 [tool.uv.sources]
 skyrl = { path = "../../..", editable = true }
 # Branch qwen4-bit-exact-on-v0.36.0rc0. RESULTS.md describes the kernels.
-vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "0a15d569a9480d74657c3902e3522b367e32a6de" }
+vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "4ed02416cc14c58d3d3564c7c7d32a415690ba7d" }
 skyrl-gym = { path = "../../../skyrl-gym", editable = true }
 skycap = { path = "../../../skycap", editable = true }
 tmax = { git = "https://github.com/hamishivi/tmax", rev = "2c7f55e0e879cb16a21fe8cd6edbd08a976e43d3" }

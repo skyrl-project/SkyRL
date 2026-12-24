@@ -99,29 +99,32 @@ def test_only_the_policy_workers_import_the_bit_exact_model(monkeypatch):
     assert cfg.trainer.ref.megatron_config.import_modules == []
 
 
-def test_config_check_limits_the_length_of_local_engines(monkeypatch):
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    for max_model_len in (32768, None):  # None: vLLM would use the model's 262144
-        cfg = _bit_exact_cfg()
-        cfg.generator.inference_engine.engine_init_kwargs["max_model_len"] = max_model_len
-        with pytest.raises(ValueError, match="at most 16384"):
-            apply_bit_exact_cfg(cfg)
-        cfg.generator.inference_engine.run_engines_locally = False
-        apply_bit_exact_cfg(cfg)
-
-
-@pytest.mark.parametrize(
-    "max_model_len, max_tokens, is_valid",
-    [(65024, 65024, True), (67584, 65024, False), (32768, 65536, False), (16384, 131072, True)],
-)
-def test_config_check_limits_micro_batches_with_long_rows(monkeypatch, max_model_len, max_tokens, is_valid):
+def test_the_trainer_learns_the_engine_length_that_selects_the_attention_path(monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     cfg = _bit_exact_cfg()
-    cfg.generator.inference_engine.run_engines_locally = False
-    cfg.generator.inference_engine.engine_init_kwargs["max_model_len"] = max_model_len
-    cfg.trainer.max_tokens_per_microbatch = max_tokens
-    if is_valid:
+    engine_kwargs = cfg.generator.inference_engine.engine_init_kwargs
+    engine_kwargs["max_model_len"] = 32768
+    apply_bit_exact_cfg(cfg)
+    kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
+    assert kwargs["qwen4_bit_exact_engine_max_model_len"] == 32768
+
+    cfg.generator.inference_engine.max_num_batched_tokens = 65536
+    with pytest.raises(ValueError, match="max_num_batched_tokens of at most 65535"):
         apply_bit_exact_cfg(cfg)
-    else:
-        with pytest.raises(ValueError, match="at most 65535"):
-            apply_bit_exact_cfg(cfg)
+    cfg.generator.inference_engine.max_num_batched_tokens = 8192
+
+    cfg.trainer.max_tokens_per_microbatch = 65536
+    with pytest.raises(ValueError, match="at most 65535"):
+        apply_bit_exact_cfg(cfg)
+    engine_kwargs["max_model_len"] = 16384  # superblock128 has no such limit
+    apply_bit_exact_cfg(cfg)
+
+    del engine_kwargs["max_model_len"]
+    with pytest.raises(ValueError, match="needs .*max_model_len"):
+        apply_bit_exact_cfg(cfg)
+    cfg.generator.inference_engine.run_engines_locally = False
+    cfg.trainer.algorithm.max_seq_len = 65024
+    cfg.trainer.max_tokens_per_microbatch = 65024
+    apply_bit_exact_cfg(cfg)
+    kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
+    assert kwargs["qwen4_bit_exact_engine_max_model_len"] == 65024

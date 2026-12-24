@@ -12,7 +12,7 @@
 #
 # The defaults are a 2-step smoke run. The recipe's own scale: NUM_PROMPTS=8 GROUP_SIZE=32 STEPS=500 TURN_TOKENS=16384
 # AGENT_STEPS=64 MAX_CONCURRENCY=64 ZERO_VARIANCE_FILTER=true. Its context is 67584 tokens. Here MAX_MODEL_LEN can be at
-# most 65535 (use 65024) with remote rollouts and 16384 with local engines.
+# most 65535. Use up to 65024 with remote rollouts, and up to 32768 with local engines: they share the GPU memory.
 #
 # EARLY_BACKWARD=N (remote only) starts the backward passes when all samples of N prompts are finished, while the other
 # trials still run (trainer.early_backward_min_prompts). Local engines share the trainer's GPUs, which are then never idle.
@@ -31,7 +31,6 @@ NUM_GPUS="${NUM_GPUS:-1}"
 NUM_PROMPTS="${NUM_PROMPTS:-2}"
 GROUP_SIZE="${GROUP_SIZE:-4}"
 STEPS="${STEPS:-2}"
-# The local engines' bit-exact attention is broken past 16384 tokens (config.py rejects more).
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-$([[ "$ROLLOUT" == local ]] && echo 16384 || echo 32768)}"
 TURN_TOKENS="${TURN_TOKENS:-4096}"
 AGENT_STEPS="${AGENT_STEPS:-16}"

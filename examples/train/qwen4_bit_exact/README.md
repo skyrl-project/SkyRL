@@ -34,6 +34,10 @@ counts the tokens whose FP32 logprobs differ, and it must be 0. `RESULTS.md` has
 In fully async training with `trainer.fully_async.max_staleness_steps` above 0, the count is not 0: rollouts use older
 weights than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0`.
 
+In sync training the trainer waits for the slowest rollout of each step. Set `trainer.early_backward_min_prompts=N` to
+run forward and backward on the finished rollouts meanwhile. The weights change only at the end of the step, so the count
+stays 0.
+
 ## Tmax: multi-turn terminal tasks
 
 `run_tmax.sh` trains with the Tmax recipe (`examples/train_integrations/harbor_skycap/tmax`): agents solve terminal tasks
@@ -48,10 +52,6 @@ script uses per-request LoRA, and its defaults are a 2-step smoke run.
   while the slower trials still run. It needs `ROLLOUT=remote`: local engines share the trainer's GPUs.
 
 The environment needs the `tmax` extra: `uv run --frozen --project examples/train/qwen4_bit_exact --extra tmax`.
-
-In sync training the trainer waits for the slowest rollout of each step. Set `trainer.early_backward_min_prompts=N` to
-run forward and backward on the finished rollouts meanwhile. The weights change only at the end of the step, so the count
-stays 0.
 
 ## How it works
 
@@ -84,10 +84,13 @@ Router adapters and `experts_shared_outer_loras` are not supported.
 
 - Tensor and pipeline parallel must be 1, in the trainer and in the engine. The trainer supports data, expert and
   context parallel; the engine supports data and expert parallel.
-- Local engines take at most 16384 tokens per sequence (`max_model_len`). Past that, their batch-invariant sparse
-  attention gives broken output.
-- With longer sequences from an external service, `max_model_len` and `trainer.max_tokens_per_microbatch` can be at most
-  65535.
+- Set `engine_init_kwargs.max_model_len`. vLLM's sparse attention runs one kernel up to 16384 tokens and another one
+  above, and the two do not give the same bits. The trainer selects its kernel from the same setting.
+- Above 16384, `max_model_len`, `trainer.max_tokens_per_microbatch` and the engines' `max_num_batched_tokens` can be at
+  most 65535: the kernel for long sequences cannot launch more tokens at once.
+- Check the trainer's memory before you raise `max_tokens_per_microbatch`. On B200, LoRA training of the 40-layer model
+  uses about 87 GB per GPU for 32768 tokens and 180 GB for 65024 tokens. With engines on the same GPUs, 65024 tokens run
+  out of memory.
 - There is no MoE load-balancing loss, and the QSA indexer gets no gradient.
 - `transformer_config_kwargs.qwen4_bit_exact_native_backward=true` needs ByteDance's
   [Invariant-kernel](https://github.com/bytedance/Invariant-kernel), installed with `--no-deps`.
