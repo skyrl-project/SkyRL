@@ -267,30 +267,6 @@ class RemoteGenerateResult:
     sample_support: Optional[CompactSampleSupport]
 
 
-def _merge_body(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
-    """Return ``base`` with ``extra`` merged in; nested dictionaries merge key by key."""
-    merged = dict(base)
-    for key, value in extra.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _merge_body(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _set_dotted(body: Dict[str, Any], dotted_path: str, value: Any) -> None:
-    """Set ``body[a][b][c] = value`` for ``dotted_path="a.b.c"``, creating the dictionaries on the way."""
-    *parents, leaf = dotted_path.split(".")
-    node = body
-    for key in parents:
-        child = node.get(key)
-        if not isinstance(child, dict):
-            child = {}
-            node[key] = child
-        node = child
-    node[leaf] = value
-
-
 @dataclass
 class RemoteGenerateClient:
     """Reusable HTTP client for one raw-token generation request."""
@@ -550,33 +526,21 @@ class RemoteGenerateClient:
     ) -> RemoteGenerateResult:
         """Generate through OpenAI ``/v1/completions``: the prompt is token ids, the response carries token ids.
 
-        vLLM's completions request takes the sampling parameters as top-level fields, so they are
-        copied into the body as they are. A ``logprobs`` request is sent as at least 1: the OpenAI
-        API (and OpenRouter) counts top alternatives from 1, and ``token_logprobs`` holds the sampled
-        token's logprob for any value.
-
         The output token ids come from ``choices[0].token_ids`` (vLLM's ``return_token_ids``), or,
         when a proxy drops that field, from the ``"token_id:<id>"`` strings of ``logprobs.tokens``
         (vLLM's ``return_tokens_as_token_ids``).
 
         ``external_completions_utils`` checks the answer and retries, so the result is always a complete generation.
         """
-        payload: Dict[str, Any] = {
-            **sampling_params,
-            "model": model,
-            "prompt": prompt_token_ids,
-            "return_token_ids": True,
-            "return_tokens_as_token_ids": True,
-        }
-        if payload.get("logprobs") is not None:
-            payload["logprobs"] = max(1, int(payload["logprobs"]))
-        if cache_salt is not None:
-            payload["cache_salt"] = cache_salt
-        payload = _merge_body(payload, self.extra_body)
-        if lora_uri is not None:
-            if not self.lora_uri_field:
-                raise ValueError("lora_uri needs lora_uri_field")
-            _set_dotted(payload, self.lora_uri_field, lora_uri)
+        payload = external_completions_utils.completions_payload(
+            prompt_token_ids=prompt_token_ids,
+            sampling_params=sampling_params,
+            model=model,
+            cache_salt=cache_salt,
+            extra_body=self.extra_body,
+            lora_uri=lora_uri,
+            lora_uri_field=self.lora_uri_field,
+        )
 
         headers = {}
         if session_id:

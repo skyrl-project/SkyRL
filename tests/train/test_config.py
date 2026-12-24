@@ -237,6 +237,14 @@ def test_trainer_config_hf_export_dtype():
         TrainerConfig(hf_export_dtype="bf16")
 
 
+def test_runtime_environment_passes_the_key_of_the_external_service(monkeypatch):
+    monkeypatch.setenv("MY_SERVICE_KEY", "secret")
+    cfg = example_dummy_config()
+    assert "MY_SERVICE_KEY" not in prepare_runtime_environment(cfg)
+    cfg.generator.inference_engine.external_api_key_env = "MY_SERVICE_KEY"
+    assert prepare_runtime_environment(cfg)["MY_SERVICE_KEY"] == "secret"
+
+
 def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
     monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
