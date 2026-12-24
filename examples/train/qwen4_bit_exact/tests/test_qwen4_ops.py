@@ -360,6 +360,15 @@ def test_qsa_paged_layout_matches_the_token_by_token_construction(lengths):
     assert layout["raw_block_table"].flatten().tolist() == list(range(1, len(lengths) + 1))
 
 
+def test_the_block_table_covers_the_engine_length():
+    """Its width selects vLLM's attention path. The pages after a sequence's own are the null block."""
+    cu_seqlens = torch.tensor([0, 20, 60])
+    own = ops.qsa_paged_layout(cu_seqlens, 4, torch.device("cpu"))["main_block_table"]
+    table = ops.qsa_paged_layout(cu_seqlens, 4, torch.device("cpu"), 1000)["main_block_table"]
+    assert own.shape[1] == 3 and table.shape[1] == 63
+    assert torch.equal(table[:, :3], own) and not table[:, 3:].any()
+
+
 def test_token_logprobs_reference_and_qsa_reference_gradients():
     torch.manual_seed(0)
     hidden = torch.randn(9, 16, requires_grad=True)

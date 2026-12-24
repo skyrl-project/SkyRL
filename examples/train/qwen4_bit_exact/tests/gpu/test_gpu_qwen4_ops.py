@@ -241,6 +241,31 @@ def test_qsa_sequences_do_not_depend_on_packing_and_match_the_reference(lengths)
         assert cosine > 0.95, cosine
 
 
+@pytest.mark.parametrize("engine_max_model_len", [16384, 32768])
+def test_qsa_rows_do_not_depend_on_the_longest_row(engine_max_model_len):
+    """The engine length selects the attention path, not the micro-batch: a short row keeps its bits."""
+    weights = _qsa_weights()
+    cos_sin = ops.rope_cos_sin_cache(65536, int(HEAD_DIM * 0.25), 1e7, torch.device("cuda"))
+    n, neighbors = 6000, [m for m in (12000, 17000, 32768) if m <= engine_max_model_len]
+    x = _randn(n + max(neighbors), C, seed=0)
+
+    def run(*lengths):
+        return ops.qsa_op(
+            x[: sum(lengths)],
+            *weights,
+            _positions(lengths),
+            _cu(lengths),
+            cos_sin,
+            engine_max_model_len=engine_max_model_len,
+            **QSA_GEOMETRY,
+        )[:n]
+
+    with torch.no_grad():
+        alone = run(n)
+        for m in neighbors:
+            assert torch.equal(run(n, m), alone), m
+
+
 def test_qsa_has_gradients_for_every_weight():
     weights = [w.requires_grad_() for w in _qsa_weights()]
     cos_sin = ops.rope_cos_sin_cache(65536, int(HEAD_DIM * 0.25), 1e7, torch.device("cuda"))
