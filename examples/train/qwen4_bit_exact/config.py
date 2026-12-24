@@ -10,10 +10,8 @@ from skyrl.train.config import SkyRLTrainConfig
 # The policy workers import it to build the bit-exact model.
 MODEL_MODULE = "examples.train.qwen4_bit_exact.model"
 
-# vLLM's batch-invariant sparse attention runs its superblock128 path for a max_model_len up to this, and its general path
-# above. The general path cannot launch more than MAX_GENERAL_PATH_TOKENS tokens at once.
-SUPERBLOCK128_MAX_LEN = 16384
-MAX_GENERAL_PATH_TOKENS = 65535
+# The longest sequences that the GPU tests compare between the engines and the trainer, rounded up.
+MAX_TESTED_MODEL_LEN = 65535
 
 
 def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
@@ -75,22 +73,10 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
         )
     # An inference service does not tell its max_model_len: without the setting, take the longest training row.
     max_model_len = max_model_len or int(cfg.trainer.algorithm.max_seq_len or 0)
-    max_microbatch = max(max_model_len, int(cfg.trainer.max_tokens_per_microbatch or 0))
-    if max_model_len > SUPERBLOCK128_MAX_LEN and max_microbatch > MAX_GENERAL_PATH_TOKENS:
+    if max_model_len > MAX_TESTED_MODEL_LEN:
         raise ValueError(
-            f"{name} on sequences longer than {SUPERBLOCK128_MAX_LEN} tokens needs max_model_len and "
-            f"trainer.max_tokens_per_microbatch of at most {MAX_GENERAL_PATH_TOKENS}, got {max_model_len} and "
-            f"{cfg.trainer.max_tokens_per_microbatch}: the attention kernel fails on larger micro-batches"
-        )
-    engine_batch = int(cfg.generator.inference_engine.max_num_batched_tokens)
-    if (
-        cfg.generator.inference_engine.run_engines_locally
-        and max_model_len > SUPERBLOCK128_MAX_LEN
-        and engine_batch > MAX_GENERAL_PATH_TOKENS
-    ):
-        raise ValueError(
-            f"{name} with max_model_len above {SUPERBLOCK128_MAX_LEN} needs "
-            f"generator.inference_engine.max_num_batched_tokens of at most {MAX_GENERAL_PATH_TOKENS}, got {engine_batch}"
+            f"{name} is tested with max_model_len up to {MAX_TESTED_MODEL_LEN}, got {max_model_len}: longer sequences "
+            "need a check of the logprobs against the engines first"
         )
     mc.transformer_config_kwargs["qwen4_bit_exact_engine_max_model_len"] = max_model_len
     # The engines' attention must run unsplit, and the trainer must know their expert parallel size: an engine at
