@@ -574,6 +574,12 @@ def ppo_policy_loss(
     loss_mask: Optional[torch.Tensor] = None,
     rollout_logprobs: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, dict[str, float]]:
+    """Compute standard clipped PPO or Dual-Clip PPO policy loss.
+
+    When ``config.policy_loss_type == "dual_clip"``, applies the lower-bound
+    clipping ``config.clip_ratio_c`` for negative advantages as introduced in
+    Dual-Clip PPO (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729).
+    """
     assert config.policy_loss_type in ["regular", "dual_clip"], "loss_type must be either 'regular' or 'dual_clip'"
 
     ratio = safe_exp_delta(log_probs - old_log_probs, clip=20.0, out_dtype=log_probs.dtype)

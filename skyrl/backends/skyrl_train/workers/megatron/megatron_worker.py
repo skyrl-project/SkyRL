@@ -39,6 +39,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     _clear_mtp_hybrid_pattern,
     _convert_moe_experts_lora_to_vllm,
     freeze_dsa_indexer,
+    freeze_moe_expert_bias,
     freeze_moe_router,
     gdn_in_proj_lora_is_safe,
     get_model_config,
@@ -100,9 +101,6 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_packed_per_expert_sharded
 from skyrl.backends.skyrl_train.patches.megatron.patch_shared_expert_lora_tp import (
     apply_shared_expert_lora_tp_patch,
 )
-from skyrl.backends.skyrl_train.patches.megatron.patch_sparse_mla_nope import (
-    patch_sparse_mla_nope,
-)
 from skyrl.backends.skyrl_train.patches.megatron.patch_triton_kernels_int64_offsets import (
     apply_triton_kernels_int64_offsets_patch,
 )
@@ -161,6 +159,7 @@ from skyrl.env_vars import SKYRL_MEGATRON_RANDOM_INIT, SKYRL_WORKER_NCCL_TIMEOUT
 from skyrl.tinker import types
 from skyrl.train.config.config import MegatronDDPConfig, get_config_as_dict
 from skyrl.train.dataset.replay_buffer import Experience
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils.utils import update_model_config
 from skyrl.utils.tok import get_tokenizer
 
@@ -393,10 +392,10 @@ class MegatronWorker:
                 "generator.inference_engine.language_model_only=true "
                 "(the vision tower stays frozen in the inference engine)."
             )
-        if self.is_vlm and getattr(hf_config_original, "model_type", None) == "qwen4_exp":
-            # Qwen4ExpBridge only builds the language model (see patches/megatron/qwen4_exp).
+        if self.is_vlm and getattr(hf_config_original, "model_type", None) in ("qwen4_exp", "qwen4_moe"):
+            # Qwen4ExpBridge / Qwen4MoeBridge only build the language model (see patches/megatron/qwen4_exp).
             raise ValueError(
-                "Qwen3.8-Flash-Next (qwen4_exp) is supported text-only on the Megatron backend: "
+                "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 (qwen4_moe) are supported text-only on the Megatron backend: "
                 "set trainer.policy.language_model_only=true and "
                 "generator.inference_engine.language_model_only=true."
             )
@@ -467,6 +466,19 @@ class MegatronWorker:
                 "DeepSeek-V3 bridge (vision tower + mm projector dropped)"
             )
 
+        if getattr(hf_config_original, "model_type", None) == "glm5_next":
+            # megatron-bridge registers its own GLM53FlashBridge (a VLM wrapper over HybridModel) for
+            # this architecture. patches/megatron/glm5_next registers Glm5NextBridge (-> GPTModel)
+            # under the same key and replaces it. The rest of this backend (LoRA targets, weight
+            # sync, router replay) assumes the Glm5NextBridge layout, so check the resolved bridge.
+            dispatched = type(getattr(bridge, "_model_bridge", None)).__name__
+            if dispatched != "Glm5NextBridge":
+                raise RuntimeError(
+                    f"GLM-5.3-Flash checkpoint dispatched to {dispatched}, not Glm5NextBridge; ensure "
+                    "skyrl.backends.skyrl_train.workers.megatron.model_bridges is imported "
+                    "before AutoBridge.from_hf_pretrained."
+                )
+
         if SKYRL_MEGATRON_RANDOM_INIT:
             logger.warning("SKYRL_MEGATRON_RANDOM_INIT=1: randomly initializing weights (checkpoint not loaded)")
         # Random init needs no extra sync: MegatronStrategy.set_seed seeds every TP rank alike and calls
@@ -529,13 +541,12 @@ class MegatronWorker:
         for k, v in transformer_config_kwargs.items():
             setattr(provider, k, v)
 
-        # megatron-core rejects mHC (hyper-connection) models under full activation recompute:
-        # the residual it would re-materialize is the n-stream tensor consumed by the mHC
-        # mapping. Its own suggestion -- selective recompute with "mhc" in recompute_modules --
-        # needs the mHC recompute managers, which SkyRL's mHC layer does not implement, so
-        # downgrade to selective recompute of the remaining modules instead of failing.
-        # Tied to the vendored mHC layer: see patches/megatron/README.md (Megatron-LM#7521) for
-        # when to change or delete this.
+        # SkyRL's mHC (hyper-connection) layer was written when megatron-core rejected mHC models
+        # under full activation recompute, and it does not implement the mHC recompute managers
+        # that selective recompute with "mhc" in recompute_modules needs. So downgrade full
+        # recompute to selective recompute of the remaining modules. megatron-core allows full
+        # recompute with its own mHC layer since NVIDIA/Megatron-LM#7521; this block goes when
+        # GLM-5.3-Flash moves to that layer (see patches/megatron/README.md).
         if getattr(provider, "enable_mhc_connections", False) and provider.recompute_granularity == "full":
             provider.recompute_granularity = "selective"
             provider.recompute_modules = [m for m in (provider.recompute_modules or ["core_attn"]) if m != "mhc"]
@@ -843,20 +854,6 @@ class MegatronWorker:
         # NVIDIA/Megatron-LM#6793.
         patch_dsa_index_share()
 
-        # Drop the MoE dispatcher's router-probs reference after each MoE forward; under full
-        # recompute it otherwise pins every MoE layer's recomputed graph through backward.
-        from skyrl.backends.skyrl_train.patches.megatron.patch_moe_release_dispatcher_probs import (
-            patch_moe_release_dispatcher_probs,
-        )
-
-        patch_moe_release_dispatcher_probs()
-
-        # Let the TileLang SparseMLA kernel take NoPE MLA (q/k width 512) and top-k widths that
-        # are not a multiple of 64 (GLM-5.3-Flash k-pool: 2051); otherwise DSA falls back to a
-        # dense O(L^2) softmax. Delete along with the patch module once the megatron-core pin
-        # includes NVIDIA/Megatron-LM#7617.
-        patch_sparse_mla_nope()
-
         # Give the Qwen3-VL ViT the language model's attention backend; megatron-core
         # now asserts NVTE_* attention env vars agree across all models in a process.
         # Delete along with the patch module once Bridge's get_vision_model_config copies it.
@@ -871,10 +868,16 @@ class MegatronWorker:
                 # GPTModel reads/writes gather_output and sequence_parallel on its
                 # output_layer; an adapter-wrapped one must answer for its base linear.
                 enable_output_layer_attr_passthrough(lora_model)
+                # LoRA trains adapters only. The expert bias is base-model state that the
+                # adapter-only sync never sends to vLLM and LoRA checkpoints never save, so
+                # letting it move would make training and rollouts route differently.
+                freeze_moe_expert_bias(lora_model)
 
                 return lora_model
 
             self.provider.register_pre_wrap_hook(lora_pre_wrap_hook)
+            if self._rank == 0 and getattr(self.provider, "moe_router_enable_expert_bias", False):
+                logger.info("LoRA: freezing the MoE expert bias, so routing stays as loaded")
 
         default_ddp_config = DistributedDataParallelConfig()
         if wrap_with_ddp:
@@ -1015,8 +1018,13 @@ class MegatronWorker:
         # host: build_rank_microbatch selects this rank's rows/slots, and the upload widens to int32.
         routes = experience.rollout_expert_indices if self.enable_router_replay else None
         if scores_only:
-            # Sample-support replay validates loss-active targets against the captured support.
-            loss = LossTensors(loss_mask=experience.loss_mask if self.enable_sample_support_replay else None)
+            # Sparse scoring and sample-support replay both derive active rows from this mask.
+            # Forward-only sparse scoring is opt-in: without the mask the pass stays dense.
+            reads_loss_mask = self.enable_sample_support_replay or (
+                self.cfg.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+                and self.cfg.fused_lm_head_block_sparse_forward_only
+            )
+            loss = LossTensors(loss_mask=experience.loss_mask if reads_loss_mask else None)
         else:
             loss = LossTensors(
                 old_action_log_probs=experience.action_log_probs,
@@ -1055,6 +1063,7 @@ class MegatronWorker:
             tokenizer=tokenizer,
             distributed_save=hf_export.distributed_save,
             save_every_n_ranks=hf_export.save_every_n_ranks,
+            export_dtype=self._hf_export_dtype(),
         )
 
     def _get_module_for_offload(self):

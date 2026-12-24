@@ -97,6 +97,7 @@ def test_nonpacked_checkpointed_forwards_keep_index_share_holders_isolated(patch
         config=SimpleNamespace(
             experimental_attention_variant="dsa",
             dsa_indexer_topk_freq=4,
+            enable_mhc_connections=False,  # megatron-core's checkpointed_forward reads it since #7521
             fp8=False,
             fp4=False,
             distribute_saved_activations=False,

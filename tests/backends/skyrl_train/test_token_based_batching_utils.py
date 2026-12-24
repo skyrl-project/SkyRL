@@ -349,7 +349,14 @@ class TestTokenBasedBatchIterator:
                 markers = experience.sequences[:, 0].tolist()
                 return {"loss": 1.0, "loss_fn_outputs": [{"logprobs": [float(m)]} for m in markers]}
 
-        worker = _StubWorker(SimpleNamespace(micro_train_batch_size_per_gpu=2, max_tokens_per_microbatch=max_tokens))
+        worker = _StubWorker(
+            SimpleNamespace(
+                strategy="fsdp",
+                remove_microbatch_padding=True,
+                micro_train_batch_size_per_gpu=2,
+                max_tokens_per_microbatch=max_tokens,
+            )
+        )
         output = worker.forward_backward(
             batch, loss_fn="cross_entropy", loss_normalization=MinibatchLossNormalization.from_batch(batch)
         )
@@ -359,7 +366,14 @@ class TestTokenBasedBatchIterator:
 
         # Sample-based batching (max_tokens_per_microbatch <= 0) already preserves
         # order; the flatten path must keep doing so.
-        worker = _StubWorker(SimpleNamespace(micro_train_batch_size_per_gpu=2, max_tokens_per_microbatch=-1))
+        worker = _StubWorker(
+            SimpleNamespace(
+                strategy="fsdp",
+                remove_microbatch_padding=True,
+                micro_train_batch_size_per_gpu=2,
+                max_tokens_per_microbatch=-1,
+            )
+        )
         output = worker.forward_backward(
             batch, loss_fn="cross_entropy", loss_normalization=MinibatchLossNormalization.from_batch(batch)
         )
@@ -383,7 +397,14 @@ class TestTokenBasedBatchIterator:
             def _forward_backward_micro(self, experience, **kwargs):
                 return {"loss": 1.0}
 
-        worker = _StubWorker(SimpleNamespace(micro_train_batch_size_per_gpu=2, max_tokens_per_microbatch=8))
+        worker = _StubWorker(
+            SimpleNamespace(
+                strategy="fsdp",
+                remove_microbatch_padding=True,
+                micro_train_batch_size_per_gpu=2,
+                max_tokens_per_microbatch=8,
+            )
+        )
         output = worker.forward_backward(
             batch, loss_fn="cross_entropy", loss_normalization=MinibatchLossNormalization.from_batch(batch)
         )

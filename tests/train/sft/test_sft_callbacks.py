@@ -274,7 +274,8 @@ def test_callbacks_fire_during_dummy_sft_training(mock_dispatch):
     """A 2-step dummy run (``dummy_run_full_ctx``) fires the train, epoch, step and log events, with 1-based steps."""
     cfg = _build_test_sft_config()
     cfg.dummy_run_full_ctx = True
-    cfg.dummy_run_max_steps = 2
+    cfg.dummy_run_max_steps = 4
+    cfg.max_training_steps = 2
     skyrl_cfg = build_skyrl_config_for_sft(cfg)
 
     recorder = RecorderCallback()

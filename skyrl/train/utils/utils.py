@@ -35,6 +35,7 @@ from skyrl.backends.skyrl_train.kernels.nvfp4_quant import (
     BLOCK_SCALE_FOUR_OVER_SIX,
     flashinfer_nvfp4_env,
 )
+from skyrl.backends.skyrl_train.utils.device import device_module
 from skyrl.backends.skyrl_train.utils.io.io import is_cloud_path
 from skyrl.backends.skyrl_train.weight_sync.fp8 import (
     AUTO_FP8,
@@ -313,8 +314,7 @@ def validate_megatron_cfg(cfg: SkyRLTrainConfig):
             raise ValueError(
                 "trainer.mtp.loss_type='distribution' does not support trainer.fused_lm_head_logprob=true: the fused "
                 "path skips the output-layer matmul, so there are no main logits to use as the draft teacher. Use "
-                "trainer.mtp.loss_type='hard_label' on a GPTModel, or disable fused_lm_head_logprob: HybridModel "
-                "does not support it with MTP."
+                "trainer.mtp.loss_type='hard_label', or disable fused_lm_head_logprob."
             )
 
     worker_configs = [(cfg.trainer.policy, "policy"), (cfg.trainer.ref, "ref")]
@@ -410,13 +410,6 @@ def _validate_draft_weight_sync_cfg(cfg: SkyRLTrainConfig):
         raise ValueError(
             f"speculative_config={spec} syncs the drafter from the policy's MTP head, which requires "
             f"trainer.strategy='megatron' (got {cfg.trainer.strategy!r}): the FSDP model carries no MTP head"
-        )
-    from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
-
-    if get_transfer_strategy(ie_cfg.weight_sync_backend, cfg.trainer.placement.colocate_all) == "sharded_rdt":
-        raise ValueError(
-            f"speculative_config={spec} is not supported with weight_sync_backend={ie_cfg.weight_sync_backend!r}: "
-            "its pull plan targets one model. Use 'nccl' or 'delta'."
         )
     if ie_cfg.fp8_weight_sync_mode is not None:
         raise ValueError(
@@ -1237,6 +1230,12 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     if os.environ.get("CUDA_HOME"):
         env_vars["CUDA_HOME"] = os.environ["CUDA_HOME"]
 
+    # libfabric before 2.6.0amzn1.0 completes a same-host GPU read early, and a sharded_rdt engine then loads wrong
+    # weights (issue 2850). FI_EFA_ENABLE_SHM_TRANSFER=0 is the workaround. libfabric reads it in each process that
+    # creates a NIXL agent (the trainer ranks and the vLLM workers), so forward the driver's value to them.
+    if os.environ.get("FI_EFA_ENABLE_SHM_TRANSFER"):
+        env_vars["FI_EFA_ENABLE_SHM_TRANSFER"] = os.environ["FI_EFA_ENABLE_SHM_TRANSFER"]
+
     # NOTE (erictang000): This should no longer be required since this has been removed in vllm
     # and fixed in NCCL (https://github.com/vllm-project/vllm/pull/24141, https://github.com/NVIDIA/nccl/issues/1234), but empirically seeing OOMs for
     # that previously ran successfully, so keeping this to maintain backwards compatibility.
@@ -1752,7 +1751,7 @@ def print_mem(tag: str, mem: dict):
 
 
 def run_p2p_access_check():
-    device_count = torch.cuda.device_count()
+    device_count = device_module().device_count()
     if device_count < 2:
         return False
 
@@ -1761,7 +1760,7 @@ def run_p2p_access_check():
         for j in range(device_count):
             if i != j:
                 # This checks if device i can access device j's memory
-                can_access = torch.cuda.can_device_access_peer(i, j)
+                can_access = device_module().can_device_access_peer(i, j)
                 if not can_access:
                     return False
 
@@ -1774,7 +1773,7 @@ def peer_access_supported(max_num_gpus_per_node: int):
     if max_num_gpus_per_node <= 1:
         return False
 
-    if not torch.cuda.is_available():
+    if not device_module().is_available():
         # we are on cpu head node, so we need to check P2P access on a node with 2 GPUs
         ray.init()
         pg = placement_group([{"CPU": 1, "GPU": 2}], strategy="PACK")

@@ -37,8 +37,10 @@ def test_save_uses_native_checkpoint_signature_and_queue(tmp_path, monkeypatch, 
     owner.print = Mock()
     model = SimpleNamespace(actor_module=[SimpleNamespace(sharded_state_dict=lambda: {})])
 
-    owner.save_checkpoint(model, str(tmp_path / "checkpoint"), node_local_rank=0)
+    complete = owner.save_checkpoint(model, str(tmp_path / "checkpoint"), node_local_rank=0)
 
+    # The trainer holds back `latest` while the write is in flight.
+    assert complete is not asynchronous
     assert native_save.call_args.kwargs["async_sharded_save"] is asynchronous
     if asynchronous:
         queue.maybe_finalize_async_calls.assert_called_once_with(blocking=True)

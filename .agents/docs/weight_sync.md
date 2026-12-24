@@ -34,7 +34,7 @@ skyrl/backends/skyrl_train/weight_sync/
 └── sharded_rdt/            # the sharded_rdt (NIXL pull) backend; __init__ is import-free
     ├── rdt_send.py             # its WeightSources + build_rdt_trainer_init_info
     ├── sharded_rdt_base.py     # GroupedWeightSource + layerwise_groups (the two RDT-only channels)
-    ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL
+    ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL; warns on a libfabric < 2.6.0amzn1.0 (issue 2850)
     ├── sharded_rdt_trainer.py  # vendored: trainer engine + the _RDTProducerServer sidecar
     ├── sharded_rdt_engine.py   # vendored: consumer engine (runs in the vLLM worker)
     ├── sharded_rdt_common.py   # vendored: RdtRouter, op-chain allowlist, buffer sizing
@@ -462,8 +462,10 @@ Three source flavors, chosen by `make_megatron_weight_source` / `make_fsdp_weigh
   skips). Without it every rank materializes the whole model under PP; this is the actual
   OOM fix, measured on Qwen3-32B at tp4/pp2 (70.56 GiB) and tp8/pp2 (73.06 GiB) of 79.18.
 - `RdtMegatronWeightSource` — the whole-model fallback, taken on four conditions
-  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings or MTP; grouped-export
-  archs; `etp != 1`; dense at `pp == 1`).
+  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings; grouped-export
+  archs; `etp != 1`; dense at `pp == 1`). An MTP layer does not demote the source. A model
+  with MTP tasks whose source demotes has no fallback, because the plain source is not
+  group-contiguous with MTP: `make_megatron_weight_source` raises `MtpSourceError`.
 
 **PP/EP locality cannot be shared with the push backends.** It needs per-rank ownership,
 so only a pull backend can consume a PP-local source: NCCL broadcasts from rank 0, IPC
@@ -631,7 +633,7 @@ receive path needs no SkyRL wrapper.
 vLLM's MTP drafter is a separate model that the main model's load never touches, and
 colocated sleep at level 2 discards its weights. Every supported speculative method (MTP)
 drafts from the policy checkpoint, so under `speculative_config` each sync runs **two
-sessions**: the main model, then the drafter.
+sessions**: the main model, then the drafter. `sharded_rdt` is the exception (below).
 
 - `/start_draft_weight_update` retargets the worker's receive engine at the drafter
   (`set_weight_update_target`) for one session; `/finish_weight_update` restores it. The
@@ -643,8 +645,16 @@ sessions**: the main model, then the drafter.
   `self.source` swapped for `skyrl_draft_source`, over the same transport.
 - `delta`: the published checkpoint already carries the MTP head, so the trainer re-applies
   the same version inside the pause.
-- `sharded_rdt`: unsupported. Its pull plan targets one model, so `build_trainer_engine`
-  and config validation refuse it.
+- `sharded_rdt`: no draft session; the drafter syncs in the target's. The trainer's plan
+  carries the MTP layer as one more group (`MegatronStackedWeightSource` keys its experts by
+  the HF layer the bridge maps it to). At server start each worker hands its drafter to the
+  receive engine (`inference_servers/draft_model.attach_draft_model`, over `collective_rpc`, ->
+  `skyrl_set_draft_model`); the bake gives the
+  names the target's `load_weights` skipped to the drafter's, and the drafter's own modules
+  reload and finalize alongside the target's. The source refuses a model whose bridge exports
+  copies of the embedding and LM head under the MTP layer's name (DeepSeek-V3, GLM-4.7-Flash:
+  `model.layers.<N>.embed_tokens.weight`, `...shared_head.head.weight`), because they stream
+  outside the MTP group (`MtpAliasNameError`).
 
 The draft source is `MegatronPolicyWorkerBase._build_draft_weight_source`: a
 `MegatronWeightSource` filtered to the MTP block plus the embedding and output layer. The
@@ -744,6 +754,7 @@ The CPU tests do **not** import `NewInferenceWorkerWrap`. Any change to the work
 | `register.py` (either factory) | `test_registration.py` (CPU) — it *resolves* each entry, not just membership |
 | `weight_receivers.py` (receive side) | GPU `test_weight_sync.py` — it runs inside the vLLM worker. The LoRA staging branch is also covered on CPU by `test_lora_receive.py` against a stand-in engine |
 | Draft session (`draft_session`, `SkyrlDraftSessionMixin`, `_build_draft_weight_source`) | `test_draft_session.py` (CPU) **and** GPU `megatron/test_mtp_weight_sync.py` |
+| The `sharded_rdt` drafter (`draft_model.attach_draft_model`, `skyrl_set_draft_model`, the drafter pass of the bake) | `test_sharded_rdt_draft.py` (CPU only) |
 | The LoRA target (`lora_target.py`, the LoRA source, `patch_lora_in_memory.py`) | `test_lora_target.py` + `test_lora_receive.py` + `test_sources.py::TestLoraAdapterWeightSource` (CPU), then GPU `test_lora.py -k megatron_adapter` (disk and memory, colocated and not; the memory rows assert nothing was written to `lora_sync_path`) |
 | `NewInferenceWorkerWrap` | GPU `test_weight_sync.py` (CPU tests will not catch regressions) |
 | Delta publish / manifest / payload format | `test_delta_checkpoint.py` **and** GPU `test_delta_weight_sync_e2e.py` |

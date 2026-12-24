@@ -150,10 +150,14 @@ class DeltaWeightTransferEngine(WeightTransferEngine[DeltaTransferInitInfo, Delt
             multi_thread_safetensors_max_workers=self._multi_thread_safetensors_max_workers,
         )
 
-        # MTP architectures raise on incomplete layer coverage.
-        from vllm.model_executor.model_loader.mtp_validation import (
-            disable_mtp_completeness_check,
-        )
+        # Older vLLM has MTP architectures raise on incomplete layer coverage in load_weights. Newer
+        # vLLM has no such check there, and no ``mtp_validation`` module.
+        try:
+            from vllm.model_executor.model_loader.mtp_validation import (
+                disable_mtp_completeness_check,
+            )
+        except ImportError:
+            from contextlib import nullcontext as disable_mtp_completeness_check
 
         with torch.device(self.device), disable_mtp_completeness_check():
             self.model.load_weights(tensors)

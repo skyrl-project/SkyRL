@@ -17,7 +17,7 @@ from loguru import logger
 from packaging import version
 from torch import distributed as dist
 from torch import optim
-from transformers.trainer import get_scheduler
+from transformers.optimization import get_scheduler
 
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     CPUOffloadPolicy,
@@ -27,6 +27,7 @@ from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     create_device_mesh,
     fsdp2_clip_grad_norm_,
     fsdp2_get_full_state_dict,
+    fsdp2_get_full_state_dict_in_dtype,
     fsdp2_load_full_state_dict,
     load_fsdp2_model_to_gpu,
     load_fsdp_optimizer,
@@ -35,6 +36,7 @@ from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
 )
 from skyrl.backends.skyrl_train.distributed.strategy import DistributedStrategy
 from skyrl.backends.skyrl_train.distributed.utils import ModelOrModelOptimPair
+from skyrl.backends.skyrl_train.utils.device import device_module
 from skyrl.backends.skyrl_train.utils.io import io
 from skyrl.backends.skyrl_train.workers.model_wrapper import HFModelWrapper
 from skyrl.train.config import FSDPConfig, ModelConfig, OptimizerConfig
@@ -99,14 +101,14 @@ class FSDPStrategy(DistributedStrategy):
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
+        device_module().manual_seed_all(seed)
 
     def setup_distributed(self) -> None:
         self.set_seed(self.seed)
 
         local_rank = int(os.environ.get("LOCAL_RANK", "-1"))
         if local_rank != -1:
-            torch.cuda.set_device(local_rank)
+            device_module().set_device(local_rank)
 
         # Initializes the distributed backend which will take care of synchronizing nodes/GPUs
         self.world_size = dist.get_world_size()
@@ -129,8 +131,8 @@ class FSDPStrategy(DistributedStrategy):
             if optimizer is not None and self.manual_offload_optimizer and offload_optimizer:
                 offload_fsdp_optimizer(optimizer)
 
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+        device_module().synchronize()
+        device_module().empty_cache()
 
     def backload_to_gpu(self, model, optimizer, backload_optimizer=True, backload_model=True):
         """Reload model weights back to GPU."""
@@ -141,9 +143,9 @@ class FSDPStrategy(DistributedStrategy):
             if backload_model:
                 load_fsdp2_model_to_gpu(model)
             if optimizer is not None and self.manual_offload_optimizer and backload_optimizer:
-                load_fsdp_optimizer(optimizer, torch.cuda.current_device())
+                load_fsdp_optimizer(optimizer, device_module().current_device())
 
-        torch.cuda.synchronize()
+        device_module().synchronize()
 
     def backward(self, loss: torch.Tensor, model, optimizer: optim.Optimizer, **kwargs) -> None:
         """Perform backward pass"""
@@ -368,8 +370,8 @@ class FSDPStrategy(DistributedStrategy):
         client_state={},
         tag=None,
         tokenizer=None,
-    ):
-        """Save model checkpoint for FSDP"""
+    ) -> bool:
+        """Save model checkpoint for FSDP. Always synchronous, so returns ``True``."""
         import warnings
 
         if node_local_rank == 0:
@@ -449,8 +451,9 @@ class FSDPStrategy(DistributedStrategy):
 
         # Final barrier to ensure all operations complete
         dist.barrier()
-        torch.cuda.synchronize()
+        device_module().synchronize()
         self.print(f"[rank-{rank}]: Checkpoint saved to {ckpt_dir}")
+        return True
 
     def load_checkpoint(
         self,
@@ -554,7 +557,14 @@ class FSDPStrategy(DistributedStrategy):
         return ckpt_dir, states
 
     # TODO (erictang000): Test in multi-node setting
-    def save_hf_model(self, model: Union[HFModelWrapper, nn.Module], output_dir: str, tokenizer=None, **kwargs) -> None:
+    def save_hf_model(
+        self,
+        model: Union[HFModelWrapper, nn.Module],
+        output_dir: str,
+        tokenizer=None,
+        export_dtype: Optional[torch.dtype] = None,
+        **kwargs,
+    ) -> None:
         """Save model in HuggingFace safetensors format using FSDP's full state dict gathering"""
 
         # Step 1: Create output directory (rank 0 only)
@@ -571,7 +581,11 @@ class FSDPStrategy(DistributedStrategy):
             raise ValueError("Model must be a HuggingFace model with config and save_pretrained method")
 
         # Step 3: Collect full state dict on rank 0 only
-        output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
+        if export_dtype is None:
+            output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
+        else:
+            # Cast on the GPU before the copy to CPU, so a bf16 export moves half the bytes of fp32.
+            output_state_dict = fsdp2_get_full_state_dict_in_dtype(fsdp_model, export_dtype)
 
         # Step 4: Save on rank 0 only
         if self.is_rank_0():
@@ -580,7 +594,9 @@ class FSDPStrategy(DistributedStrategy):
                 model_to_save.save_pretrained(work_dir, state_dict=output_state_dict, safe_serialization=True, **kwargs)
 
                 # Fix and save the config
-                config_to_save = self._fix_fsdp_config(model_to_save.config)
+                config_to_save = self.config_with_export_dtype(
+                    self._fix_fsdp_config(model_to_save.config), export_dtype
+                )
                 config_to_save.save_pretrained(work_dir)
 
                 # Save tokenizer if provided
