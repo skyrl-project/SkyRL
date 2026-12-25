@@ -23,12 +23,15 @@ A subclass changes how generation and training share the GPUs through these hook
 """
 
 import asyncio
+import contextvars
+import functools
 import inspect
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Set, Tuple
 
 import torch
 from loguru import logger
@@ -44,7 +47,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     LOSSES_WITH_OLD_LOGPROBS,
     PolicyLossType,
 )
-from skyrl.train.generators.base import GeneratorOutput
+from skyrl.train.generators.base import GeneratorOutput, TrajectoryID
 from skyrl.train.generators.utils import (
     concatenate_generator_outputs,
     get_metrics_from_generator_output,
@@ -93,6 +96,17 @@ class GeneratedOutputGroup:
     global_step_when_scheduled: int
     group_completion_time_s: Optional[float] = None
     prompts: Optional[List[Any]] = None
+
+
+def _group_trajectory_ids(groups: List[GeneratedOutputGroup]) -> Optional[List[TrajectoryID]]:
+    """The trajectory of each row of ``groups``, in the order they are concatenated; None when a group has none."""
+    ids: List[TrajectoryID] = []
+    for group in groups:
+        group_ids = group.generator_output.get("trajectory_ids")
+        if group_ids is None:
+            return None
+        ids.extend(group_ids)
+    return ids
 
 
 @dataclass
@@ -338,7 +352,21 @@ class _AsyncDataloader:
         return len(self._consumed_data_uids) - len(self._filtered_data_uids)
 
 
+def fully_async_step_counts(num_prompts, mini_batch_size, trainer_cfg):
+    """Return epoch and total steps for the fully async one-prompt dataloader."""
+    steps_per_epoch = num_prompts // mini_batch_size
+    total_steps = steps_per_epoch * trainer_cfg.epochs
+    if trainer_cfg.max_training_steps is not None:
+        total_steps = min(total_steps, trainer_cfg.max_training_steps)
+    return steps_per_epoch, total_steps
+
+
 class FullyAsyncRayPPOTrainer(RayPPOTrainer):
+
+    # The threads that run the trainer's blocking calls (see `_run_blocking`); created on first use. In-process
+    # Harbor agents such as Vanillux2 run blocking LLM calls on the loop's default executor, and those calls wait
+    # while the engines are paused.
+    _trainer_executor: Optional[ThreadPoolExecutor] = None
 
     def __init__(self, *args, **kwargs):
         # Extract cfg before base init so we can initialize async-specific knobs used by our overrides.
@@ -350,6 +378,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         self.mini_batch_size = cfg.trainer.policy_mini_batch_size
         self.max_staleness_steps = cfg.trainer.fully_async.max_staleness_steps
         self.sample_full_batch = cfg.trainer.fully_async.sample_full_batch
+        #: The trajectory of each row of the last batch built for training (after any step-wise merge), for
+        #: ``on_step_end``. Set by ``convert_generation_group_mini_batch_to_training_input``.
+        self._batch_trajectory_ids: Optional[List[TrajectoryID]] = None
 
         self._phase_gauge = TrainingPhaseGauge()
 
@@ -402,6 +433,20 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         # Async-specific states
         self.async_train_dataloader = _AsyncDataloader(self.train_dataloader, self.mini_batch_size)
         self._staleness_manager = self._build_admission_controller()
+
+    def _run_blocking(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> "asyncio.Future[Any]":
+        """Run ``fn(*args, **kwargs)`` on the trainer's own threads with the caller's context variables.
+
+        Like ``asyncio.to_thread``, but on ``_trainer_executor`` instead of the loop's default executor. The
+        context is copied because ``deadline.ray_get`` reads the step deadline from it. The weight sync runs on
+        its own thread instead (``WorkerDispatch``).
+        """
+        if self._trainer_executor is None:
+            self._trainer_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="skyrl-trainer")
+        context = contextvars.copy_context()
+        return asyncio.get_running_loop().run_in_executor(
+            self._trainer_executor, functools.partial(context.run, fn, *args, **kwargs)
+        )
 
     # ------------------------------------------------------------------
     # Hooks. The module docstring lists them. The defaults are the fully-async behavior.
@@ -505,13 +550,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         if force_save or ckpt_interval_save:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
+                    ckpt_path = await self._run_blocking(self.save_checkpoints)
             self._fire("on_save", ckpt_path=ckpt_path)
         if self.cfg.trainer.hf_save_interval > 0:
             if is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0:
                 async with self._step_deadline():
                     with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
-                        await asyncio.to_thread(self.save_models)
+                        await self._run_blocking(self.save_models)
 
     # ------------------------------------------------------------------
     # The training loop.
@@ -529,10 +574,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         Overrides to build dataloader for fully async training. See `_AsyncDataloader` for more details.
         """
         self.train_dataloader = build_dataloader(self.cfg, self.train_dataset, is_train=True, is_fully_async=True)
-        self.num_steps_per_epoch = len(self.train_dataloader) // self.mini_batch_size
-        self.total_training_steps = self.num_steps_per_epoch * self.cfg.trainer.epochs
-        if self.cfg.trainer.max_training_steps is not None:
-            self.total_training_steps = min(self.total_training_steps, self.cfg.trainer.max_training_steps)
+        self.num_steps_per_epoch, self.total_training_steps = fully_async_step_counts(
+            len(self.train_dataloader), self.mini_batch_size, self.cfg.trainer
+        )
         logger.info(f"Length of train_dataloader: {len(self.train_dataloader)}")
         logger.info(f"Number of steps per epoch: {self.num_steps_per_epoch}")
         logger.info(f"Total training steps: {self.total_training_steps}")
@@ -685,11 +729,11 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             # we break before reaching it.
                             if self.cfg.trainer.ckpt_interval > 0:
                                 with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
+                                    ckpt_path = await self._run_blocking(self.save_checkpoints)
                                 self._fire("on_save", ckpt_path=ckpt_path)
                             if self.cfg.trainer.hf_save_interval > 0:
                                 with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
-                                    await asyncio.to_thread(self.save_models)
+                                    await self._run_blocking(self.save_models)
                             break
 
                         self._fire("on_step_start")
@@ -707,8 +751,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             )
 
                         # 2. Post-process the generated groups, aggregating to a single GeneratorOutput, and convert to training format.
+                        self._batch_trajectory_ids = None
                         with self._phase_gauge.timed_phase("convert_to_training_input", self.all_timings):
-                            training_input = await asyncio.to_thread(
+                            training_input = await self._run_blocking(
                                 self.convert_generation_group_mini_batch_to_training_input,
                                 cur_generation_group_mini_batch,
                                 cur_dropped_groups,
@@ -721,7 +766,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             await self.async_train_dataloader.mark_consumed_uids(
                                 [g.uid for g in cur_generation_group_mini_batch]
                             )
-                        self._fire("on_step_end", batch=training_input, metrics=status)
+                        self._fire(
+                            "on_step_end",
+                            batch=training_input,
+                            metrics=status,
+                            trajectory_ids=self._batch_trajectory_ids,
+                            dropped_trajectory_ids=_group_trajectory_ids(cur_dropped_groups),
+                        )
 
                         # Capture callback-driven triggers, then reset.
                         force_save = self._training_control.should_save
@@ -751,7 +802,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
                     # 5. Set logs for this training step.
                     logger.info(status)
-                    self.all_metrics.update({"trainer/epoch": epoch, "trainer/global_step": self.global_step})
+                    self.all_metrics.update(
+                        {
+                            "trainer/epoch": epoch,
+                            "trainer/global_step": self.global_step,
+                            "trainer/total_training_steps": self.total_training_steps,
+                        }
+                    )
                     pbar.update(1)
 
                     # 6. Eval. At interval and at the last step.
@@ -816,7 +873,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                 # 9. Per-epoch epilogue.
                 if self.cfg.trainer.update_ref_every_epoch and self.ref_model is not None:
                     with Timer("update_ref_with_policy", self.all_timings):
-                        await asyncio.to_thread(self.update_ref_with_policy)
+                        await self._run_blocking(self.update_ref_with_policy)
 
                 # Cancel generator tasks for this epoch
                 for t in generator_tasks:
@@ -862,20 +919,18 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         if self.cfg.trainer.ckpt_interval > 0:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
+                    ckpt_path = await self._run_blocking(self.save_checkpoints)
                     logger.info("Saved final checkpoint.")
             self._fire("on_save", ckpt_path=ckpt_path)
         if self.cfg.trainer.hf_save_interval > 0:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
-                    await asyncio.to_thread(self.save_models)
+                    await self._run_blocking(self.save_models)
                     logger.info("Saved final model.")
 
-        # Drain any in-flight async checkpoint write before teardown. Unconditional:
-        # a save may have happened outside the periodic path. No-op when nothing is pending.
-        self.dispatch.finalize_pending_saves("policy")
-        if self.has_critic:
-            self.dispatch.finalize_pending_saves("critic")
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
 
         await self.finalize_metrics("success")
         # The loop leaves global_step one past the last trained step; report the last trained step, as the
@@ -1027,7 +1082,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         # TODO(Charlie): share this code with the one-step-off async trainer.
         # inference and calculate values, log probs, rewards, kl divergence
         with Timer("fwd_logprobs_values_reward", self.all_timings):
-            training_input = await asyncio.to_thread(self.fwd_logprobs_values_reward, training_input)
+            training_input = await self._run_blocking(self.fwd_logprobs_values_reward, training_input)
 
         # calculate kl divergence and create experiences
         if self.cfg.trainer.algorithm.use_kl_in_reward:
@@ -1049,8 +1104,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
         # train policy/critic model
         with Timer("train_critic_and_policy", self.all_timings):
-            status = await asyncio.to_thread(self.train_critic_and_policy, training_input)
-        self.all_metrics.update(await asyncio.to_thread(self.policy_mfu_metrics, training_input))
+            status = await self._run_blocking(self.train_critic_and_policy, training_input)
+        self.all_metrics.update(await self._run_blocking(self.training_throughput_metrics, training_input))
 
         return status
 
@@ -1305,9 +1360,10 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self.all_metrics["async/staleness_violation_count"] = staleness_violation_count
 
         # Per-token reward conversion (kept groups only) + reward metrics over the kept+dropped view.
-        generator_output, uids = self.postprocess_generator_output(
-            generator_output, uids, metrics_generator_output=metrics_generator_output, metrics_uids=metrics_uids
-        )
+        with Timer("postprocess_generator_output", self.all_timings):
+            generator_output, uids = self.postprocess_generator_output(
+                generator_output, uids, metrics_generator_output=metrics_generator_output, metrics_uids=metrics_uids
+            )
 
         # print example just for debugging
         vis = self.tokenizer.decode(generator_output["response_ids"][0])
@@ -1328,6 +1384,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     include_idx=False,
                 )
 
+        # Postprocessing can merge step-wise rows, so the batch's rows map to these ids, not to the groups' own.
+        self._batch_trajectory_ids = generator_output.get("trajectory_ids")
         return self.convert_to_training_input(generator_output, uids)
 
     def save_checkpoints(self) -> str:
@@ -1341,7 +1399,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self.async_train_dataloader.get_consumed_uids_list()
         )  # read first to prevent race condition
         filtered_uids_list = self.async_train_dataloader.get_filtered_uids_list()
-        # The base method will save the model, dataloader path, trainer_state, and latest_ckpt_global_step.txt.
+        # The base method saves the model, dataloader, and trainer_state.
         global_step_folder = super().save_checkpoints()
         # Also save the consumed UIDs (do-not-redraw this epoch), the filtered subset (so dropped
         # prompts are skipped, not regenerated, on resume), and the epoch (not derivable from

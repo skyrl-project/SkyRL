@@ -10,22 +10,24 @@
 #
 # Changes from upstream:
 #   * Replaced ``verl.utils.device`` with local torch.cuda helpers.
-#   * Made triton optional at import time via ``TRITON_AVAILABLE``.
 #   * Added SkyRL's TP-aware ``FusedLinearLogprobTriton`` adapter.
 #   * Autotune all reachable kernels with cached, bucketed token-shape keys;
 #     exact token counts remain runtime values to avoid recompilation churn.
 #   * Compile out entropy-only work in SkyRL's log-prob-only adapter path.
-#   * Optionally return entropy from the same LM-head projection and include its
-#     gradient in the fused backward for RL entropy bonuses.
+#   * Optionally return masked entropy from the same LM-head projection and
+#     include its gradient in the fused backward for RL entropy bonuses.
 #   * Made epilogue outputs distinct from inputs so repeated tuning runs cannot
 #     corrupt reductions.
-#   * Added optional loss-mask row-tile skipping without sorting, gathering, or
-#     copying hidden rows; the dense path remains selected when no mask is passed.
+#   * Added optional loss-mask row-tile skipping and ordered-span dHidden GEMMs
+#     without sorting, gathering, or copying hidden rows.
 #   * Use the true row maximum as the epilogue log-sum-exp shift, including
 #     ``-inf`` padding, so strongly negative logits remain finite.
 #   * Release the oversized d-logits staging buffer before final partial-vocab
 #     backward projections.
 #   * Removed unused VERL wrappers, reductions, and backward strategies.
+#   * Keep one maximal exp(0) out of the accumulated tail (ties counted across
+#     splits and TP ranks), center entropy moments on the maximum, and use the
+#     saved target log-prob in backward to avoid cancellation.
 #
 # Preserve verl's #2656 OOB-vocab masking lines (search ``vocab_bound`` /
 # ``logits_for_lse``); they are required for TP correctness.
@@ -61,8 +63,7 @@
 # limitations under the License.
 """Triton fused LM-head log-prob backend for SkyRL.
 
-The module is import-safe without triton; applying the adapter still requires
-CUDA + triton.
+This module requires Triton and is imported only when the Triton backend is selected.
 """
 
 import typing
@@ -70,6 +71,11 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
+
+from skyrl.backends.skyrl_train.utils.numerics import LOGPROB_DTYPE
 
 # Local replacements for verl.utils.device.
 is_cuda_available = torch.cuda.is_available()
@@ -89,43 +95,14 @@ def get_device_capability(device_id: int = 0):
     return (None, None)
 
 
-# Keep imports working without triton; decorated kernels become no-ops until called.
-try:
-    import triton
-    import triton.language as tl
+SUPPORT_CUDA_TMA = (
+    is_cuda_available
+    and get_device_capability()[0] is not None
+    and get_device_capability()[0] >= 9
+    and hasattr(tl, "make_tensor_descriptor")
+)
 
-    TRITON_AVAILABLE = True
-    HAVE_TRITON = True
-    SUPPORT_CUDA_TMA = (
-        is_cuda_available
-        and get_device_capability()[0] is not None
-        and get_device_capability()[0] >= 9
-        and hasattr(tl, "make_tensor_descriptor")
-    )
-except ImportError:
-    TRITON_AVAILABLE = False
-    HAVE_TRITON = False
-    SUPPORT_CUDA_TMA = False
-
-if not HAVE_TRITON:
-    from unittest.mock import MagicMock
-
-    def null_decorator(*args, **kwargs):
-        if len(kwargs) == 0 and len(args) == 1 and callable(args[0]):
-            return args[0]
-        else:
-
-            def inner(func):
-                return func
-
-            return inner
-
-    triton = MagicMock()
-    triton.jit = null_decorator
-    triton.autotune = null_decorator
-    tl = MagicMock()
-
-elif SUPPORT_CUDA_TMA:
+if SUPPORT_CUDA_TMA:
     # TMA descriptors require a global memory allocation.
     def alloc_fn(size: int, alignment: int, stream: typing.Optional[int]):
         return torch.empty(size, device=get_device_name(), dtype=torch.int8)
@@ -412,21 +389,38 @@ def efficient_entropy_kernel_general_mainloop(
             m_pid_n = tl.max(logits_for_lse, axis=1)
             _max = tl.maximum(_max_old, m_pid_n)
 
-            exp_logits = tl.exp(logits_for_lse - _max[:, None])
+            # ``_accu`` is the normalizer minus one maximal exp(0) = 1, so the
+            # tail is never rounded against that unit. Entries tied at the new
+            # max enter as (count - 1); a superseded max re-enters as coeff.
+            shifted_logits = logits_for_lse - _max[:, None]
+            exp_logits = tl.exp(shifted_logits)
+            at_max = shifted_logits == 0.0
             coeff = tl.exp(_max_old - _max)
-            _accu = coeff * _accu + tl.sum(exp_logits, axis=1)
-
             if COMPUTE_ENTROPY:
-                _entropy_b = _entropy_b * coeff + tl.sum(logits * exp_logits, axis=1)
-
-            label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
-            _logprobs += tl.sum(logits * label_mask, axis=1)
+                old_shift = tl.where(_max_old == -float("inf"), 0.0, _max_old - _max)
+                # Clamping keeps -inf OOB columns at 0 * finite.
+                moment = tl.maximum(shifted_logits, -3.0e38) * exp_logits
+                _entropy_b = coeff * (_entropy_b + old_shift * (1.0 + _accu)) + tl.sum(moment, axis=1)
+            # exp(0) is exactly 1, so subtracting the indicator drops maximal entries exactly.
+            at_max_f = at_max.to(tl.float32)
+            num_at_max = tl.sum(at_max_f, axis=1)
+            _accu = coeff * _accu + tl.sum(exp_logits - at_max_f, axis=1) + ((num_at_max - 1.0) + coeff)
+            if COMPUTE_ENTROPY:
+                label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+                _logprobs += tl.sum(tl.where(label_mask, logits, 0.0), axis=1)
+            else:
+                # Without entropy work, skipping label-free tiles is measurably faster;
+                # with it, the branch costs more than the gather.
+                tile_start = start_offs_bn + rank * vocab_size
+                if tl.reduce_or((labels >= tile_start) & (labels < tile_start + BLOCK_SIZE_N), axis=0):
+                    label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+                    _logprobs += tl.sum(tl.where(label_mask, logits, 0.0), axis=1)
 
     if HAS_ACTIVE_MASK:
         # Partially active tiles still compute every row, so explicitly give
         # inactive rows neutral reduction values before the shared epilogue.
         _max = tl.where(row_active, _max, 0.0)
-        _accu = tl.where(row_active, _accu, 1.0)
+        _accu = tl.where(row_active, _accu, 0.0)
         if COMPUTE_ENTROPY:
             _entropy_b = tl.where(row_active, _entropy_b, 0.0)
         _logprobs = tl.where(row_active, _logprobs, 0.0)
@@ -530,34 +524,41 @@ def efficient_entropy_triton_kernel_epilogue(
 
         _scale = tl.exp(_max - global_max[:, None])
         _coeff = tl.exp(_max_old - global_max)
-        global_accu = _coeff * global_accu + tl.sum(_scale * _accu, axis=1)
         if COMPUTE_ENTROPY:
-            global_entropy_b = _coeff * global_entropy_b + tl.sum(_scale * _entropy_b, axis=1)
+            old_shift = tl.where(_max_old == -float("inf"), 0.0, _max_old - global_max)
+            local_shift = tl.where(_max == -float("inf"), 0.0, _max - global_max[:, None])
+            global_entropy_b = _coeff * (global_entropy_b + old_shift * (1.0 + global_accu)) + tl.sum(
+                _scale * (_entropy_b + local_shift * (1.0 + _accu)), axis=1
+            )
+        # Same one-excluded-unit merge as the mainloop, over split maxima.
+        split_at_max = _max == global_max[:, None]
+        num_at_max = tl.sum(split_at_max.to(tl.float32), axis=1)
+        global_accu = (
+            _coeff * global_accu
+            + tl.sum(tl.where(split_at_max, _accu, _scale * (1.0 + _accu)), axis=1)
+            + ((num_at_max - 1.0) + _coeff)
+        )
 
     # store
     maximum_ptrs = global_max_ptr + offs_m * stride_global_max
     tl.store(maximum_ptrs, global_max, mask=offs_m < num_tokens)
 
-    global_accu_ptrs = global_accu_ptr + offs_m * stride_global_accu
-    tl.store(global_accu_ptrs, global_accu, mask=offs_m < num_tokens)
+    target = tl.load(global_logprobs_ptr + offs_m * stride_global_logprobs, mask=offs_m < num_tokens, other=0.0)
+    target_shift = target - global_max
+    log_denominator = libdevice.log1p(global_accu)
+    # Backward consumes log(normalizer), preserving the tiny target log-prob.
+    tl.store(global_accu_ptr + offs_m * stride_global_accu, log_denominator, mask=offs_m < num_tokens)
     if HAS_ACTIVE_MASK:
         row_active = tl.load(active_mask_ptr + offs_m, mask=offs_m < num_tokens, other=0).to(tl.int1)
     if COMPUTE_ENTROPY:
-        global_entropy_b = tl.fdiv(global_entropy_b, global_accu)
+        global_entropy_b = tl.fdiv(global_entropy_b, 1.0 + global_accu)
+        global_entropy = log_denominator - global_entropy_b
         if HAS_ACTIVE_MASK:
             global_entropy_b = tl.where(row_active, global_entropy_b, 0.0)
-        tl.store(global_entropy_b_ptr + offs_m * stride_global_entropy_b, global_entropy_b, mask=offs_m < num_tokens)
-        global_entropy = tl.log(global_accu) + global_max - global_entropy_b
-        if HAS_ACTIVE_MASK:
             global_entropy = tl.where(row_active, global_entropy, 0.0)
-        global_entropy_ptrs = global_entropy_ptr + offs_m * stride_global_entropy
-        tl.store(global_entropy_ptrs, global_entropy, mask=offs_m < num_tokens)
-    # update logprobs
-    global_logprobs_ptrs = global_logprobs_ptr + offs_m * stride_global_logprobs
-    global_logprobs = tl.load(global_logprobs_ptrs, mask=offs_m < num_tokens)
-    global_logprobs = global_max + tl.log(global_accu) - global_logprobs
-
-    global_logprobs = -1 * global_logprobs
+        tl.store(global_entropy_b_ptr + offs_m * stride_global_entropy_b, global_entropy_b, mask=offs_m < num_tokens)
+        tl.store(global_entropy_ptr + offs_m * stride_global_entropy, global_entropy, mask=offs_m < num_tokens)
+    global_logprobs = target_shift - log_denominator
     if HAS_ACTIVE_MASK:
         global_logprobs = tl.where(row_active, global_logprobs, 0.0)
     tl.store(result_logprobs_ptr + offs_m * stride_result_logprobs, global_logprobs, mask=offs_m < num_tokens)
@@ -589,19 +590,24 @@ def efficient_entropy_triton_kernel_epilogue_tp(
     stride_global_max: tl.int64,
     global_accu_ptr,
     stride_global_accu: tl.int64,
+    global_count_ptr,
     global_entropy_b_ptr,
     stride_global_entropy_b: tl.int64,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     COMPUTE_ENTROPY: tl.constexpr,
 ):
+    """Per-rank partial sums; the maximal units are counted, not summed, so
+    ranks can be added without one of them subtracting its leading unit."""
     pid_m = tl.program_id(axis=0)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
 
     # See the local epilogue: -inf init, and -inf padding on both max operands.
     global_max = tl.full((BLOCK_SIZE_M,), -float("inf"), dtype=tl.float32)
+    # Normalizer = global_count + global_accu (shifted by global_max).
     global_accu = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+    global_count = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     if COMPUTE_ENTROPY:
         global_entropy_b = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     for pid_n in range(0, tl.cdiv(num_splits, BLOCK_SIZE_N)):
@@ -628,10 +634,16 @@ def efficient_entropy_triton_kernel_epilogue_tp(
         _local_max = tl.max(_reduced_max, axis=1)
         global_max = tl.maximum(global_max, _local_max)
 
-        # update accumulate
+        # update accumulate; split totals are 1 + _accu
         _coeff = tl.exp(_max_old - global_max)
         _scale = tl.exp(_original_max - global_max[:, None])
-        global_accu = _coeff * global_accu + tl.sum(_scale * _accu, axis=1)
+        previous_total = global_count + global_accu
+        max_moved = global_max > _max_old
+        split_at_max = _original_max == global_max[:, None]
+        global_accu = _coeff * (global_accu + tl.where(max_moved, global_count, 0.0)) + tl.sum(
+            tl.where(split_at_max, _accu, _scale * (1.0 + _accu)), axis=1
+        )
+        global_count = tl.where(max_moved, 0.0, global_count) + tl.sum(split_at_max.to(tl.float32), axis=1)
 
         if COMPUTE_ENTROPY:
             _entropy_b = tl.load(
@@ -639,11 +651,16 @@ def efficient_entropy_triton_kernel_epilogue_tp(
                 mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < num_splits),
                 other=0.0,
             )
-            global_entropy_b = _coeff * global_entropy_b + tl.sum(_scale * _entropy_b, axis=1)
+            old_shift = tl.where(_max_old == -float("inf"), 0.0, _max_old - global_max)
+            local_shift = tl.where(_original_max == -float("inf"), 0.0, _original_max - global_max[:, None])
+            global_entropy_b = _coeff * (global_entropy_b + old_shift * previous_total) + tl.sum(
+                _scale * (_entropy_b + local_shift * (1.0 + _accu)), axis=1
+            )
 
     # store
     tl.store(global_max_ptr + offs_m * stride_global_max, global_max, mask=offs_m < num_tokens)
     tl.store(global_accu_ptr + offs_m * stride_global_accu, global_accu, mask=offs_m < num_tokens)
+    tl.store(global_count_ptr + offs_m, global_count, mask=offs_m < num_tokens)
     if COMPUTE_ENTROPY:
         tl.store(global_entropy_b_ptr + offs_m * stride_global_entropy_b, global_entropy_b, mask=offs_m < num_tokens)
 
@@ -664,6 +681,8 @@ def efficient_entropy_triton_epilogue_tp_update(
     stride_maximum: tl.int64,
     accumulate_ptr,
     stride_accumulate: tl.int64,
+    count_ptr,
+    result_normalizer_ptr,
     entropy_b_ptr,
     stride_entropy_b: tl.int64,
     result_entropy_b_ptr,
@@ -682,25 +701,26 @@ def efficient_entropy_triton_epilogue_tp_update(
 
     maximum = tl.load(maximum_ptr + offs_m * stride_maximum, mask=offs_m < num_tokens)
     accumulate = tl.load(accumulate_ptr + offs_m * stride_accumulate, mask=offs_m < num_tokens)
+    count = tl.load(count_ptr + offs_m, mask=offs_m < num_tokens, other=1.0)
+    # Every row has at least one maximal unit across ranks; exclude one.
+    tail = (count - 1.0) + accumulate
 
+    target = tl.load(logprobs_ptr + offs_m * stride_logprobs, mask=offs_m < num_tokens, other=0.0)
+    target_shift = target - maximum
+    log_denominator = libdevice.log1p(tail)
+    tl.store(result_normalizer_ptr + offs_m, log_denominator, mask=offs_m < num_tokens)
     if HAS_ACTIVE_MASK:
         row_active = tl.load(active_mask_ptr + offs_m, mask=offs_m < num_tokens, other=0).to(tl.int1)
     if COMPUTE_ENTROPY:
         entropy_b = tl.load(entropy_b_ptr + offs_m * stride_entropy_b, mask=offs_m < num_tokens)
-        entropy_b = tl.fdiv(entropy_b, accumulate)
+        entropy_b = tl.fdiv(entropy_b, 1.0 + tail)
+        entropy = log_denominator - entropy_b
         if HAS_ACTIVE_MASK:
             entropy_b = tl.where(row_active, entropy_b, 0.0)
-        tl.store(result_entropy_b_ptr + offs_m * stride_result_entropy_b, entropy_b, mask=offs_m < num_tokens)
-
-        entropy = tl.log(accumulate) + maximum - entropy_b
-        if HAS_ACTIVE_MASK:
             entropy = tl.where(row_active, entropy, 0.0)
+        tl.store(result_entropy_b_ptr + offs_m * stride_result_entropy_b, entropy_b, mask=offs_m < num_tokens)
         tl.store(entropy_ptr + offs_m * stride_entropy, entropy, mask=offs_m < num_tokens)
-
-    logprobs = tl.load(logprobs_ptr + offs_m * stride_logprobs, mask=offs_m < num_tokens)
-    logprobs = maximum + tl.log(accumulate) - logprobs
-
-    logprobs = -1 * logprobs
+    logprobs = target_shift - log_denominator
     if HAS_ACTIVE_MASK:
         logprobs = tl.where(row_active, logprobs, 0.0)
     tl.store(result_logprobs_ptr + offs_m * stride_result_logprobs, logprobs, mask=offs_m < num_tokens)
@@ -732,8 +752,12 @@ def efficient_entropy_forward(
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
     active_mask: typing.Optional[torch.Tensor] = None,
     compute_entropy: bool = True,
-) -> list:
-    """Forward host function; ``compute_entropy=False`` skips entropy-only work."""
+) -> tuple:
+    """Return logprobs, entropy, maximum, log-normalizer, and mean shifted logit.
+
+    The log-probs are fp64 (see ``numerics.selected_log_softmax``); the other outputs are fp32.
+    ``compute_entropy=False`` skips the entropy outputs and their work.
+    """
     assert hidden.is_cuda and weight.is_cuda and labels.is_cuda
     assert weight.device == hidden.device and labels.device == hidden.device
     assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
@@ -767,15 +791,19 @@ def efficient_entropy_forward(
     logprobs = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
 
     maximum = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
+    log_normalizer = torch.empty_like(maximum)
     entropy = torch.empty_like(maximum) if compute_entropy else None
+    # TP all-reduces [tail, maximal-unit count, entropy moment] in one call.
+    is_tp = dist_process_group is not None
     reduction_storage = torch.empty(
-        (num_tokens * (2 if compute_entropy else 1),),
+        (num_tokens * (1 + int(is_tp) + int(compute_entropy)),),
         device=hidden.device,
         dtype=torch.float32,
     )
     reduction_storage_view = reduction_storage.view(-1, num_tokens)
     accumulate = reduction_storage_view[0, :]
-    reduced_entropy_b = reduction_storage_view[1, :] if compute_entropy else accumulate
+    max_count = reduction_storage_view[1, :] if is_tp else accumulate
+    reduced_entropy_b = reduction_storage_view[-1, :] if compute_entropy else accumulate
     entropy_b = torch.empty_like(maximum) if compute_entropy else None
     # Entropy arguments remain valid pointers even when their uses compile out.
     entropy_output = entropy if entropy is not None else accumulate
@@ -799,45 +827,42 @@ def efficient_entropy_forward(
     assert _accu.is_contiguous() and _entropy_b.is_contiguous() and _max.is_contiguous()
     assert _accu.is_cuda and _entropy_b.is_cuda and _max.is_cuda
 
-    if TRITON_AVAILABLE:
-        # 1D kernel launch, then split the tile
-        def mainloop_grid(meta):
-            return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * num_splits,)
+    # 1D kernel launch, then split the tile
+    def mainloop_grid(meta):
+        return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * num_splits,)
 
-        efficient_entropy_kernel_general_mainloop[mainloop_grid](
-            _rank,
-            hidden,
-            weight,
-            labels,
-            active_mask_ptr,
-            num_tokens,
-            _autotune_token_bucket(num_tokens),
-            hidden_size,
-            vocab_size,
-            vocab_per_split,
-            hidden.stride(0),
-            hidden.stride(1),
-            weight.stride(0),
-            weight.stride(1),
-            _max,
-            _max.stride(0),
-            _max.stride(1),
-            _accu,
-            _accu.stride(0),
-            _accu.stride(1),
-            _entropy_b,
-            _entropy_b.stride(0),
-            _entropy_b.stride(1),
-            _logprobs,
-            _logprobs.stride(0),
-            1.0 / temperature,
-            USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
-            HAS_ACTIVE_MASK=has_active_mask,
-            COMPUTE_ENTROPY=compute_entropy,
-            INPUT_PRECISION=_dot_input_precision(hidden),
-        )
-    else:
-        raise AssertionError("Triton is required for efficient entropy kernel")
+    efficient_entropy_kernel_general_mainloop[mainloop_grid](
+        _rank,
+        hidden,
+        weight,
+        labels,
+        active_mask_ptr,
+        num_tokens,
+        _autotune_token_bucket(num_tokens),
+        hidden_size,
+        vocab_size,
+        vocab_per_split,
+        hidden.stride(0),
+        hidden.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        _max,
+        _max.stride(0),
+        _max.stride(1),
+        _accu,
+        _accu.stride(0),
+        _accu.stride(1),
+        _entropy_b,
+        _entropy_b.stride(0),
+        _entropy_b.stride(1),
+        _logprobs,
+        _logprobs.stride(0),
+        1.0 / temperature,
+        USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+        HAS_ACTIVE_MASK=has_active_mask,
+        COMPUTE_ENTROPY=compute_entropy,
+        INPUT_PRECISION=_dot_input_precision(hidden),
+    )
 
     # reduction on maximum and maximum_indices
     def epilogue_grid(meta):
@@ -856,8 +881,8 @@ def efficient_entropy_forward(
             _accu,
             _accu.stride(0),
             _accu.stride(1),
-            accumulate,
-            accumulate.stride(0),
+            log_normalizer,
+            log_normalizer.stride(0),
             _entropy_b,
             _entropy_b.stride(0),
             _entropy_b.stride(1),
@@ -904,6 +929,7 @@ def efficient_entropy_forward(
             maximum.stride(0),
             accumulate,
             accumulate.stride(0),
+            max_count,
             reduced_entropy_b,
             reduced_entropy_b.stride(0),
             COMPUTE_ENTROPY=compute_entropy,
@@ -923,6 +949,8 @@ def efficient_entropy_forward(
             maximum.stride(0),
             accumulate,
             accumulate.stride(0),
+            max_count,
+            log_normalizer,
             reduced_entropy_b,
             reduced_entropy_b.stride(0),
             entropy_b_output,
@@ -935,15 +963,36 @@ def efficient_entropy_forward(
             COMPUTE_ENTROPY=compute_entropy,
         )
 
-    return (logprobs, entropy, maximum, accumulate, entropy_b)
+    # The epilogues round z_a - max - log_normalizer to fp32 at |log p|. Finish it in fp64 from the
+    # same terms (numerics.selected_log_softmax); ``_logprobs`` holds the TP-summed target logit.
+    logprobs = _logprobs.to(LOGPROB_DTYPE).sub_(maximum.to(LOGPROB_DTYPE)).sub_(log_normalizer.to(LOGPROB_DTYPE))
+    if has_active_mask:
+        logprobs.masked_fill_(~active_mask.to(torch.bool), 0.0)
+    return (logprobs, entropy, maximum, log_normalizer, entropy_b)
 
 
 @triton.autotune(
     configs=_backward_autotune_configs(),
-    key=["num_tokens_bucket", "hidden_size", "vocab_size", "HAS_ACTIVE_MASK", "COMPUTE_ENTROPY"],
+    key=[
+        "num_tokens_bucket",
+        "split_width_bucket",
+        "hidden_size",
+        "vocab_size",
+        "HAS_ACTIVE_MASK",
+        "COMPUTE_ENTROPY",
+    ],
     cache_results=True,
 )
-@triton.jit(do_not_specialize=["split_idx", "num_tokens", "num_tokens_bucket", "rank"])
+@triton.jit(
+    do_not_specialize=[
+        "split_idx",
+        "num_tokens",
+        "num_tokens_bucket",
+        "rank",
+        "split_width",
+        "split_width_bucket",
+    ]
+)
 def efficient_entropy_backward_kernel_general_d_logits_split_N(
     split_idx: int,
     num_tokens: int,
@@ -951,6 +1000,8 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     hidden_size: int,
     vocab_size: int,
     vocab_per_split: int,
+    split_width: int,
+    split_width_bucket: int,
     rank: int,
     hidden_ptr,
     stride_hidden_m: tl.int64,
@@ -965,6 +1016,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     stride_maximum: tl.int64,
     accu_ptr,
     stride_accu: tl.int64,
+    selected_logprobs_ptr,
     d_entropy_ptr,
     stride_d_entropy: tl.int64,
     d_logprobs_ptr,
@@ -986,7 +1038,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(vocab_per_split, BLOCK_SIZE_N)
+    num_pid_n = tl.cdiv(split_width, BLOCK_SIZE_N)
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     group_id = pid // num_pid_in_group
     first_pid_m = group_id * GROUP_SIZE_M
@@ -1000,18 +1052,12 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     offs_bn = start_offs_bn + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
-    maximum = tl.load(maximum_ptr + offs_am * stride_maximum, mask=offs_am < num_tokens, other=0.0)
-    accu = tl.load(accu_ptr + offs_am * stride_accu, mask=offs_am < num_tokens, other=1e-6)
-    accu_rcp = tl.fdiv(1.0, accu)
-    if COMPUTE_ENTROPY:
-        d_entropy = tl.load(d_entropy_ptr + offs_am * stride_d_entropy, mask=offs_am < num_tokens, other=0.0)
-    d_logprobs = tl.load(d_logprobs_ptr + offs_am * stride_d_logprobs, mask=offs_am < num_tokens, other=0.0)
-    d_logprobs = -1 * d_logprobs
-    if COMPUTE_ENTROPY:
-        entropy_b = tl.load(entropy_b_ptr + offs_am * stride_entropy_b, mask=offs_am < num_tokens, other=0.0)
-    labels = tl.load(labels_ptr + offs_am * stride_labels, mask=offs_am < num_tokens, other=0)
-
-    logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    if HAS_ACTIVE_MASK:
+        row_active = tl.load(active_mask_ptr + offs_am, mask=offs_am < num_tokens, other=0).to(tl.int1)
+        block_active = tl.reduce_or(row_active, axis=0)
+    else:
+        row_active = offs_am < num_tokens
+        block_active = True
 
     if USE_TMA:
         # using TMA and device-side descriptor creation
@@ -1032,48 +1078,75 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         weight_ptrs = weight_ptr + (offs_bn[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
         vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
 
-    for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
-        if USE_TMA:
-            start_offs_k = k * BLOCK_SIZE_K
-            _hidden = hidden_desc.load([start_offs_am, start_offs_k])
-            _weight = weight_desc.load([start_offs_bn, start_offs_k])
-        else:
-            _hidden = tl.load(
-                hidden_ptrs,
-                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+    logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    d_logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    if block_active:
+        maximum = tl.load(maximum_ptr + offs_am * stride_maximum, mask=offs_am < num_tokens, other=0.0)
+        accu = tl.load(accu_ptr + offs_am * stride_accu, mask=offs_am < num_tokens, other=1e-6)
+        selected_logprobs = tl.load(selected_logprobs_ptr + offs_am, mask=offs_am < num_tokens, other=0.0)
+        if COMPUTE_ENTROPY:
+            d_entropy = tl.load(
+                d_entropy_ptr + offs_am * stride_d_entropy,
+                mask=offs_am < num_tokens,
                 other=0.0,
             )
-            _weight = tl.load(
-                weight_ptrs,
-                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn[:, None] < vocab_right_bound),
+        d_logprobs = tl.load(
+            d_logprobs_ptr + offs_am * stride_d_logprobs,
+            mask=offs_am < num_tokens,
+            other=0.0,
+        )
+        d_logprobs = -1 * d_logprobs
+        if COMPUTE_ENTROPY:
+            entropy_b = tl.load(
+                entropy_b_ptr + offs_am * stride_entropy_b,
+                mask=offs_am < num_tokens,
                 other=0.0,
             )
-            hidden_ptrs += BLOCK_SIZE_K * stride_hidden_k
-            weight_ptrs += BLOCK_SIZE_K * stride_weight_k
-        logits = tl.dot(_hidden, _weight.T, logits, input_precision=INPUT_PRECISION)
+        labels = tl.load(labels_ptr + offs_am * stride_labels, mask=offs_am < num_tokens, other=0)
 
-    logits *= rcp_temperature
-    exp_logits = tl.exp(logits - maximum[:, None])
+        for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
+            if USE_TMA:
+                start_offs_k = k * BLOCK_SIZE_K
+                _hidden = hidden_desc.load([start_offs_am, start_offs_k])
+                _weight = weight_desc.load([start_offs_bn, start_offs_k])
+            else:
+                _hidden = tl.load(
+                    hidden_ptrs,
+                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                    other=0.0,
+                )
+                _weight = tl.load(
+                    weight_ptrs,
+                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn[:, None] < vocab_right_bound),
+                    other=0.0,
+                )
+                hidden_ptrs += BLOCK_SIZE_K * stride_hidden_k
+                weight_ptrs += BLOCK_SIZE_K * stride_weight_k
+            logits = tl.dot(_hidden, _weight.T, logits, input_precision=INPUT_PRECISION)
 
-    mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
-    d_logits = d_logprobs[:, None] * (exp_logits * accu_rcp[:, None] - mask)
-    if COMPUTE_ENTROPY:
-        d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
+        logits *= rcp_temperature
+        log_probability = (logits - maximum[:, None]) - accu[:, None]
+        label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+        probabilities = tl.exp(tl.where(label_mask, selected_logprobs[:, None], log_probability))
+        d_logits = d_logprobs[:, None] * tl.where(
+            label_mask, libdevice.expm1(selected_logprobs[:, None]), probabilities
+        )
+        if COMPUTE_ENTROPY:
+            shifted_logits = tl.where(label_mask, selected_logprobs[:, None] + accu[:, None], logits - maximum[:, None])
+            d_logits += d_entropy[:, None] * (-probabilities) * (shifted_logits - entropy_b[:, None])
 
-    d_logits *= rcp_temperature
-    if HAS_ACTIVE_MASK:
-        # Forward-only means backward compute stays dense. This select is only
-        # for correctness: custom autograd cannot infer that masked outputs are
-        # constant, and skipped rows' neutral max/accu can also produce NaNs.
-        row_active = tl.load(active_mask_ptr + offs_am, mask=offs_am < num_tokens, other=0).to(tl.int1)
-        d_logits = tl.where(row_active[:, None], d_logits, 0.0)
+        d_logits *= rcp_temperature
+        if HAS_ACTIVE_MASK:
+            d_logits = tl.where(row_active[:, None], d_logits, 0.0)
 
     # filter d_logits with mask
     result_offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < vocab_per_split)
+    mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < split_width)
 
     tl.store(
-        d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n, d_logits, mask
+        d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n,
+        d_logits,
+        mask,
     )
 
 
@@ -1085,11 +1158,14 @@ def efficient_entropy_backward(
     labels: torch.Tensor,
     maximum: torch.Tensor,
     acc: torch.Tensor,
+    selected_logprobs: torch.Tensor,
     entropy_b: typing.Optional[torch.Tensor],
     should_return_fp32_grad: bool = False,
     temperature: typing.Optional[float] = 1.0,
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
     active_mask: typing.Optional[torch.Tensor] = None,
+    active_spans: typing.Optional[tuple[tuple[int, int], ...]] = None,
+    narrow_dlogits_tail: bool = True,
     compute_entropy: bool = True,
     compute_weight_grad: bool = True,
 ) -> list:
@@ -1112,6 +1188,14 @@ def efficient_entropy_backward(
     else:
         active_mask_ptr = labels
         has_active_mask = False
+    if active_spans is not None:
+        assert has_active_mask
+        assert all(0 <= start < end <= hidden.shape[0] for start, end in active_spans)
+        spans = active_spans
+        has_active_spans = True
+    else:
+        spans = ()
+        has_active_spans = False
 
     rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
     num_tokens, hidden_size = hidden.shape
@@ -1128,9 +1212,14 @@ def efficient_entropy_backward(
         assert dentropy.shape == (num_tokens,)
 
     grad_dtype = torch.float32 if should_return_fp32_grad else hidden.dtype
-    d_hidden = torch.empty_like(hidden, dtype=grad_dtype)
+    d_hidden = (
+        torch.zeros_like(hidden, dtype=grad_dtype) if has_active_spans else torch.empty_like(hidden, dtype=grad_dtype)
+    )
     d_weight = torch.empty_like(weight, dtype=grad_dtype) if compute_weight_grad else None
     assert maximum.shape == labels.shape == acc.shape
+    assert selected_logprobs.shape == labels.shape and selected_logprobs.is_contiguous()
+    # The forward's log-probs are fp64; the kernels read them per row in fp32.
+    selected_logprobs = selected_logprobs.to(torch.float32)
     assert maximum.is_contiguous() and acc.is_contiguous()
     if compute_entropy:
         assert entropy_b is not None and entropy_b.shape == labels.shape and entropy_b.is_contiguous()
@@ -1139,12 +1228,24 @@ def efficient_entropy_backward(
 
     vocab_per_split = 9504
     num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
-    d_logits = torch.empty((num_tokens, vocab_per_split), device=hidden.device, dtype=hidden.dtype).contiguous()
-
-    def d_logits_grid(meta):
-        return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * triton.cdiv(vocab_per_split, meta["BLOCK_SIZE_N"]),)
+    initial_staging_width = min(vocab_size, vocab_per_split) if narrow_dlogits_tail else vocab_per_split
+    d_logits = torch.empty((num_tokens, initial_staging_width), device=hidden.device, dtype=hidden.dtype)
 
     for split_idx in range(num_splits):
+        right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
+        split_width = right_bound - split_idx * vocab_per_split
+        staging_width = split_width if narrow_dlogits_tail else vocab_per_split
+        if d_logits.shape[1] != staging_width:
+            d_logits = None
+            d_logits = torch.empty(
+                (num_tokens, staging_width),
+                device=hidden.device,
+                dtype=hidden.dtype,
+            )
+
+        def d_logits_grid(meta):
+            return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * triton.cdiv(staging_width, meta["BLOCK_SIZE_N"]),)
+
         efficient_entropy_backward_kernel_general_d_logits_split_N[d_logits_grid](
             split_idx,
             num_tokens,
@@ -1152,6 +1253,8 @@ def efficient_entropy_backward(
             hidden_size,
             vocab_size,
             vocab_per_split,
+            staging_width,
+            _autotune_token_bucket(staging_width),
             rank,
             hidden,
             hidden.stride(0),
@@ -1166,6 +1269,7 @@ def efficient_entropy_backward(
             maximum.stride(0),
             acc,
             acc.stride(0),
+            selected_logprobs,
             d_entropy_input,
             d_entropy_input.stride(0),
             dlogprobs,
@@ -1182,9 +1286,7 @@ def efficient_entropy_backward(
             INPUT_PRECISION=_dot_input_precision(hidden),
         )
 
-        right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
-        split_width = right_bound - split_idx * vocab_per_split
-        if split_width == vocab_per_split:
+        if split_width == staging_width:
             # Whole staging buffer is live vocabulary; slicing would copy nothing.
             split_d_logits = d_logits
         else:
@@ -1197,7 +1299,20 @@ def efficient_entropy_backward(
             split_d_logits = d_logits[:, :split_width].contiguous()
             d_logits = None
         split_weight = weight[split_idx * vocab_per_split : right_bound]
-        if split_idx == 0:
+        if has_active_spans:
+            for start, end in spans:
+                span_d_hidden = d_hidden[start:end]
+                span_d_logits = split_d_logits[start:end]
+                if split_idx == 0:
+                    torch.matmul(span_d_logits, split_weight, out=span_d_hidden)
+                else:
+                    torch.addmm(
+                        span_d_hidden,
+                        span_d_logits,
+                        split_weight,
+                        out=span_d_hidden,
+                    )
+        elif split_idx == 0:
             torch.matmul(split_d_logits, split_weight, out=d_hidden)
         else:
             d_hidden += torch.matmul(split_d_logits, split_weight)
@@ -1207,6 +1322,11 @@ def efficient_entropy_backward(
                 hidden,
                 out=d_weight[split_idx * vocab_per_split : right_bound],
             )
+        # Do not retain the previous full-width buffer while allocating a narrow
+        # final split on the next iteration.
+        split_d_logits = None
+        if has_active_spans:
+            span_d_logits = None
 
     return d_hidden, d_weight
 
@@ -1219,28 +1339,24 @@ def efficient_entropy_backward(
 _OOV_LABEL_SENTINEL = torch.iinfo(torch.int64).max
 
 
-def _verl_logprob_kernel_available() -> bool:
-    return TRITON_AVAILABLE and is_cuda_available
-
-
 class FusedLinearLogprobTriton(torch.autograd.Function):
     """Triton fused LM-head + vocab-parallel log-prob of the target token.
 
     Uses the same ``apply`` signature and grad contract as
     ``FusedLinearChunkedDistributedLogprob``. Targets are already shifted by the
-    caller; outputs are TP-combined fp32 ``[B, S]`` log-probs.
+    caller; outputs are TP-combined fp64 ``[B, S]`` log-probs.
 
     SkyRL re-keys shard-local targets into verl's ``rank * local_vocab`` frame.
     Targets outside this shard get a sentinel that matches no column. Fully OOV
     targets are forced to log-prob 0 in forward, but their backward path is left
     unchanged to match the stock and torch fused references.
 
-    ``compute_entropy`` optionally returns entropy from the same projection;
-    ``entropy_requires_grad`` includes its contribution in fused backward.
     ``active_mask`` is an optional TP-replicated ``[B, S]`` bool/integer mask.
     Inactive rows return zero and contribute no gradient. Contiguous all-inactive
-    row tiles bypass the forward projection GEMMs. Backward compute remains
-    dense and only masks its result to preserve skipped-row semantics.
+    row tiles bypass forward and d-logits projection GEMMs; optional ordered spans
+    restrict the d-hidden projection to active regions. ``compute_entropy`` can
+    return the same active rows' entropy without a second LM-head pass;
+    ``entropy_requires_grad`` includes its contribution in the fused backward.
     """
 
     @staticmethod
@@ -1255,15 +1371,12 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
         active_mask: typing.Optional[torch.Tensor] = None,
+        active_spans: typing.Optional[tuple[tuple[int, int], ...]] = None,
         compute_entropy: bool = False,
         entropy_requires_grad: bool = False,
     ) -> typing.Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        if not _verl_logprob_kernel_available():
-            raise RuntimeError(
-                "FusedLinearLogprobTriton requires Triton (and a CUDA device), but triton is not "
-                "importable. Use the Linux Megatron/FSDP dependency stack, or use the default pure-torch "
-                "'torch' backend (FusedLinearChunkedDistributedLogprob) instead."
-            )
+        if not hidden.is_cuda:
+            raise RuntimeError("Triton fused LM-head projection requires CUDA tensors")
         if entropy_requires_grad and not compute_entropy:
             raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
         if entropy_requires_grad and inference_only:
@@ -1282,6 +1395,13 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
         else:
             active_mask_flat = None
             has_active_mask = False
+        if active_spans is not None:
+            if not has_active_mask:
+                raise ValueError("active_spans requires active_mask")
+            if any(start < 0 or start >= end or end > B * S for start, end in active_spans):
+                raise ValueError("active_spans must contain ordered in-bounds [start, end) pairs")
+            if any(left[1] > right[0] for left, right in zip(active_spans, active_spans[1:])):
+                raise ValueError("active_spans must be sorted and non-overlapping")
         local_vocab = int(weight.shape[0])
         rank = 0 if tp_group is None else dist.get_rank(tp_group)
 
@@ -1307,7 +1427,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             compute_entropy=compute_entropy,
         )
         assert (_entropy_b is not None) == compute_entropy
-        log_probs = logprobs_flat.reshape(B, S).to(torch.float32)
+        log_probs = logprobs_flat.reshape(B, S)
         # Fully-OOV targets have no label-logit contribution, so verl returns
         # LSE; match the stock path by forcing those log-probs to 0.
         owned_here = (~target_mask).to(torch.int32)
@@ -1324,6 +1444,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
                 labels_verl.reshape(-1),
                 _maximum,
                 _accumulate,
+                logprobs_flat,
             ]
             if entropy_requires_grad:
                 assert _entropy_b is not None
@@ -1335,8 +1456,9 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             ctx.B, ctx.S, ctx.H = B, S, H
             ctx.tp_group = tp_group
             ctx.hidden_dtype = ctx_hidden_dtype
-            ctx.entropy_requires_grad = entropy_requires_grad
             ctx.has_active_mask = has_active_mask
+            ctx.active_spans = active_spans
+            ctx.entropy_requires_grad = entropy_requires_grad
 
         if not compute_entropy:
             assert entropy_flat is None
@@ -1351,7 +1473,9 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple:
         grad_output = grad_outputs[0]  # [B, S], grad of full-vocab logprob
-        hidden_2d, weight_c, labels_verl, _maximum, _accumulate, *optional_tensors = ctx.saved_tensors
+        hidden_2d, weight_c, labels_verl, _maximum, _accumulate, selected_logprobs, *optional_tensors = (
+            ctx.saved_tensors
+        )
         optional_idx = 0
         if ctx.entropy_requires_grad:
             _entropy_b = optional_tensors[optional_idx]
@@ -1387,11 +1511,13 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             labels_verl,
             _maximum,
             _accumulate,
+            selected_logprobs,
             _entropy_b,
             False,  # should_return_fp32_grad
             1.0,  # temperature (pre-baked into hidden by the caller)
             tp_group,
             active_mask_flat,
+            ctx.active_spans,
             compute_entropy=ctx.entropy_requires_grad,
             # A frozen output layer (LoRA) needs no weight gradient.
             compute_weight_grad=ctx.needs_input_grad[1],
@@ -1402,5 +1528,5 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
 
         # Optional arguments omitted from ``apply`` do not appear in
         # ``needs_input_grad``; match the exact arity used by the caller.
-        grads = (d_hidden, d_weight, None, None, None, None, None, None, None, None, None)
+        grads = (d_hidden, d_weight, None, None, None, None, None, None, None, None, None, None)
         return grads[: len(ctx.needs_input_grad)]

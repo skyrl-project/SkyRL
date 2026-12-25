@@ -10,7 +10,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import transformers
-from flash_attn.bert_padding import pad_input, unpad_input
 from loguru import logger
 from packaging.version import Version
 from peft import LoraConfig, TaskType, get_peft_model
@@ -49,6 +48,21 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
     chunked_entropy_from_logits,
     logprobs_from_logits,
 )
+
+try:
+    from flash_attn.bert_padding import pad_input, unpad_input
+except ImportError as e:
+    # flash-attn is CUDA/ROCm-only. On XPU, transformers loads FA2 from the kernels hub
+    # (kernels-community/flash-attn2), whose builds for torch >= 2.13 no longer ship
+    # bert_padding, so use transformers' identical helpers. These are private transformers
+    # APIs that match bert_padding under the transformers<=5.16.1 pin; recheck on bumps.
+    logger.info(f"flash_attn.bert_padding unavailable ({e}); using transformers' padding helpers")
+    from transformers.modeling_flash_attention_utils import (
+        _pad_input as pad_input,
+    )
+    from transformers.modeling_flash_attention_utils import (
+        _unpad_input as unpad_input,
+    )
 
 
 @dataclass(frozen=True)
@@ -229,6 +243,10 @@ class HFModelWrapper(nn.Module):
                     quantization_config=nf4_config,
                     torch_dtype=torch.bfloat16 if bf16 else torch.float32,
                     device_map=device_map,
+                    # transformers >=5.26 swaps in Hub kernels (Liger RMSNorm, rotary) by default. Only this
+                    # rank-0 path would get them, not the meta-init ranks, so the ranks would compute with
+                    # different numerics. Keep the plain torch modules on every rank.
+                    use_kernels=False,
                 )
 
             # gpt oss
@@ -427,7 +445,14 @@ class HFModelWrapper(nn.Module):
             output = self.model(sequences_fwd, attention_mask=attention_mask_fwd, position_ids=position_ids_fwd)
 
         logits_BSV = output["logits"]
-        logits_BSV.div_(temperature)
+        if logits_BSV._base is not None:
+            # The logits are a view, e.g. of a vocab-padded head sliced to the real vocab. FSDP2 registers the root
+            # module's pre-backward all-gather as a hook on this tensor; an in-place op on a view would drop it.
+            logits_BSV = logits_BSV / temperature
+            # Like the in-place branch, leave the scaled logits in `output` (and drop the unscaled tensor).
+            output["logits"] = logits_BSV
+        else:
+            logits_BSV.div_(temperature)
 
         support_entropy = None
         if support_channels is not None:
@@ -703,6 +728,7 @@ def get_llm_for_sequence_regression(
             torch_dtype=torch.bfloat16 if bf16 else torch.float32,
             quantization_config=nf4_config,
             device_map=device_map,
+            use_kernels=False,  # see HFModelWrapper: Hub kernels would apply only on the from_pretrained rank
             **kwargs,
         )
 
