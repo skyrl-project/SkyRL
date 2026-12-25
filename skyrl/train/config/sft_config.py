@@ -27,6 +27,7 @@ from skyrl.train.config.config import (
     HFExportDtype,
     overrides_dict_to_dotlist,
     validate_hf_export_dtype,
+    validate_megatron_vlm_freeze,
 )
 
 # ---------------------------------------------------------------------------
@@ -671,6 +672,13 @@ def validate_sft_cfg(cfg: SFTConfig) -> None:
             raise ValueError("optimizer_offload_to_disk requires strategy='megatron'.")
         if is_cloud_path(cfg.ckpt_path):
             raise ValueError("optimizer_offload_to_disk requires a local ckpt_path.")
+
+    validate_megatron_vlm_freeze(
+        cfg.megatron_config,
+        strategy=cfg.strategy,
+        lora_enabled=cfg.model.lora.rank > 0,
+        language_model_only=cfg.language_model_only,
+    )
 
     # ---- sequence packing checks ----
     if cfg.use_sequence_packing:
