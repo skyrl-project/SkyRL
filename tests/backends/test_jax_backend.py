@@ -644,6 +644,45 @@ def test_sample_prompt_logprobs_with_microbatching():
         ), f"Request {request_id}: expected {expected_length} prompt_logprobs, got {len(result.prompt_logprobs)}"
 
 
+@pytest.mark.parametrize("next_weights", ["optim_step", "load_checkpoint"])
+def test_sample_from_earlier_checkpoint(tmp_path, next_weights):
+    """A sampler checkpoint gives the same samples after the model has moved on, and sampling leaves the model as it is."""
+    backend = create_backend(max_lora_adapters=2)
+    model_id = "test_model"
+    create_model(backend, model_id)
+
+    def optim_step():
+        reqs = {"train": (model_id, make_fwd_bwd_input([[1, 2, 3, 4], [5, 6, 7, 8]]))}
+        backend.forward_backward(prepare_model_pass_batch(reqs))
+        backend.optim_step(model_id, OptimStepInput(adam_params=api.AdamParams(learning_rate=1e-2).to_types()))
+
+    def save_for_sampler(checkpoint_id):
+        backend.save_sampler_checkpoint(tmp_path / model_id / "sampler_weights" / f"{checkpoint_id}.tar.gz", model_id)
+
+    def sample(checkpoint_id):
+        sample_input = make_sample_input([1, 2, 3, 4], prompt_logprobs=True).model_copy(
+            update={"checkpoint_id": checkpoint_id}
+        )
+        return backend.sample(prepare_sample_batch({"sample": (model_id, sample_input)}, tmp_path))["sample"]
+
+    backend.save_checkpoint(tmp_path / "initial", model_id)
+    optim_step()
+    save_for_sampler("earlier")
+    earlier = sample("earlier")
+
+    if next_weights == "optim_step":
+        optim_step()
+    else:
+        backend.load_checkpoint(tmp_path / "initial", model_id, load_optimizer=True)
+    lora_params = jax.tree.map(jnp.copy, backend.lora_params)
+
+    assert sample("earlier") == earlier
+    jax.tree.map(np.testing.assert_array_equal, backend.lora_params, lora_params)
+
+    save_for_sampler("later")
+    assert sample("later") != earlier
+
+
 def test_adapter_reuse_initializes_lora_adapter():
     """Test that reusing an adapter slot initializes the lora adapter properly."""
     # Use max_lora_adapters=2 so only slot 1 is available
