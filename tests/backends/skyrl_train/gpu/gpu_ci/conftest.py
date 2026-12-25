@@ -1,9 +1,11 @@
 import contextlib
+import gc
 import os
 from functools import lru_cache
 
 import pytest
 import ray
+import torch
 from loguru import logger
 
 from skyrl.env_vars import SKYRL_PYTHONPATH_EXPORT
@@ -52,6 +54,12 @@ def _build_ray_env_vars():
 def _ray_init(extra_env_vars: dict[str, str] | None = None):
     if ray.is_initialized():
         ray.shutdown()
+
+    # Tests that use CUDA in the pytest process leave freed blocks in its caching allocator (5 GiB after
+    # test_loss_numerics.py). Release them, or the Ray workers on the same GPU can run out of memory.
+    if torch.cuda.is_initialized():
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # TODO (team): maybe we should use the default config and use prepare_runtime_environment in some way
     env_vars = _build_ray_env_vars()
