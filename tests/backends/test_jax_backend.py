@@ -11,6 +11,7 @@ from skyrl.tinker import api, types
 from skyrl.tinker.engine import prepare_model_pass_batch, prepare_sample_batch
 from skyrl.tinker.types import LoraConfig, OptimStepInput
 from skyrl.tx.layers.lora import LoRALinear
+from skyrl.tx.utils.models import extract_adapter_state
 
 BASE_MODEL = "trl-internal-testing/tiny-Qwen3ForCausalLM"
 MAX_LORA_ADAPTERS = 4
@@ -368,6 +369,23 @@ def test_process_optim_step_hyperparams_behavior():
     # Expect a large gap in update magnitude between the two adapters.
     assert tiny_norm > 0
     assert default_norm / tiny_norm == pytest.approx(1e4, rel=5e-3)
+
+
+def test_weight_decay_keeps_other_adapters():
+    """Test that an optimizer step with weight decay leaves the adapters of other models unchanged."""
+    backend = create_backend()
+    other_adapter_idx = create_model(backend, "other")
+    create_model(backend, "trained")
+    other_params = extract_adapter_state(other_adapter_idx, backend.lora_params, LORA_RANK)
+
+    reqs = {"1": ("trained", make_fwd_bwd_input([[1, 2, 3, 4], [5, 6, 7, 8]]))}
+    backend.forward_backward(prepare_model_pass_batch(reqs))
+    # The decay has to be large enough to change bfloat16 weights
+    adam_params = api.AdamParams(learning_rate=1e-2, weight_decay=1.0).to_types()
+    backend.optim_step("trained", OptimStepInput(adam_params=adam_params))
+
+    params_after_step = extract_adapter_state(other_adapter_idx, backend.lora_params, LORA_RANK)
+    jax.tree.map(np.testing.assert_array_equal, params_after_step, other_params)
 
 
 def test_optim_step_returns_metrics():

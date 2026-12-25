@@ -546,7 +546,15 @@ class JaxBackendImpl(AbstractBackend):
                     mean_grads,
                 )
                 mhc_gradient_norm = optax.global_norm(mhc_grads)
+            previous_params = jax.tree.map(lambda p: p, lora_params)
             optimizer.update(lora_params, mean_grads)
+
+            # The weight decay in adamw reaches every adapter, so take over the update for this adapter only
+            def update_adapter(path, previous, updated):
+                idx = get_adapter_idx(path, adapter_index)
+                return previous.at[idx].set(updated[idx])
+
+            nnx.update(lora_params, jax.tree.map_with_path(update_adapter, previous_params, lora_params))
             metrics = OptimStepMetrics(
                 grad_norm=grad_norm,
                 learning_rate=optimizer.opt_state.hyperparams["learning_rate"],
