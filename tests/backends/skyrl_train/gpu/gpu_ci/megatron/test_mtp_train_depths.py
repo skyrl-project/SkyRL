@@ -1,6 +1,6 @@
 """``trainer.mtp.train_depths`` with ``depth_attention="unrolled"``: SkyRL's unrolled single MTP layer ==
 megatron-core's repeated MTP layer. (``"first_depth_kv"``, vLLM's draft steps, is checked on CPU by
-``tests/backends/skyrl_train/mtp/test_first_depth_attention.py``.)
+``tests/backends/skyrl_train/mtp/test_first_depth_attention.py`` and on GPU by ``test_mtp_first_depth_kv.py``.)
 
 Both models run at the same layout, so every rank compares its own shards: per-depth hidden states (CP-local,
 sequence-parallel) and MTP-layer gradients. Layouts (TP, PP, CP): 1-1-1, TP=2 with sequence parallelism, CP=2,
