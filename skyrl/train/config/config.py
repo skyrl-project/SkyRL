@@ -1887,8 +1887,9 @@ class MTPConfig(BaseConfig):
     expect acceptance to decay with depth (by default the head is trained at depth 1; see train_depths)."""
     train_depths: int = 1
     """Draft depths the loss trains (averaged, or weighted by ``depth_loss_gamma``). ``k > 1`` needs a
-    single-MTP-layer checkpoint and unrolls that layer ``k`` times, as vLLM drafts with it: depth ``j`` takes the
-    layer's depth ``j - 1`` output and token ``t + j``; ``depth_attention`` sets what its attention reads."""
+    single-MTP-layer checkpoint and unrolls that layer ``k`` times: depth ``j`` takes the layer's depth ``j - 1``
+    output and token ``t + j``. ``depth_attention`` sets what its attention reads, and so whether depth ``j`` is
+    what vLLM computes at draft step ``j``; its default supports GLM-5.x only."""
     depth_attention: str = "first_depth_kv"
     """What the attention of an unrolled depth ``j >= 2`` reads (``train_depths > 1``).
 
@@ -1897,10 +1898,12 @@ class MTPConfig(BaseConfig):
     entries are written but never read: steps ``j >= 2`` reuse step 1's sparse top-k, which indexes depth-1 entries
     only. So the query at depth ``j``, position ``s`` (RoPE position ``s + j - 1``) attends to depth 1's keys/values
     through depth 1's top-k for position ``s``, and runs no indexer. Needs the layer's attention to be megatron-core's
-    ``DSAttention`` with top-k index sharing (``dsa_indexer_topk_freq > 1``).
+    ``DSAttention``, with top-k index sharing (``dsa_indexer_topk_freq > 1``) under a fused ``dsa_kernel_backend``.
+    Checked at model init.
 
     ``"unrolled"``: megatron-core's repeated-layer chain: each depth reruns the layer over the whole sequence, its
-    queries attending to its own keys with a fresh top-k. No vLLM draft step computes this."""
+    queries attending to its own keys (with a fresh top-k for DSA). No vLLM draft step computes exactly this. Use it
+    for checkpoints that ``"first_depth_kv"`` rejects, such as MiMo."""
     depth_loss_gamma: Optional[float] = None
     """Weight depth ``j``'s draft loss by ``exp(-(j - 1) / gamma)``, normalized over the depths to sum to 1.
     ``None``: the plain mean over depths."""

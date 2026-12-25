@@ -304,3 +304,47 @@ def test_first_depth_attention_matches_vllm_draft_steps(cp):
         failures = m.dict()
         mp.spawn(_worker, args=(cp, _free_port(), failures), nprocs=cp, join=True)
         assert dict(failures) == {rank: [] for rank in range(cp)}
+
+
+def _host_with_core(**config):
+    """A model whose MTP layer holds one bare ``DSAttention``, with what the init checks read."""
+    config = types.SimpleNamespace(**{"attention_backend": "flash", "dsa_kernel_backend": "cudnn", **config})
+    core = dsa.DSAttention.__new__(dsa.DSAttention)
+    nn.Module.__init__(core)
+    core.config, core.indexer = config, None
+    core.index_share = getattr(config, "dsa_indexer_topk_freq", 1) > 1
+    attn = nn.Module()
+    attn.config, attn.core_attention, attn.rotary_pos_emb = config, core, _Rope()
+    return _Host(attn)
+
+
+@pytest.mark.parametrize(
+    ("config", "error"),
+    [
+        (dict(dsa_indexer_topk_freq=2), None),
+        # The fused kernel would pick the top-k itself; the PyTorch path does not.
+        (dict(dsa_indexer_topk_freq=1), "dsa_indexer_topk_freq"),
+        (dict(dsa_indexer_topk_freq=1, dsa_kernel_backend="none"), None),
+        (dict(dsa_indexer_topk_freq=2, apply_rope_fusion=True), "apply_rope_fusion"),
+    ],
+)
+def test_unsupported_first_depth_kv_configs_fail_at_init(config, error):
+    from skyrl.backends.skyrl_train.mtp.hidden_capture import validate_mtp_layer
+
+    model = _host_with_core(**config)
+    validate_mtp_layer(model, 1, "first_depth_kv")  # nothing to check without unrolled depths
+    validate_mtp_layer(model, 2, "unrolled")
+    if error is None:
+        validate_mtp_layer(model, 2, "first_depth_kv")
+    else:
+        with pytest.raises((ValueError, NotImplementedError), match=error):
+            validate_mtp_layer(model, 2, "first_depth_kv")
+
+
+def test_first_depth_kv_without_dsa_attention_fails_at_init():
+    from skyrl.backends.skyrl_train.mtp.hidden_capture import validate_mtp_layer
+
+    model = _Host(nn.Linear(2, 2))
+    with pytest.raises(ValueError, match="one DSA attention"):
+        validate_mtp_layer(model, 2, "first_depth_kv")
+    validate_mtp_layer(nn.Module(), 2, "first_depth_kv")  # a pipeline stage without the MTP block

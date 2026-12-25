@@ -228,15 +228,15 @@ def _unroll_step(layer, layer_kwargs, out, depth: int, first_depth: Optional["Fi
 class FirstDepthAttention:
     """An unrolled depth ``j >= 2``'s attention as vLLM's MTP proposer computes draft step ``j`` (``FIRST_DEPTH_KV``).
 
-    vLLM (``v1/spec_decode/llm_base_proposer.py``, ``propose``) keeps one KV cache for the MTP layer. Its first pass
-    runs the layer over the verified tokens -- the target's hidden states and the real next tokens -- writing their
-    (depth-1) entries, and its DSA indexer computes each query's top-k. With the checkpoint's
+    vLLM (``MTPSpeculator``, ``v1/worker/gpu/spec_decode/mtp/speculator.py``) keeps one KV cache for the MTP layer.
+    Its first pass runs the layer over the verified tokens -- the target's hidden states and the real next tokens --
+    writing their (depth-1) entries, and its DSA indexer computes each query's top-k. With the checkpoint's
     ``index_share_for_mtp_iteration`` the later steps skip the indexer (``set_skip_topk(True)``) and reuse the
     anchor's step-1 row (``compact_topk_indices``). The sparse MLA kernel attends exactly the top-k's positions
     (``FlashMLASparseImpl.forward_mqa`` reads ``topk_indices_buffer``): depth-1 entries at positions up to the
     anchor ``p``. A step's own KV entry, written at its position ``p + j - 1``, is never read, nor are earlier
     steps'. What changes per step is the query: the previous step's (post-final-norm) output and its draft token,
-    at RoPE position ``p + j - 1`` (``_update_positions_dependent_metadata``).
+    at RoPE position ``p + j - 1`` (``advance_draft_positions``, ``target_dependent_ar/speculator.py`` next to it).
 
     So depth ``j`` at position ``s`` is depth ``j``'s query, at RoPE position ``s + j - 1``, attending to depth 1's
     keys and values through depth 1's top-k for row ``s``. :meth:`record` captures depth 1's sparse-attention inputs
@@ -270,6 +270,14 @@ class FirstDepthAttention:
                 f"trainer.mtp.depth_attention={FIRST_DEPTH_KV!r} shifts the MTP attention's RoPE table per depth, "
                 "which the fused RoPE path (apply_rope_fusion=True) does not read; disable apply_rope_fusion."
             )
+        # As DSAttention.forward picks its fused path, which bypasses _run_sparse_attention.
+        pooled = getattr(self.core.indexer, "index_kpool", 1) > 1
+        if dsa.dsa_kernels.use_fused_dsa_kernels(self.core.config) and not self.core.index_share and not pooled:
+            raise ValueError(
+                f"trainer.mtp.depth_attention={FIRST_DEPTH_KV!r} reuses depth 1's top-k, which the fused DSA kernel "
+                "keeps to itself without top-k index sharing (dsa_indexer_topk_freq=1). Set dsa_indexer_topk_freq > 1 "
+                "or dsa_kernel_backend='none'."
+            )
         self._recorded: Optional[dict] = None
         self._rows = None
 
@@ -301,8 +309,7 @@ class FirstDepthAttention:
         if len(calls) != 1:
             raise RuntimeError(
                 f"MTP depth_attention={FIRST_DEPTH_KV!r}: the MTP layer's DSAttention ran dsa._run_sparse_attention "
-                f"{len(calls)} times at depth 1, expected once. Its fused path (no top-k index sharing, "
-                "dsa_indexer_topk_freq=1) computes the top-k inside the kernel, which the deeper depths cannot reuse."
+                f"{len(calls)} times at depth 1, expected once."
             )
         recorded = dict(calls[0])
         self._rows = tuple(recorded.pop("query").shape[:2])
@@ -426,6 +433,19 @@ def validate_depth_attention(hf_config, train_depths: int, depth_attention: str)
             "draft steps for a DSA checkpoint with index_share_for_mtp_iteration=true (GLM-5.x), which this one does "
             f"not set. Use trainer.mtp.depth_attention={UNROLLED!r} for megatron-core's repeated-layer chain."
         )
+
+
+def validate_mtp_layer(model, train_depths: int, depth_attention: str) -> None:
+    """Raise unless the built ``model``'s MTP layer supports ``depth_attention`` at depths 2..``train_depths``.
+
+    Runs the checks of :class:`FirstDepthAttention` at model init, not at the first training step, which comes after a
+    whole rollout. A pipeline stage without the MTP block has nothing to check.
+    """
+    if train_depths <= 1 or depth_attention != FIRST_DEPTH_KV:
+        return
+    host = _resolve_mtp_host(_unwrap_model(model))
+    if getattr(host, "mtp_process", False):
+        FirstDepthAttention(host.mtp.layers[0])
 
 
 def num_draft_depths(mtp_num_layers: int, train_depths: int) -> int:

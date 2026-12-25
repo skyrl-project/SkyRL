@@ -1233,6 +1233,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             experts_shared_outer_loras=self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras,
             bf16=self.cfg.bf16,
         )
+        if self.cfg.mtp.enabled:
+            from skyrl.backends.skyrl_train.mtp.hidden_capture import validate_mtp_layer
+
+            for chunk in self.actor_module:
+                validate_mtp_layer(chunk, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention)
         self._maybe_setup_expert_nvfp4()
         self._maybe_setup_kv_cache_qat()
 
