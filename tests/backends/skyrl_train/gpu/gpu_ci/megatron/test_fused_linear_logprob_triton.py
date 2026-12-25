@@ -531,8 +531,9 @@ def test_adapter_reuses_projection_for_no_grad_entropy(with_active_mask) -> None
     torch.testing.assert_close(logprobs, expected_logprobs, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(entropy, expected_entropy, atol=2e-2, rtol=2e-2)
     (-logprobs.sum()).backward()
-    torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=0, rtol=0)
-    torch.testing.assert_close(leaf_weight.grad, baseline_weight.grad, atol=2e-4, rtol=2e-3)
+    # Backward reads the saved log-probs, so that rounding step can move a bf16 gradient by one ulp (2**-7 relative).
+    torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=1e-5, rtol=1e-2)
+    torch.testing.assert_close(leaf_weight.grad, baseline_weight.grad, atol=2e-4, rtol=1e-2)
     if active_mask is not None:
         assert torch.count_nonzero(logprobs[~active_mask]) == 0
         assert torch.count_nonzero(entropy[~active_mask]) == 0
