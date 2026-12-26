@@ -1236,6 +1236,12 @@ def reduce_loss(
     return (loss * loss_mask).sum() if loss_mask is not None else loss.sum()
 
 
+def count_trained_prompts(loss_mask: torch.Tensor, prompt_boundaries: List[Tuple[int, int]]) -> int:
+    """The prompts with at least one loss token. ``prompt_boundaries`` holds a (start, end) row slice per prompt."""
+    trained_rows = loss_mask.sum(dim=-1) > 0
+    return sum(bool(trained_rows[start:end].any()) for start, end in prompt_boundaries)
+
+
 def apply_loss_reduction_to_advantages_minibatch(
     advantages: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1249,7 +1255,8 @@ def apply_loss_reduction_to_advantages_minibatch(
 
     Only trained rows (those with a loss token) and trained prompts count in a mean's denominator.
     ``advantages`` may be only part of the optimizer step when ``normalization`` describes the
-    whole step, except for "prompt_mean", which counts the prompts in ``prompt_boundaries``.
+    whole step. "prompt_mean" also needs ``normalization.num_prompts`` for that; without it, it counts
+    the prompts in ``prompt_boundaries``.
 
     Args:
         advantages: Advantage tensor of shape (minibatch_size, seq_len).
@@ -1306,7 +1313,10 @@ def apply_loss_reduction_to_advantages_minibatch(
     elif loss_reduction == "prompt_mean":
         if prompt_boundaries is None:
             raise ValueError("`prompt_mean` loss reduction requires `prompt_boundaries`")
-        num_prompts = max(1, sum(bool(trained_rows[p_start:p_end].any()) for p_start, p_end in prompt_boundaries))
+        if normalization is not None and normalization.num_prompts is not None:
+            num_prompts = max(1.0, normalization.num_prompts)
+        else:
+            num_prompts = max(1, count_trained_prompts(loss_mask, prompt_boundaries))
         for p_start, p_end in prompt_boundaries:
             prompt_tokens = loss_mask[p_start:p_end].sum().clamp(min=1)
             normalized_advantages[p_start:p_end] = advantages[p_start:p_end] / (num_prompts * prompt_tokens)

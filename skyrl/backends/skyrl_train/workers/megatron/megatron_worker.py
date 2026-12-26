@@ -1650,7 +1650,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         return states
 
     @_counts_train_compute
-    def optim_step(self) -> Optional[float]:
+    def optim_step(self, grad_scale: Optional[float] = None) -> Optional[float]:
         """
         Perform optimizer step.
 
@@ -1663,11 +1663,21 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         ``forward_backward`` call since the last step are reduced once, applied, and
         then cleared. See :meth:`MegatronModelWrapper.run_pending_grad_sync`.
 
+        Args:
+            grad_scale: Factor for the accumulated gradients, applied before the norm is computed and clipped.
+                For callers that learn the loss denominators only after the last ``forward_backward``.
+
         Returns:
             The gradient norm (before scaling, after clipping), or None if unavailable.
         """
         if self.optimizer is None:
             raise RuntimeError("optim_step called but policy.inference_only_init=True (no optimizer constructed)")
+
+        if grad_scale is not None and grad_scale != 1.0:
+            # Before the reduction, on the same buffers as MegatronModelWrapper._per_token_grad_scaling.
+            scale = torch.tensor(float(grad_scale), device=torch.cuda.current_device())
+            for chunk in self.actor_module:
+                chunk.scale_gradients(scale)
 
         # Reduce gradients across DP (and TP/PP for layernorm/embedding grads) for the
         # whole accumulated window. Deferred out of forward_backward because the reduce

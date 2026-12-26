@@ -1406,13 +1406,22 @@ class PolicyWorkerBase(Worker):
 
         return status
 
-    def optim_step(self) -> float:
+    def optim_step(self, grad_scale: Optional[float] = None) -> float:
         """
         Perform optimizer step.
+
+        Args:
+            grad_scale: Factor for the accumulated gradients, applied before the norm is computed and clipped.
+                For callers that learn the loss denominators only after the last ``forward_backward``.
 
         Returns:
             The gradient norm (before scaling, after clipping)
         """
+        if grad_scale is not None and grad_scale != 1.0:
+            for param in self.model.parameters():
+                if param.grad is not None:
+                    param.grad.mul_(grad_scale)
+
         # Perform optimizer step (includes gradient clipping)
         grad_norm = self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler, name="actor")
 
