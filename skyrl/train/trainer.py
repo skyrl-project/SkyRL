@@ -1279,6 +1279,9 @@ class RayPPOTrainer:
                 gamma=self.cfg.trainer.algorithm.gamma,
                 lambd=self.cfg.trainer.algorithm.lambd,
                 grpo_norm_by_std=self.cfg.trainer.algorithm.grpo_norm_by_std,
+                # `response_mask` covers the environment's tokens in a multi-turn rollout; the
+                # estimators that walk the response use `loss_mask` to skip them.
+                loss_mask=data["loss_mask"],
             )
         data["returns"] = returns
         data["advantages"] = advantages
