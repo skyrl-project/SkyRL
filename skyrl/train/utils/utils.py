@@ -1239,8 +1239,10 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     # NOTE (erictang000): This should no longer be required since this has been removed in vllm
     # and fixed in NCCL (https://github.com/vllm-project/vllm/pull/24141, https://github.com/NVIDIA/nccl/issues/1234), but empirically seeing OOMs for
     # that previously ran successfully, so keeping this to maintain backwards compatibility.
+    # A value set explicitly in the driver's environment is kept: NCCL uses NVLink across nodes of an NVL72
+    # system (MNNVL) only with cuMem on, so 0 sends cross-node traffic (MoE all-to-all, weight gathers) over the network.
     if cfg.generator.inference_engine.weight_sync_backend == "nccl":
-        env_vars["NCCL_CUMEM_ENABLE"] = "0"
+        env_vars["NCCL_CUMEM_ENABLE"] = os.environ.get("NCCL_CUMEM_ENABLE", "0")
 
     if cfg.trainer.strategy == "megatron":
         # this is needed for megatron-core >= 0.15.0, which requires devices to be visible while importing megatron.core
