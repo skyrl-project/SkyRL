@@ -814,3 +814,25 @@ def test_gpu_state_requires_explicit_intent():
 
     with pytest.raises(TypeError):
         GPUState()
+
+
+@pytest.mark.parametrize("load_optimizer_states", [False, True])
+def test_load_checkpoint_keeps_optimizer_resident(monkeypatch, load_optimizer_states):
+    """A weights-only load also writes the optimizer (Megatron refreshes its main params), so the
+    optimizer is backloaded whether or not its state is read from the checkpoint."""
+    from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
+
+    dispatch = WorkerDispatch.__new__(WorkerDispatch)
+    dispatch._actor_groups = {"policy": MagicMock()}
+    dispatch._ensure_on_gpu = MagicMock()
+    dispatch.ensure_active_adapter = MagicMock()
+    monkeypatch.setattr(deadline, "ray_get", lambda *args, **kwargs: None)
+
+    dispatch.load_checkpoint(
+        "policy",
+        "/checkpoint",
+        load_optimizer_states=load_optimizer_states,
+        load_lr_scheduler_states=load_optimizer_states,
+    )
+
+    dispatch._ensure_on_gpu.assert_called_once_with("policy", need_optimizer=True, need_model=True)

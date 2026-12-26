@@ -5,6 +5,9 @@ uv run --isolated --extra dev -- pytest tests/backends/skyrl_train/gpu/gpu_ci/te
 For Megatron, run:
 uv run --isolated --extra dev --extra mcore -- pytest tests/backends/skyrl_train/gpu/gpu_ci/test_save_load_checkpoint.py -m "megatron"
 
+For the Megatron weights-only load test, run:
+uv run --isolated --extra dev --extra mcore -- pytest tests/backends/skyrl_train/gpu/gpu_ci/test_save_load_checkpoint.py -k "test_weights_only_load_survives_optim_step"
+
 For Megatron cloud (S3) checkpoint test, run:
 uv run --isolated --extra dev --extra mcore -- pytest tests/backends/skyrl_train/gpu/gpu_ci/test_save_load_checkpoint.py -k "test_save_load_checkpoint_cloud"
 """
@@ -237,6 +240,83 @@ def test_save_load_checkpoint(ray_init_fixture, strategy, lora, fully_reshardabl
 
     finally:
         # Clean up checkpoint directory
+        if checkpoint_dir and os.path.exists(checkpoint_dir):
+            print(f"Removing checkpoint directory: {checkpoint_dir}")
+            shutil.rmtree(checkpoint_dir)
+
+
+@pytest.mark.megatron
+@pytest.mark.lora
+@pytest.mark.parametrize("optimizer_cpu_offload", [False, True], ids=["gpu_optimizer", "optimizer_cpu_offload"])
+def test_weights_only_load_survives_optim_step(ray_init_fixture, optimizer_cpu_offload):
+    """
+    Test that a checkpoint loaded without its optimizer state stays loaded through the next step:
+    1. Train one step and save a checkpoint
+    2. Train a second step, so the live weights differ from the checkpoint
+    3. Load the checkpoint without optimizer state and record model logits
+    4. Run one training step at learning rate 0 and compare logits
+    """
+    from skyrl.tinker.types import AdamParams
+    from skyrl.train.config import SkyRLLoraConfig
+    from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_megatron_worker import (
+        get_test_training_batch,
+    )
+
+    cfg = get_test_actor_config("megatron")
+    cfg.trainer.policy.model.lora = SkyRLLoraConfig(rank=32, alpha=32)
+    if optimizer_cpu_offload:
+        # HybridDeviceOptimizer keeps separate CPU and fp32 copies of the main params.
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["optimizer_cpu_offload"] = True
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["use_precision_aware_optimizer"] = True
+        cfg.trainer.policy.megatron_config.optimizer_config_kwargs["optimizer_offload_fraction"] = 1
+
+    checkpoint_dir = None
+    try:
+        actor_group = init_worker_with_type(
+            "policy",
+            shared_pg=None,
+            colocate_all=False,
+            num_gpus_per_node=cfg.trainer.placement.policy_num_gpus_per_node,
+            cfg=cfg,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        dp_size = actor_group.actor_infos[0].rank.dp_size
+        train_batch = get_test_training_batch(dp_size if dp_size % NUM_GPUS == 0 else NUM_GPUS)
+        test_input = torch.randint(0, 1000, (dp_size, 20), device="cpu")
+        attention_mask = torch.ones_like(test_input)
+
+        run_one_training_step(actor_group, "megatron", megatron_batch=train_batch)
+        checkpoint_path = os.path.expandvars(os.path.join(cfg.trainer.ckpt_path, "global_step_1", "policy"))
+        checkpoint_dir = os.path.expandvars(os.path.join(cfg.trainer.ckpt_path, "global_step_1"))
+        ray.get(
+            actor_group.async_run_ray_method(
+                "pass_through", "save_checkpoint", ckpt_dir=checkpoint_path, tokenizer=tokenizer
+            )
+        )
+
+        run_one_training_step(actor_group, "megatron", megatron_batch=train_batch)
+        logits_after_second_step = get_model_logits_from_actor(actor_group, test_input, attention_mask)
+
+        ray.get(
+            actor_group.async_run_ray_method(
+                "pass_through",
+                "load_checkpoint",
+                ckpt_dir=checkpoint_path,
+                load_optimizer_states=False,
+                load_lr_scheduler_states=False,
+            )
+        )
+        logits_after_load = get_model_logits_from_actor(actor_group, test_input, attention_mask)
+        assert not torch.equal(logits_after_load, logits_after_second_step)
+
+        zero_lr = AdamParams(learning_rate=0.0, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0)
+        ray.get(actor_group.async_run_ray_method("pass_through", "set_optimizer_hparams", zero_lr))
+        run_one_training_step(actor_group, "megatron", megatron_batch=train_batch)
+        logits_after_zero_lr_step = get_model_logits_from_actor(actor_group, test_input, attention_mask)
+
+        torch.testing.assert_close(logits_after_zero_lr_step, logits_after_load, atol=0.0, rtol=0.0)
+
+    finally:
         if checkpoint_dir and os.path.exists(checkpoint_dir):
             print(f"Removing checkpoint directory: {checkpoint_dir}")
             shutil.rmtree(checkpoint_dir)

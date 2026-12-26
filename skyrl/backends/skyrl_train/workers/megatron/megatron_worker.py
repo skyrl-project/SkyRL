@@ -1632,6 +1632,10 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
 
     def load_checkpoint(self, ckpt_dir: str, load_optimizer_states: bool = True, load_lr_scheduler_states: bool = True):
         states = super().load_checkpoint(ckpt_dir, load_optimizer_states, load_lr_scheduler_states)
+        if not load_optimizer_states and self.optimizer is not None:
+            # The load wrote only the model weights; the optimizer's main params still hold the
+            # previous weights, which the next optim_step would copy back over the loaded ones.
+            self.strategy.reload_main_params_from_model(self.optimizer)
         self._sync_expert_nvfp4_weight_version()
         return states
 
