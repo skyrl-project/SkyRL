@@ -71,6 +71,7 @@ from skyrl.train.generators.base import (
 )
 from skyrl.train.generators.utils import (
     get_metrics_from_generator_output,
+    get_metrics_from_rewards,
     merge_stepwise_output,
     prepare_generator_input,
 )
@@ -102,6 +103,7 @@ from skyrl.train.utils.trainer_utils import (
     validate_consistency_for_latest_checkpoint,
     validate_generator_output,
     zero_variance_filter,
+    zero_variance_filter_components,
 )
 from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_example
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
@@ -1126,6 +1128,14 @@ class RayPPOTrainer:
         """
         metrics_output = metrics_generator_output if metrics_generator_output is not None else generator_output
         metrics_output_uids = metrics_uids if metrics_uids is not None else uids
+        if (
+            self.cfg.trainer.algorithm.advantage_estimator == "gdpo"
+            and generator_output.get("reward_components") is None
+        ):
+            raise ValueError(
+                "advantage_estimator='gdpo' requires per-channel rewards, but the environment returned no "
+                "'reward_components'. Use an environment that reports them (e.g. environment.env_class=gsm8k_multi_reward)."
+            )
         generator_output_for_metrics = metrics_output
         uids_for_metrics = metrics_output_uids
         if self.cfg.generator.step_wise_trajectories:
@@ -1168,27 +1178,49 @@ class RayPPOTrainer:
         responses: List[List[int]] = generator_output["response_ids"]
         per_token_rewards: List[List[float]] = []
 
+        if self.cfg.trainer.algorithm.zero_variance_filter:
+            num_loss_tokens = [sum(mask) for mask in generator_output["loss_masks"]]
+            components = generator_output.get("reward_components")
+            # Step-wise rows are per-step: decide on the last step of each trajectory, then drop
+            # every step of a filtered group.
+            if self.cfg.generator.step_wise_trajectories:
+                filter_rows = [i for i, last in enumerate(generator_output["is_last_step"]) if last]
+            else:
+                filter_rows = list(range(len(rewards)))
+            filter_uids = [uids[i] for i in filter_rows]
+            filter_num_loss_tokens = [num_loss_tokens[i] for i in filter_rows]
+            tol = self.cfg.trainer.algorithm.zero_variance_filter_tol
+            if self.cfg.trainer.algorithm.advantage_estimator == "gdpo" and components is not None:
+                # A group with a flat summed reward can still vary per channel; keep it if any channel varies.
+                kept_indices = zero_variance_filter_components(
+                    [components[i] for i in filter_rows],
+                    filter_uids,
+                    num_loss_tokens=filter_num_loss_tokens,
+                    tol=tol,
+                )
+            else:
+                filter_rewards = [rewards[i] for i in filter_rows]
+                if filter_rewards and isinstance(filter_rewards[0], list):
+                    # Token-level rewards: collapse to a per-trajectory sum, matching fully-async.
+                    filter_rewards = [sum(r) for r in filter_rewards]
+                kept_indices = zero_variance_filter(
+                    filter_rewards,
+                    filter_uids,
+                    num_loss_tokens=filter_num_loss_tokens,
+                    tol=tol,
+                )
+            kept_uids = {filter_uids[i] for i in kept_indices}
+            self.all_metrics["reward/num_zero_variance_filtered"] = len(set(filter_uids)) - len(kept_uids)
+            generator_output["loss_masks"] = [
+                mask if uids[i] in kept_uids else [0] * len(mask)
+                for i, mask in enumerate(generator_output["loss_masks"])
+            ]
+
         # Check if rewards are already token-level (List[List[float]]) or response-level (List[float])
         if rewards and isinstance(rewards[0], list):
             # Token-level rewards: rewards is List[List[float]]
             per_token_rewards = rewards
         else:
-            if self.cfg.trainer.algorithm.zero_variance_filter:
-                kept_indices_set = set(
-                    zero_variance_filter(
-                        rewards,
-                        uids,
-                        num_loss_tokens=[sum(mask) for mask in generator_output["loss_masks"]],
-                        tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
-                    )
-                )
-                num_groups = len(set(uids))
-                num_kept_groups = len({uids[i] for i in kept_indices_set})
-                self.all_metrics["reward/num_zero_variance_filtered"] = num_groups - num_kept_groups
-                generator_output["loss_masks"] = [
-                    [0] * len(mask) if i not in kept_indices_set else mask
-                    for i, mask in enumerate(generator_output["loss_masks"])
-                ]
             # Response-level rewards: rewards is List[float], convert to per-token rewards
             for reward, response in zip(rewards, responses):
                 per_token_reward = [0.0] * len(response)
@@ -1203,6 +1235,17 @@ class RayPPOTrainer:
             "reward/mean_positive_reward": overall_metrics["mean_positive_reward"],
         }
         self.all_metrics.update(reward_metrics)
+        components_for_metrics = generator_output_for_metrics.get("reward_components")
+        if components_for_metrics:
+            for name in sorted(components_for_metrics[0]):
+                channel_metrics = get_metrics_from_rewards([c[name] for c in components_for_metrics], uids_for_metrics)
+                self.all_metrics.update(
+                    {
+                        f"reward/{name}/avg_pass_at_{n_samples_per_prompt}": channel_metrics["pass_at_n"],
+                        f"reward/{name}/avg_raw_reward": channel_metrics["avg_score"],
+                        f"reward/{name}/mean_positive_reward": channel_metrics["mean_positive_reward"],
+                    }
+                )
         logger.info(
             f"reward/avg_pass_at_{n_samples_per_prompt}: {overall_metrics['pass_at_n']}, reward/avg_raw_reward: {overall_metrics['avg_score']}, reward/mean_positive_reward: {overall_metrics['mean_positive_reward']}"
         )
@@ -1247,6 +1290,7 @@ class RayPPOTrainer:
             #   response_mask_float,
             #       (batch_size, response_len):        per-step response mask
             last_step_response_mask = data["response_mask"][is_last_step]
+            reward_components = data.get("reward_components")
             last_step_advantages, last_step_returns = ppo_utils.compute_advantages_and_returns(
                 token_level_rewards=token_level_rewards[is_last_step],
                 response_mask=torch.ones_like(last_step_response_mask, dtype=torch.float),
@@ -1257,6 +1301,9 @@ class RayPPOTrainer:
                 gamma=self.cfg.trainer.algorithm.gamma,
                 lambd=self.cfg.trainer.algorithm.lambd,
                 grpo_norm_by_std=self.cfg.trainer.algorithm.grpo_norm_by_std,
+                reward_components=reward_components[is_last_step] if reward_components is not None else None,
+                reward_component_names=data.metadata.get("reward_component_names"),
+                real_sample_mask=data.real_sample_mask[is_last_step],
             )
             traj_ids = (
                 torch.cat([torch.tensor([False], device=is_last_step.device), is_last_step[:-1]]).int().cumsum(dim=0)
@@ -1279,6 +1326,9 @@ class RayPPOTrainer:
                 gamma=self.cfg.trainer.algorithm.gamma,
                 lambd=self.cfg.trainer.algorithm.lambd,
                 grpo_norm_by_std=self.cfg.trainer.algorithm.grpo_norm_by_std,
+                reward_components=data.get("reward_components"),
+                reward_component_names=data.metadata.get("reward_component_names"),
+                real_sample_mask=data.real_sample_mask,
             )
         data["returns"] = returns
         data["advantages"] = advantages

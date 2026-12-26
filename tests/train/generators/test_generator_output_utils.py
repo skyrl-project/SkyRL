@@ -15,6 +15,7 @@ from skyrl.train.generators.utils import (
     get_metrics_from_generator_output,
     get_rollout_metrics,
     merge_stepwise_output,
+    prepare_generator_input,
     slice_generator_output,
 )
 from skyrl.train.utils.utils import validate_cfg
@@ -42,6 +43,7 @@ def test_generator_output_concatenation():
         "env_metrics",
         "pixel_values",
         "image_grid_thw",
+        "reward_components",
     ]
     assert set(GeneratorOutput.__annotations__.keys()) == set(expected_fields), (
         "GeneratorOutput fields are not what we expect. "
@@ -59,6 +61,7 @@ def test_generator_output_concatenation():
         # Routes cover every trained token.
         "rollout_expert_indices": [np.zeros((3, 1, 2), dtype=np.uint8), np.ones((3, 1, 2), dtype=np.uint8)],
         "rollout_sample_support": [csr([[1, 2], [1, 2]]), csr([[3, 4], [3, 4]])],
+        "reward_components": [{"correct": 1.0, "format": 0.0}, {"correct": 0.0, "format": 1.0}],
     }
 
     generator_output_2: GeneratorOutput = {
@@ -70,6 +73,7 @@ def test_generator_output_concatenation():
         "rollout_logprobs": [[0.5, 0.6, 0.7], [0.8]],
         "rollout_expert_indices": [np.full((5, 1, 2), 2, dtype=np.uint8), np.full((1, 1, 2), 3, dtype=np.uint8)],
         "rollout_sample_support": [csr([[5, 6], [5, 6], [5, 6]]), csr([[7, 8]])],
+        "reward_components": [{"correct": 1.0, "format": 1.0}, {"correct": 0.0, "format": 0.0}],
     }
 
     generator_outputs = [generator_output_1, generator_output_2]
@@ -88,6 +92,12 @@ def test_generator_output_concatenation():
         [7, 8],
     ]
     assert [int(routes.flat[0]) for routes in concatenated_output["rollout_expert_indices"]] == [0, 1, 2, 3]
+    assert concatenated_output["reward_components"] == [
+        {"correct": 1.0, "format": 0.0},
+        {"correct": 0.0, "format": 1.0},
+        {"correct": 1.0, "format": 1.0},
+        {"correct": 0.0, "format": 0.0},
+    ]
     reversed_output = concatenate_generator_outputs([generator_output_2, generator_output_1])
     assert [dense(rows)[0].tolist() for rows in reversed_output["rollout_sample_support"]] == [
         [5, 6],
@@ -141,6 +151,25 @@ def test_side_channel_concatenation_rejects_a_mix(side_channel):
             concatenate_generator_outputs(outputs)
 
 
+def test_reward_components_concatenation_rejects_a_mix():
+    def make_output(value) -> GeneratorOutput:
+        return {
+            "prompt_token_ids": [[1]],
+            "response_ids": [[10]],
+            "rewards": [1.0],
+            "loss_masks": [[1]],
+            "stop_reasons": ["stop"],
+            "rollout_logprobs": None,
+            "reward_components": value,
+        }
+
+    populated = make_output([{"correct": 1.0}])
+    missing = make_output(None)
+    for outputs in ([populated, missing], [missing, populated]):
+        with pytest.raises(ValueError, match="all have null reward_components"):
+            concatenate_generator_outputs(outputs)
+
+
 @pytest.mark.parametrize("missing_first", [False, True], ids=["missing last", "missing first"])
 def test_an_output_that_trains_nothing_gets_dummy_routes_shaped_as_the_others(missing_first):
     """A generator's call whose rollouts all failed has no routes; concatenated with routed calls, as the fully-async
@@ -174,6 +203,62 @@ def test_an_output_that_trains_nothing_gets_dummy_routes_shaped_as_the_others(mi
     for got, want in zip(out["rollout_expert_indices"], expected):
         assert got.dtype == want.dtype
         np.testing.assert_array_equal(got, want)
+
+
+def test_reward_components_align_through_routeless_padding():
+    """Dummy-route padding for failed groups must not shift per-row reward components, and must not
+    fabricate them: a failed group without components still trips the all-or-none check."""
+    routes = np.zeros((2, 1, 2), dtype=np.uint8)
+    routed: GeneratorOutput = {
+        "prompt_token_ids": [[1]],
+        "response_ids": [[10, 11]],
+        "rewards": [1.0],
+        "loss_masks": [[1, 1]],
+        "stop_reasons": ["stop"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": [routes],
+        "reward_components": [{"correct": 1.0}],
+    }
+    failed: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[12], [13]],
+        "rewards": [0.0, 0.0],
+        "loss_masks": [[0], [0]],
+        "stop_reasons": ["error", "error"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": None,
+        "reward_components": [{"correct": 0.0}, {"correct": 0.0}],
+    }
+
+    out = concatenate_generator_outputs([routed, failed], routes_expected=True)
+
+    assert out["reward_components"] == [{"correct": 1.0}, {"correct": 0.0}, {"correct": 0.0}]
+    dummy = np.broadcast_to(np.arange(2, dtype=np.uint8), (1, 1, 2))
+    assert len(out["rollout_expert_indices"]) == 3
+    np.testing.assert_array_equal(out["rollout_expert_indices"][0], routes)
+    for got in out["rollout_expert_indices"][1:]:
+        np.testing.assert_array_equal(got, dummy)
+
+    failed_without_components = {**failed, "reward_components": None}
+    with pytest.raises(ValueError, match="all have null reward_components"):
+        concatenate_generator_outputs([routed, failed_without_components], routes_expected=True)
+
+
+def test_slice_generator_output_reorders_reward_components():
+    generator_output: GeneratorOutput = {
+        "prompt_token_ids": [[1], [2], [3]],
+        "response_ids": [[10], [20], [30]],
+        "rewards": [1.0, 2.0, 3.0],
+        "loss_masks": [[1], [1], [1]],
+        "stop_reasons": ["stop", "stop", "stop"],
+        "rollout_logprobs": None,
+        "reward_components": [{"correct": 1.0}, {"correct": 2.0}, {"correct": 3.0}],
+    }
+
+    sliced = slice_generator_output(generator_output, [2, 0])
+
+    assert sliced["reward_components"] == [{"correct": 3.0}, {"correct": 1.0}]
+    assert sliced["rewards"] == [3.0, 1.0]
 
 
 def test_slice_generator_output_slices_each_component_of_a_dict_field():
@@ -391,6 +476,38 @@ class TestMergeStepwiseOutput:
         assert merged["stop_reasons"] == ["eos"]
         assert merged["trajectory_ids"] == [tid]
         assert merged["is_last_step"] == [True]
+
+    def test_reward_components_take_the_last_turn_of_the_merge_group(self):
+        """Merged rows carry the last turn's components (like scalar rewards); unmerged turns keep
+        their own, so components stay aligned with trajectory_ids through grouping."""
+        tid = _make_tid("traj_1")
+        other = _make_tid("traj_2")
+        gen_out: GeneratorOutput = {
+            "prompt_token_ids": [[10], [10, 20, 30], [99]],
+            "response_ids": [[20], [40, 41], [50]],
+            "rewards": [[1.0], [0.0, 5.0], [2.0]],
+            "loss_masks": [[1], [1, 1], [1]],
+            "stop_reasons": ["continue", "eos", "eos"],
+            "rollout_metrics": None,
+            "rollout_logprobs": None,
+            "trajectory_ids": [tid, tid, other],
+            "rollout_expert_indices": None,
+            "is_last_step": [False, True, True],
+            "reward_components": [
+                {"correct": 1.0, "format": 0.0},
+                {"correct": 0.0, "format": 1.0},
+                {"correct": 1.0, "format": 1.0},
+            ],
+        }
+
+        merged = merge_stepwise_output(gen_out)
+
+        assert len(merged["response_ids"]) == 2
+        assert merged["trajectory_ids"] == [tid, other]
+        assert merged["reward_components"] == [
+            {"correct": 0.0, "format": 1.0},
+            {"correct": 1.0, "format": 1.0},
+        ]
 
     def test_case2_response_contains_observation(self):
         """Case 2: response contains both assistant and observation tokens.
@@ -1003,3 +1120,24 @@ def test_compute_turn_token_counts():
 
     # Mixed batch: only the trajectory with assistant tokens contributes.
     assert compute_turn_token_counts([[], [0, 0], [1, 1, 1]]) == [3]
+
+
+def test_prepare_generator_input_row_env_class_takes_precedence():
+    """Row-level env_class wins over the launcher default; rows without one fall back to it.
+
+    This is why the GDPO quick start prepares the dataset with --env_class gsm8k_multi_reward.
+    """
+    prompts = [
+        {"prompt": [{"role": "user", "content": "q1"}], "env_class": "gsm8k", "env_extras": {}, "uid": "u1"},
+        {"prompt": [{"role": "user", "content": "q2"}], "env_class": None, "env_extras": {}, "uid": "u2"},
+    ]
+    generator_input, uids = prepare_generator_input(
+        prompts,
+        n_samples_per_prompt=2,
+        sampling_params={},
+        default_env_class="gsm8k_multi_reward",
+        training_phase="train",
+        global_step=0,
+    )
+    assert generator_input["env_classes"] == ["gsm8k", "gsm8k", "gsm8k_multi_reward", "gsm8k_multi_reward"]
+    assert uids == ["u1", "u1", "u2", "u2"]

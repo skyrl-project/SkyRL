@@ -6,7 +6,15 @@ MessageType = Dict[str, str]
 ConversationType = List[MessageType]
 
 
-class BaseTextEnvStepOutput(TypedDict):
+# total=False base instead of typing.NotRequired: skyrl-gym supports Python 3.10,
+# where typing.NotRequired (3.11+) is unavailable.
+class _OptionalStepOutputFields(TypedDict, total=False):
+    # Optional per-channel reward breakdown (e.g. {"correct": 1.0, "format": 0.0}).
+    # Required by advantage estimators that normalize each channel separately (e.g. GDPO).
+    reward_components: Dict[str, float]
+
+
+class BaseTextEnvStepOutput(_OptionalStepOutputFields):
     observations: ConversationType  # OpenAI API Messages Format
     reward: float
     done: bool
