@@ -243,6 +243,14 @@ def test_trainer_config_hf_export_dtype():
         TrainerConfig(hf_export_dtype="bf16")
 
 
+def test_runtime_environment_passes_the_key_of_the_external_service(monkeypatch):
+    monkeypatch.setenv("MY_SERVICE_KEY", "secret")
+    cfg = example_dummy_config()
+    assert "MY_SERVICE_KEY" not in prepare_runtime_environment(cfg)
+    cfg.generator.inference_engine.external_api_key_env = "MY_SERVICE_KEY"
+    assert prepare_runtime_environment(cfg)["MY_SERVICE_KEY"] == "secret"
+
+
 def test_runtime_env_forwards_te_block_scale_mode(monkeypatch):
     monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
     monkeypatch.setattr(train_utils, "peer_access_supported", lambda **_kwargs: True)
@@ -1832,7 +1840,55 @@ def test_lora_memory_sync_mode_accepts_megatron_adapter_only_nccl():
 def test_lora_sync_mode_rejects_unknown_value():
     cfg = _memory_lora_megatron_cfg()
     cfg.trainer.policy.model.lora.sync_mode = "tmpfs"
-    with pytest.raises(ValueError, match="sync_mode must be 'disk' or 'memory'"):
+    with pytest.raises(ValueError, match="sync_mode must be 'disk', 'memory' or 'uri'"):
+        validate_inference_engine_cfg(cfg)
+
+
+def _uri_lora_megatron_cfg():
+    cfg = _make_validated_test_config()
+    cfg.trainer.strategy = "megatron"
+    cfg.trainer.policy.model.lora.rank = 32
+    cfg.trainer.policy.model.lora.sync_mode = "uri"
+    cfg.trainer.policy.model.lora.publish_uri = "s3://bucket/adapters"
+    cfg.trainer.policy.megatron_config.lora_config.merge_lora = False
+    cfg.trainer.placement.colocate_all = False
+    ie_cfg = cfg.generator.inference_engine
+    ie_cfg.run_engines_locally = False
+    ie_cfg.external_proxy_url = "https://service.example"
+    ie_cfg.external_generate_api = "completions"
+    return cfg
+
+
+def test_lora_uri_sync_mode_accepts_external_completions_service():
+    validate_inference_engine_cfg(_uri_lora_megatron_cfg())
+
+
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (lambda c: setattr(c.trainer, "strategy", "fsdp"), "only implemented for trainer.strategy='megatron'"),
+        (lambda c: setattr(c.trainer.policy.megatron_config.lora_config, "merge_lora", True), "merge_lora=false"),
+        (lambda c: setattr(c.trainer.policy.model.lora, "publish_uri", "/mnt/adapters"), "publish_uri to be a cloud"),
+        (lambda c: setattr(c.trainer.policy.model.lora, "publish_uri", None), "publish_uri to be a cloud"),
+        (lambda c: setattr(c.generator.inference_engine, "external_proxy_url", None), "external inference service"),
+        (lambda c: setattr(c.generator.inference_engine, "external_generate_api", "skyrl"), "'completions'"),
+        (
+            lambda c: setattr(c.generator.inference_engine, "enable_return_routed_experts", True),
+            "no routed experts",
+        ),
+    ],
+)
+def test_lora_uri_sync_mode_rejects_unsupported_setups(mutate, match):
+    cfg = _uri_lora_megatron_cfg()
+    mutate(cfg)
+    with pytest.raises(ValueError, match=match):
+        validate_inference_engine_cfg(cfg)
+
+
+def test_external_generate_api_rejects_unknown_value():
+    cfg = _make_validated_test_config()
+    cfg.generator.inference_engine.external_generate_api = "chat"
+    with pytest.raises(ValueError, match="external_generate_api must be 'skyrl' or 'completions'"):
         validate_inference_engine_cfg(cfg)
 
 

@@ -132,7 +132,16 @@ class SkyRLLoraConfig(BaseConfig):
     non-colocated, CUDA IPC when colocated) and vLLM builds the adapter from the received GPU
     tensors; nothing is written. Once the adapter is copied into vLLM's LoRA slots, the built
     adapter and the received tensors move to pinned host memory, where ``"disk"`` keeps the built
-    adapter. Shared expert adapters are sent once and aliased on the receiver. Megatron only."""
+    adapter. Shared expert adapters are sent once and aliased on the receiver. Megatron only.
+    ``"uri"`` writes the same PEFT files to ``lora_sync_path``, uploads them to a new directory under
+    ``publish_uri`` on every sync, and sends no weights to the inference servers. Each generation
+    request names the latest directory in the field ``generator.inference_engine.external_lora_uri_field``,
+    so an external inference service that loads adapters per request can serve the policy. Megatron
+    only."""
+    publish_uri: Optional[str] = None
+    """Cloud directory (``s3://``, ``gs://``) under which ``sync_mode="uri"`` uploads the adapter.
+    Each run writes ``<publish_uri>/<run id>/v<weight version>/``. The inference service must be able to
+    read this location."""
     target_modules: str = "all-linear"
     """Modules to apply LoRA to.
     ``"all-linear"`` targets every linear layer for FSDP/PEFT, and is remapped to a fixed module
@@ -1784,6 +1793,23 @@ class InferenceEngineConfig(BaseConfig):
     """Control-plane URLs (direct backend access) for the new inference layer.
     Used to fan out pause/resume, sleep/wake, and weight sync. If ``external_proxy_url`` is omitted,
     SkyRL starts an internal router over these servers."""
+    external_generate_api: str = "skyrl"
+    """HTTP API that generation requests use.
+    ``"skyrl"`` posts token ids to vLLM's ``/inference/v1/generate`` (``/skyrl/v1/generate`` for
+    routed experts or sample support). ``"completions"`` posts token ids as the ``prompt`` of an
+    OpenAI ``/v1/completions`` request with ``return_token_ids``, for a service that serves only the
+    OpenAI API. ``"completions"`` does not return routed experts, sample support or multimodal
+    features."""
+    external_api_key_env: Optional[str] = None
+    """Name of an environment variable that holds a bearer token. When set, every request to the
+    inference servers carries ``Authorization: Bearer <token>``. The variable must be set in the
+    driver process."""
+    external_extra_body: Dict[str, Any] = field(default_factory=dict)
+    """JSON fields merged into the body of every ``"completions"`` generation request (nested
+    dictionaries merge key by key), e.g. ``{"provider": {"only": ["anyscale"]}}``."""
+    external_lora_uri_field: str = "provider.options.anyscale.lora"
+    """Dotted path of the body field that names the adapter directory when
+    ``trainer.policy.model.lora.sync_mode="uri"``. Requests then use the base model name as ``model``."""
     enable_pd: bool = False
     """Enable prefill-decode disaggregation. Requires ``num_prefill > 0`` and ``num_engines >= 2``."""
     num_prefill: int = 0
