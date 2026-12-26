@@ -73,7 +73,9 @@ from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trainer_utils import (
     GLOBAL_STEP_PREFIX,
+    LATEST_CKPT_FILE,
     cleanup_old_checkpoints,
+    cleanup_stale_checkpoints,
     extract_step_from_path,
     validate_consistency_for_latest_checkpoint,
 )
@@ -1547,7 +1549,7 @@ class SFTTrainer:
             if not self.sft_cfg.ckpt_path:
                 logger.info("resume_from='latest' but ckpt_path is empty, starting from scratch")
                 return 0
-            latest_file = os.path.join(self.sft_cfg.ckpt_path, "latest_ckpt_global_step.txt")
+            latest_file = os.path.join(self.sft_cfg.ckpt_path, LATEST_CKPT_FILE)
             if not io.exists(latest_file):
                 logger.info("No latest checkpoint marker found, starting from scratch")
                 return 0
@@ -1567,6 +1569,9 @@ class SFTTrainer:
 
         if not io.exists(checkpoint_path):
             raise FileNotFoundError(f"Checkpoint path not found: {checkpoint_path}")
+
+        if resume_from == "latest":
+            cleanup_stale_checkpoints(self.sft_cfg.ckpt_path, ckpt_step)
 
         global_step = extract_step_from_path(checkpoint_path)
         if global_step == -1:
@@ -2291,14 +2296,14 @@ class SFTTrainer:
     def _mark_latest_checkpoint(self, step: int) -> None:
         """Point ``latest_ckpt_global_step.txt`` at a fully written checkpoint and prune older ones."""
         # Atomic tracking -- write this last after all saves succeed
-        latest_file = os.path.join(self.sft_cfg.ckpt_path, "latest_ckpt_global_step.txt")
+        latest_file = os.path.join(self.sft_cfg.ckpt_path, LATEST_CKPT_FILE)
         with io.open_file(latest_file, "w") as f:
             f.write(str(step))
         checkpoint_folder = os.path.join(self.sft_cfg.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
         logger.info(f"Checkpoint saved for step {step} to: {checkpoint_folder}")
 
         # Clean up old checkpoints after successful save
-        cleanup_old_checkpoints(self.sft_cfg.ckpt_path, self.sft_cfg.max_ckpts_to_keep)
+        cleanup_old_checkpoints(self.sft_cfg.ckpt_path, self.sft_cfg.max_ckpts_to_keep, latest_step=step)
 
     def save_hf_model(self):
         """Save policy weights in HuggingFace format.
