@@ -1,5 +1,6 @@
 """Tests for support-conditioned scoring."""
 
+import math
 import sys
 import threading
 import types
@@ -120,6 +121,57 @@ def test_support_scores_match_a_dense_reference_in_value_and_gradient():
     torch.testing.assert_close(logits.grad, reference_logits.grad)
 
 
+@pytest.mark.parametrize("with_entropy", [False, True])
+def test_support_scores_preserve_confident_gradients(with_entropy):
+    from skyrl.backends.skyrl_train.utils.numerics import log_softmax
+
+    logits = torch.tensor([[[0.0, -40.0, -40.0]]], requires_grad=True)
+    support, row_ids = _from_grid(torch.tensor([[[0, 1, 2]]], dtype=SAMPLE_SUPPORT_TORCH_DTYPE))
+    scores = sample_support_scores(
+        logits,
+        torch.tensor([[0]]),
+        support,
+        row_ids,
+        vocab_start_index=0,
+        vocab_end_index=3,
+        tp_group=None,
+        compute_entropy=with_entropy,
+        entropy_requires_grad=with_entropy,
+    )
+    loss = scores.logprobs.sum()
+    if with_entropy:
+        loss = loss + scores.entropy.sum()
+    loss.backward()
+    reference = logits.detach().double().requires_grad_(True)
+    log_p = log_softmax(reference)
+    expected = log_p[..., 0].sum()
+    if with_entropy:
+        expected = expected - (log_p.exp() * log_p).sum()
+    expected.backward()
+    torch.testing.assert_close(scores.logprobs.double(), log_p[..., 0], rtol=2e-6, atol=0)
+    torch.testing.assert_close(logits.grad.double(), reference.grad, rtol=2e-6, atol=0)
+
+
+@pytest.mark.parametrize("scale", [1e-3, 1.0])
+def test_flat_support_rows_keep_an_accurate_maximum_gradient(scale):
+    # On near-uniform supports the maximum is not dominant; its gradient must not be rebuilt by cancellation.
+    generator = torch.Generator().manual_seed(0)
+    num_rows, top_k = 8, 1000
+    logits = (scale * torch.randn(1, num_rows, 1024 + top_k, generator=generator)).requires_grad_(True)
+    grid = torch.stack([torch.randperm(1024 + top_k, generator=generator)[:top_k] for _ in range(num_rows)])
+    support, row_ids = _from_grid(grid[None].to(SAMPLE_SUPPORT_TORCH_DTYPE))
+    member_logits = logits.detach()[0].gather(-1, grid)
+    sampled = grid.gather(-1, ((member_logits.argmax(-1) + 1) % top_k)[:, None])
+    scores = sample_support_scores(
+        logits, sampled.T, support, row_ids, **DENSE_SCORER_KWARGS | {"vocab_end_index": 1024 + top_k}
+    )
+    scores.logprobs.sum().backward()
+    reference = logits.detach().double()[0].gather(-1, grid).requires_grad_(True)
+    reference.log_softmax(-1).gather(-1, ((member_logits.argmax(-1) + 1) % top_k)[:, None]).sum().backward()
+    actual = logits.grad[0].gather(-1, grid).double()
+    torch.testing.assert_close(actual, reference.grad, rtol=1e-5, atol=1e-9)
+
+
 def _reference_support_entropy(logits, support_ids):
     """Compute entropy over each row's recorded support."""
     outputs = []
@@ -225,6 +277,30 @@ def tensor_parallel(monkeypatch):
     return fake
 
 
+def _tensor_parallel_grad(fake, losses, inputs):
+    """Run each shard's backward concurrently, including its collectives."""
+    results = [None] * fake.world_size
+    errors = []
+
+    def run(rank):
+        fake.set_rank(rank)
+        try:
+            with torch.autograd.set_multithreading_enabled(False):
+                results[rank] = torch.autograd.grad(losses[rank], inputs[rank])
+        except BaseException as error:
+            errors.append(error)
+            fake._barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(fake.world_size)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+    return results
+
+
 def _tensor_parallel_scores(fake, logits, sampled_ids, support, row_ids, *, all_ranks=False, **entropy_kwargs):
     """Score the same rows on every vocabulary shard and return rank 0's result, or every rank's."""
     width = VOCAB // fake.world_size
@@ -271,6 +347,18 @@ TP_SUPPORT_IDS = torch.tensor(
 )
 
 
+def test_tensor_parallel_shards_agree_on_a_maximum_tied_across_shards(tensor_parallel):
+    # The excluded mass is 1 + 3e-8, which rounds differently per rank unless the decision is reduced exactly.
+    logits = torch.full((1, 1, VOCAB), -100.0)
+    logits[0, 0, 0] = logits[0, 0, 7] = 0.0
+    logits[0, 0, 1] = math.log(3e-8)
+    support, row_ids = _from_grid(torch.arange(VOCAB, dtype=SAMPLE_SUPPORT_TORCH_DTYPE).reshape(1, 1, VOCAB))
+    sharded = _tensor_parallel_scores(tensor_parallel, logits, torch.tensor([[0]]), support, row_ids, all_ranks=True)
+    expected = logits.double().log_softmax(-1)[..., 0]
+    for scores in sharded:
+        torch.testing.assert_close(scores.logprobs.double(), expected, rtol=1e-6, atol=0)
+
+
 def test_entropy_rides_the_existing_tensor_parallel_reduction(tensor_parallel):
     """Entropy widens the SUM payload without adding a collective."""
     logits = torch.randn(2, 3, VOCAB, dtype=torch.float64)
@@ -297,10 +385,11 @@ def test_entropy_rides_the_existing_tensor_parallel_reduction(tensor_parallel):
     with_entropy = list(tensor_parallel.calls)
 
     max_op, sum_op = torch.distributed.ReduceOp.MAX, torch.distributed.ReduceOp.SUM
-    assert len(with_entropy) == len(without_entropy) == 2 * TP_SIZE
+    assert len(with_entropy) == len(without_entropy) == 3 * TP_SIZE
     assert Counter(op for op, _ in with_entropy) == Counter(op for op, _ in without_entropy)
-    assert Counter(without_entropy) == Counter({(max_op, (rows,)): TP_SIZE, (sum_op, (2, rows)): TP_SIZE})
-    assert Counter(with_entropy) == Counter({(max_op, (rows,)): TP_SIZE, (sum_op, (3, rows)): TP_SIZE})
+    # tail, top, sampled score, sampled shift error (+ entropy).
+    assert Counter(without_entropy) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (4, rows)): TP_SIZE})
+    assert Counter(with_entropy) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (5, rows)): TP_SIZE})
 
 
 def test_tensor_parallel_shards_reduce_to_the_unsharded_entropy(tensor_parallel):
@@ -339,6 +428,42 @@ def test_support_scores_renormalize_over_the_support_not_the_vocabulary():
     expected = logits[0, 0, 3] - torch.logsumexp(logits[0, 0, [3, 7]], dim=0)
     torch.testing.assert_close(scores.logprobs[0, 0], expected)
     assert scores.logprobs[0, 0] > logits[0, 0].log_softmax(dim=-1)[3]
+
+
+def test_support_scores_keep_a_log_ratio_that_fp32_rounds_away():
+    """arXiv 2611.18511, issue 1: the sampled logit moves by far less than an fp32 ulp of z_a - max.
+
+    In fp32, h - 6 rounds to -6, so both rows would give one log-prob. The fp64 finish keeps h.
+    """
+    h = 2.0**-27
+    support = _from_grid(torch.tensor([[[0, 1, 2, -1]]], dtype=SAMPLE_SUPPORT_TORCH_DTYPE))
+
+    def score(logits):
+        logits = logits.reshape(1, 1, VOCAB).requires_grad_(True)
+        scores = sample_support_scores(
+            logits, torch.tensor([[1]]), *support, vocab_start_index=0, vocab_end_index=VOCAB, tp_group=None
+        )
+        return logits, scores.logprobs[0, 0]
+
+    reference = torch.full((VOCAB,), -30.0)
+    reference[:3] = torch.tensor([6.0, 0.0, -3.0])
+    policy = reference.clone()
+    policy[1] = h
+    _, base_log_prob = score(reference)
+    logits, log_prob = score(policy)
+    assert log_prob.dtype == torch.float64
+
+    members = [0, 1, 2]
+    exact = (policy.double()[1] - torch.logsumexp(policy.double()[members], 0)) - (
+        reference.double()[1] - torch.logsumexp(reference.double()[members], 0)
+    )
+    torch.testing.assert_close(log_prob - base_log_prob, exact, rtol=5e-3, atol=0)
+
+    # The value correction leaves the gradient on the fp32 path: d log p / d z = onehot - softmax(support).
+    log_prob.backward()
+    expected = -torch.softmax(policy.double()[members], 0)
+    expected[1] += 1
+    torch.testing.assert_close(logits.grad[0, 0, members].double(), expected, rtol=1e-6, atol=1e-7)
 
 
 def test_fused_projection_matches_explicit_logits_in_value_and_gradient():
@@ -924,7 +1049,7 @@ def test_the_ragged_reduction_is_sized_by_support_rows_not_model_positions(
     )
 
     max_op, sum_op = torch.distributed.ReduceOp.MAX, torch.distributed.ReduceOp.SUM
-    assert Counter(tensor_parallel.calls) == Counter({(max_op, (rows,)): TP_SIZE, (sum_op, (3, rows)): TP_SIZE})
+    assert Counter(tensor_parallel.calls) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (5, rows)): TP_SIZE})
 
 
 def _tensor_parallel_fused_csr(fake, hidden, weight, sampled_ids, support, row_ids):
@@ -989,8 +1114,14 @@ def test_a_vocabulary_shard_owning_no_member_still_reaches_the_backward_graph(
         torch.tensor([[0, 1]]),
     )
 
-    for scores, shard_hidden, shard_weight in outputs:
-        scores.logprobs.sum().backward()
+    gradients = _tensor_parallel_grad(
+        tensor_parallel,
+        [scores.logprobs.sum() for scores, _, _ in outputs],
+        [(hidden, weight) for _, hidden, weight in outputs],
+    )
+    for (_, shard_hidden, shard_weight), (hidden_grad, weight_grad) in zip(outputs, gradients):
+        shard_hidden.grad = hidden_grad
+        shard_weight.grad = weight_grad
         assert shard_hidden.grad is not None
         assert shard_weight.grad is not None
     _, empty_hidden, empty_weight = outputs[1]
@@ -1266,7 +1397,12 @@ def test_centering_shards_reduce_to_the_unsharded_term_and_gradient(tensor_paral
     for field in ("centering_term", "sampler_logprobs", "support_tv", "sampler_mass"):
         torch.testing.assert_close(getattr(sharded[0], field), getattr(unsharded, field))
     # Each rank's backward reaches only its own vocabulary shard; together they make the whole gradient.
-    (sharded_grad,) = torch.autograd.grad(sum(scores.centering_term.sum() for scores in sharded), logits)
+    gradients = _tensor_parallel_grad(
+        tensor_parallel,
+        [scores.centering_term.sum() for scores in sharded],
+        [(logits,)] * tensor_parallel.world_size,
+    )
+    sharded_grad = sum(grad for (grad,) in gradients)
     (unsharded_grad,) = torch.autograd.grad(unsharded.centering_term.sum(), logits)
     torch.testing.assert_close(sharded_grad, unsharded_grad)
 
