@@ -171,6 +171,7 @@ def test_dummy_rows_train_nothing_and_mask_their_routers():
         router_padding_mask=torch.zeros((1, 8), dtype=torch.bool),
         loss=LossTensors(
             advantages=torch.ones((1, 4)),
+            loss_scale=torch.full((1, 4), 0.25),
             old_action_log_probs=torch.ones((1, 4)),
             real_sample_mask=torch.ones(1, dtype=torch.bool),
             num_microbatches=3,
@@ -183,6 +184,7 @@ def test_dummy_rows_train_nothing_and_mask_their_routers():
     assert padded.position_ids[1:].tolist() == [list(range(8))] * 2
     assert padded.loss.real_sample_mask.tolist() == [True, False, False]
     assert not padded.loss.advantages[1:].any() and not padded.loss.old_action_log_probs[1:].any()
+    assert padded.loss.loss_scale[0].tolist() == [0.25] * 4 and not padded.loss.loss_scale[1:].any()
     assert padded.loss.num_microbatches == 3 and padded.num_actions == 4
     # The input is not changed.
     assert micro.batch_size == 1 and micro.loss.advantages.shape == (1, 4)
