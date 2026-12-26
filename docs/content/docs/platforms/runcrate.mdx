@@ -1,0 +1,274 @@
+---
+title: "Runcrate"
+---
+
+[Runcrate](https://www.runcrate.ai) is an AI cloud offering on-demand NVIDIA and AMD GPU virtual machines. You can launch multi-node Ray clusters for SkyRL training using the [runcrate-ray](https://github.com/runcrateai/runcrate-ray) Ray autoscaler provider, or run single-node training directly on a Runcrate GPU VM.
+
+## Multi-Node Training with `runcrate-ray`
+
+SkyRL requires **CUDA 13.0 (NVIDIA driver r580 or newer)** and recommends **Python 3.12** and **Ray 2.60.1** on existing Ray clusters (see [Installation](../getting-started/installation#running-on-an-existing-ray-cluster)). The configuration below provisions a multi-node NVIDIA GPU cluster on Runcrate with IP-scoped firewall rules, installs SkyRL's system dependencies (`build-essential` and `libnuma-dev`), and starts a Ray 2.60.1 cluster with the `uv` runtime environment hook enabled.
+
+### 1. Install `runcrate-ray` and configure credentials
+
+On your local machine, install `runcrate-ray` alongside Ray `2.60.1`:
+
+```bash
+pip install runcrate-ray "ray[default]==2.60.1"
+```
+
+Create an API key in the [Runcrate dashboard](https://www.runcrate.ai/dashboard/api-keys) and export it (or save it to `~/.runcrate/api_key` with permissions `0600`):
+
+```bash
+export RUNCRATE_API_KEY="rc_live_..."
+```
+
+### 2. Define a Ray cluster configuration
+
+Save the following cluster configuration as `skyrl-runcrate.yaml`. The example starts 2 nodes of 4x H100 GPUs (8 GPUs total) and can scale up to 4 nodes (16 GPUs). Adjust `gpu_type` (`H100`, `H200`, `B200`, `L40S`, `A100_80G`) and `gpu_count` (`1`, `2`, `4`, or `8`) for your workload.
+
+```yaml
+cluster_name: skyrl-runcrate
+
+max_workers: 3
+upscaling_speed: 1.0
+idle_timeout_minutes: 10
+
+provider:
+  type: external
+  module: runcrate_ray.RuncrateNodeProvider
+  # Optional: pin a region so head and worker GPUs stay co-located for NCCL collectives.
+  # region: us-east
+  manage_firewall: true
+  # Scope Ray control, vLLM HTTP inference server, Ray worker, and PyTorch/NCCL
+  # inter-node ports strictly to active cluster member IPs (avoiding Runcrate
+  # reserved ports 22, 7681, 10010, 10011, and 25443).
+  firewall_ports:
+    - [6379, 6385]
+    - [8000, 9999]
+    - [23000, 23999]
+    - [26000, 65535]
+
+auth:
+  ssh_user: root
+
+head_node_type: ray_head
+
+available_node_types:
+  ray_head:
+    resources: {}
+    node_config:
+      gpu_type: H100
+      gpu_count: 4
+  gpu_worker:
+    min_workers: 1
+    max_workers: 3
+    resources: {}
+    node_config:
+      gpu_type: H100
+      gpu_count: 4
+
+file_mounts: {}
+cluster_synced_files: []
+file_mounts_sync_continuously: false
+
+initialization_commands:
+  # Alias the public IP onto lo on 1:1 NAT VMs so Ray agents bind cleanly
+  # and local GCS clients avoid NAT hairpinning.
+  - >-
+    if [ -n "${RUNCRATE_NODE_IP:-}" ] && command -v ip >/dev/null 2>&1 && ! ip -o addr show | grep -Fq " ${RUNCRATE_NODE_IP}/"; then
+      ip addr replace "${RUNCRATE_NODE_IP}/32" dev lo ||
+      echo "WARNING: could not alias ${RUNCRATE_NODE_IP}/32 onto lo; falling back to local NIC IP" >&2;
+    fi
+
+setup_commands:
+  # Install SkyRL system dependencies, uv, and a pinned Python 3.12 + Ray 2.60.1 venv.
+  - >-
+    set -euo pipefail;
+    export DEBIAN_FRONTEND=noninteractive;
+    ok=0; for _ in 1 2 3 4 5 6; do apt-get -o DPkg::Lock::Timeout=120 update -qq && { ok=1; break; }; sleep 5; done;
+    [ "$ok" = 1 ];
+    apt-get -o DPkg::Lock::Timeout=120 install -y -qq build-essential libnuma-dev git curl;
+    if ! command -v uv >/dev/null 2>&1 && [ ! -x /root/.local/bin/uv ]; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi;
+    export PATH="/root/.local/bin:$PATH";
+    [ -x /opt/runcrate-ray-venv/bin/python ] || uv venv --python 3.12.11 --python-preference only-managed /opt/runcrate-ray-venv;
+    uv pip install --python /opt/runcrate-ray-venv/bin/python -q "ray[default]==2.60.1" runcrate-ray;
+    ln -sf /opt/runcrate-ray-venv/bin/ray /usr/local/bin/ray;
+    ln -sf /opt/runcrate-ray-venv/bin/python /usr/local/bin/python;
+    printf 'export PATH="/opt/runcrate-ray-venv/bin:/root/.local/bin:$PATH"\nexport RAY_RUNTIME_ENV_HOOK=ray._private.runtime_env.uv_runtime_env_hook.hook\nexport UV_PYTHON=3.12.11\nexport UV_PYTHON_PREFERENCE=only-managed\n' > /etc/profile.d/runcrate-ray-venv.sh
+
+head_setup_commands: []
+worker_setup_commands: []
+
+head_start_ray_commands:
+  - /opt/runcrate-ray-venv/bin/ray stop
+  - >-
+    export PATH="/opt/runcrate-ray-venv/bin:/root/.local/bin:$PATH";
+    export RAY_RUNTIME_ENV_HOOK=ray._private.runtime_env.uv_runtime_env_hook.hook;
+    export UV_PYTHON=3.12.11;
+    export UV_PYTHON_PREFERENCE=only-managed;
+    NODE_IP="$(hostname -I | awk '{print $1}')";
+    if [ -n "${RUNCRATE_NODE_IP:-}" ] && command -v ip >/dev/null 2>&1 && ip -o addr show | grep -Fq " ${RUNCRATE_NODE_IP}/"; then
+      NODE_IP="$RUNCRATE_NODE_IP";
+    fi;
+    ulimit -n 65536;
+    /opt/runcrate-ray-venv/bin/ray start --head
+    --node-ip-address="$NODE_IP"
+    --port=6379
+    --node-manager-port=6380
+    --object-manager-port=6381
+    --dashboard-agent-grpc-port=6382
+    --runtime-env-agent-port=6383
+    --metrics-export-port=6384
+    --dashboard-agent-listen-port=6385
+    --min-worker-port=23000
+    --max-worker-port=23999
+    --dashboard-host=127.0.0.1
+    --dashboard-port=8265
+    --autoscaling-config=~/ray_bootstrap_config.yaml
+
+worker_start_ray_commands:
+  - /opt/runcrate-ray-venv/bin/ray stop
+  - >-
+    export PATH="/opt/runcrate-ray-venv/bin:/root/.local/bin:$PATH";
+    export RAY_RUNTIME_ENV_HOOK=ray._private.runtime_env.uv_runtime_env_hook.hook;
+    export UV_PYTHON=3.12.11;
+    export UV_PYTHON_PREFERENCE=only-managed;
+    for _ in $(seq 1 60); do
+      timeout 2 bash -c 'exec 3<>/dev/tcp/"$1"/6379' _ "$RAY_HEAD_IP" 2>/dev/null && break;
+      sleep 1;
+    done;
+    NODE_IP="$(hostname -I | awk '{print $1}')";
+    if [ -n "${RUNCRATE_NODE_IP:-}" ] && command -v ip >/dev/null 2>&1 && ip -o addr show | grep -Fq " ${RUNCRATE_NODE_IP}/"; then
+      NODE_IP="$RUNCRATE_NODE_IP";
+    fi;
+    ulimit -n 65536;
+    /opt/runcrate-ray-venv/bin/ray start
+    --address="$RAY_HEAD_IP:6379"
+    --node-ip-address="$NODE_IP"
+    --node-manager-port=6380
+    --object-manager-port=6381
+    --dashboard-agent-grpc-port=6382
+    --runtime-env-agent-port=6383
+    --metrics-export-port=6384
+    --dashboard-agent-listen-port=6385
+    --min-worker-port=23000
+    --max-worker-port=23999
+```
+
+<Callout type="info">
+`runcrate-ray` defaults to direct-IP VMs (`allow_port_mapped: false`) and scopes the Runcrate firewall rules for Ray control (`6379-6385`), vLLM HTTP server (`8000-9999`), Ray worker (`23000-23999`), and PyTorch/NCCL (`26000-65535`) ports strictly to active cluster member IPs. Set `max_hourly_rate` under `provider` or `node_config` to cap hourly spend per VM.
+</Callout>
+
+### 3. Launch the cluster and verify Ray status
+
+```bash
+ray up -y skyrl-runcrate.yaml
+ray exec skyrl-runcrate.yaml 'ray status'
+```
+
+Confirm that all expected GPUs across the head and worker nodes appear in `ray status` before launching training.
+
+### 4. Run SkyRL training on the head node
+
+Attach to the head node:
+
+```bash
+ray attach skyrl-runcrate.yaml
+```
+
+Clone SkyRL, prepare the GSM8K dataset, and launch multi-node GRPO training across the 2 nodes (8 GPUs total):
+
+```bash
+source /etc/profile.d/runcrate-ray-venv.sh
+
+git clone https://github.com/skyrl-project/SkyRL.git
+cd SkyRL
+
+# Prepare GSM8K dataset on the head node and replicate it to every Ray node
+# (SkyRL schedules skyrl_entrypoint on any cluster node, and Runcrate VMs use local disk).
+uv run --isolated examples/train/gsm8k/gsm8k_dataset.py --output_dir "$HOME/data/gsm8k"
+python - <<'PY'
+import os, pathlib, ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+ray.init(address="auto")
+data_dir = pathlib.Path.home() / "data" / "gsm8k"
+files = {p.name: p.read_bytes() for p in data_dir.glob("*.parquet")}
+
+@ray.remote(num_cpus=0)
+def write_dataset(payload: dict[str, bytes]) -> str:
+    target = pathlib.Path.home() / "data" / "gsm8k"
+    target.mkdir(parents=True, exist_ok=True)
+    for name, content in payload.items():
+        (target / name).write_bytes(content)
+    return os.uname().nodename
+
+refs = [
+    write_dataset.options(
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=n["NodeID"], soft=False)
+    ).remote(files)
+    for n in ray.nodes()
+    if n.get("Alive")
+]
+print("Synced GSM8K dataset to nodes:", ray.get(refs))
+PY
+
+# Optional: set WANDB_API_KEY and change trainer.logger=wandb to log to Weights & Biases
+export RAY_ADDRESS=auto
+uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_base \
+  data.train_data="['$HOME/data/gsm8k/train.parquet']" \
+  data.val_data="['$HOME/data/gsm8k/validation.parquet']" \
+  trainer.algorithm.advantage_estimator="grpo" \
+  trainer.policy.model.path="Qwen/Qwen2.5-1.5B-Instruct" \
+  trainer.placement.colocate_all=true \
+  trainer.strategy=fsdp \
+  trainer.placement.policy_num_nodes=2 \
+  trainer.placement.ref_num_nodes=2 \
+  trainer.placement.policy_num_gpus_per_node=4 \
+  trainer.placement.ref_num_gpus_per_node=4 \
+  generator.inference_engine.num_engines=8 \
+  generator.inference_engine.tensor_parallel_size=1 \
+  trainer.epochs=20 \
+  trainer.eval_batch_size=1024 \
+  trainer.eval_before_train=true \
+  trainer.eval_interval=5 \
+  trainer.update_epochs_per_batch=1 \
+  trainer.train_batch_size=1024 \
+  trainer.policy_mini_batch_size=256 \
+  trainer.micro_forward_batch_size_per_gpu=32 \
+  trainer.micro_train_batch_size_per_gpu=32 \
+  trainer.ckpt_interval=10 \
+  trainer.max_prompt_length=512 \
+  generator.sampling_params.max_generate_length=1024 \
+  trainer.policy.optimizer_config.lr=1.0e-6 \
+  trainer.algorithm.use_kl_loss=true \
+  generator.inference_engine.backend=vllm \
+  generator.inference_engine.run_engines_locally=true \
+  generator.inference_engine.weight_sync_backend=nccl \
+  generator.batched=true \
+  environment.env_class=gsm8k \
+  generator.n_samples_per_prompt=5 \
+  generator.inference_engine.gpu_memory_utilization=0.8 \
+  trainer.logger=console \
+  trainer.project_name="gsm8k" \
+  trainer.run_name="gsm8k_runcrate" \
+  trainer.resume_mode=null \
+  trainer.log_path="/tmp/skyrl-logs" \
+  trainer.ckpt_path="$HOME/ckpts/gsm8k_1.5B_ckpt"
+```
+
+When `trainer.placement.colocate_all=true`, keep `policy_num_nodes * policy_num_gpus_per_node` equal to `num_engines * tensor_parallel_size * pipeline_parallel_size * data_parallel_size`.
+
+Because Runcrate VMs do not share a POSIX filesystem across nodes, multi-node runs should either replicate dataset files onto every node (as shown above) or read/write datasets and FSDP checkpoints via cloud object storage (`s3://...` or `gs://...` with `--extra aws` or `--extra gcp`). Local `trainer.ckpt_path` shards are split across individual node disks and discarded on `ray down`; set `trainer.ckpt_interval=-1` if you do not need checkpoints during a smoke run. For larger runs or different backends (`megatron`), see the [Quick Start](../getting-started/quickstart) and [Training Backends](../examples/training_backends) guides.
+
+### 5. Tear down the cluster
+
+From your local machine, terminate all instances and remove the cluster-scoped firewall rules:
+
+```bash
+ray down -y skyrl-runcrate.yaml
+```
+
+## Single-Node Training with Docker
+
+For single-node runs on a Runcrate GPU VM (CUDA 13.0 / NVIDIA driver r580+ required), launch a VM with Docker and follow the [Docker installation guide](../getting-started/installation#docker-recommended) using `novaskyai/skyrl-train-ray-2.60.1-py3.12-cu13.0` (FSDP) or `novaskyai/skyrl-train-ray-2.60.1-py3.12-cu13.0-megatron` (Megatron).
