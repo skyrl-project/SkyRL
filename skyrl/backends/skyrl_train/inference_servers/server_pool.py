@@ -2,7 +2,7 @@
 Generic server actor pool.
 """
 
-from typing import Any, List, Union
+from typing import Any, List, Optional, Union
 
 import ray
 from loguru import logger
@@ -68,10 +68,21 @@ class ServerActorPool:
         """Get the list of actor handles."""
         return self._actors
 
-    def shutdown(self) -> None:
-        """Shutdown all actors and kill them to release GPU memory."""
+    def shutdown(self, timeout_s: Optional[float] = None) -> None:
+        """Shutdown all actors and kill them to release GPU memory.
+
+        Every actor is killed, including ones that are dead or did not finish
+        shutting down within ``timeout_s`` (``None`` waits indefinitely).
+        """
         shutdown_refs = [actor.shutdown.remote() for actor in self._actors]
-        ray.get(shutdown_refs)
+        ready, not_ready = ray.wait(shutdown_refs, num_returns=len(shutdown_refs), timeout=timeout_s)
+        for ref in ready:
+            try:
+                ray.get(ref)
+            except Exception as e:
+                logger.info(f"Server actor shutdown raised: {e}")
+        if not_ready:
+            logger.warning(f"{len(not_ready)} server actor(s) did not shut down within {timeout_s}s; killing them")
         for actor in self._actors:
             try:
                 ray.kill(actor)
