@@ -49,7 +49,10 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     get_kl_controller,
 )
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
-from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
+from skyrl.backends.skyrl_train.utils.torch_utils import (
+    count_bit_mismatches,
+    masked_mean,
+)
 from skyrl.backends.skyrl_train.workers.worker import PPORayActorGroup
 from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
 from skyrl.backends.skyrl_train.workers.worker_utils import reduce_metrics
@@ -1372,6 +1375,7 @@ class RayPPOTrainer:
         Safe only when the loss optimizes against rollout logprobs and nothing else reads the
         old logprobs: rollout logprobs are present (these losses fall back to old logprobs
         without them), the KL reward penalty is off, and off-policy correction is disabled.
+        An explicit `check_logprobs_mismatch=true` also reads them, for the comparison.
 
         `cispo` is anchor-dependent: with `cispo.cispo_anchor="rollout"` it optimizes against the
         rollout logprobs (like `rollout_is`) and never reads the old logprobs, so the forward can
@@ -1391,6 +1395,7 @@ class RayPPOTrainer:
             and training_input.get("rollout_logprobs", None) is not None
             and not algorithm.use_kl_in_reward
             and not off_policy_correction_enabled(algorithm.off_policy_correction)
+            and algorithm.check_logprobs_mismatch is not True
         )
 
     @torch.no_grad()
@@ -1455,8 +1460,16 @@ class RayPPOTrainer:
 
         # Policy forward. Skipped for losses that optimize against rollout logprobs (see
         # `_skip_policy_forward`), where the resulting logprobs are never read.
+        # With `check_logprobs_mismatch=false`, the rollout logprobs are the old logprobs, so the policy forward is
+        # skipped too.
+        from_rollout = (
+            self.cfg.trainer.algorithm.check_logprobs_mismatch is False
+            and training_input.get("rollout_logprobs", None) is not None
+        )
         if self._skip_policy_forward(training_input):
             action_log_probs = None
+        elif from_rollout:
+            action_log_probs = training_input["rollout_logprobs"].clone()
         else:
             action_log_probs = self._execute_forward_pass(
                 "policy",
@@ -1478,13 +1491,17 @@ class RayPPOTrainer:
         training_input["action_log_probs"] = action_log_probs
         training_input["values"] = values
 
-        if training_input.get("rollout_logprobs", None) is not None and action_log_probs is not None:
+        if (
+            training_input.get("rollout_logprobs", None) is not None
+            and action_log_probs is not None
+            and not from_rollout
+        ):
             # Abs diff between rollout and forward-pass logprobs, over response tokens. When the
             # forward pass is skipped, the worker's `minibatch_rollout_logprobs_abs_diff_*` is used.
-            logprobs_diff = (
-                training_input["rollout_logprobs"][training_input["loss_mask"] > 0]
-                - action_log_probs[training_input["loss_mask"] > 0]
-            ).abs()
+            trained = training_input["loss_mask"] > 0
+            rollout_lp = training_input["rollout_logprobs"][trained].float()
+            train_lp = action_log_probs[trained].float()
+            logprobs_diff = (rollout_lp - train_lp).abs()
 
             # Guard: a batch with no trainable response tokens (loss_mask all zero, e.g. every
             # response dropped by overlong filtering) leaves logprobs_diff empty, and .max()/.min()
@@ -1500,6 +1517,9 @@ class RayPPOTrainer:
                         "policy/rollout_train_logprobs_abs_diff_min": logprobs_diff_min,
                         "policy/rollout_train_logprobs_abs_diff_mean": logprobs_diff_mean,
                         "policy/rollout_train_logprobs_abs_diff_std": logprobs_diff_std,
+                        # Trained tokens whose FP32 logprob differs from the rollout's in any bit.
+                        "policy/rollout_train_logprobs_bit_mismatches": count_bit_mismatches(rollout_lp, train_lp),
+                        "policy/rollout_train_logprobs_num_tokens": rollout_lp.numel(),
                     }
                 )
         return training_input

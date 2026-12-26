@@ -1389,7 +1389,12 @@ class PolicyWorkerBase(Worker):
             if self.cfg.algorithm.use_kl_loss:
                 status["policy_kl"] = kl_loss.item()
             status.update(
-                compute_minibatch_rollout_logprob_diff_metrics(action_log_probs, rollout_action_logprobs, loss_mask)
+                compute_minibatch_rollout_logprob_diff_metrics(
+                    action_log_probs,
+                    # No rollout-vs-train comparison when the rollout logprobs are taken as exact.
+                    None if self.cfg.algorithm.check_logprobs_mismatch is False else rollout_action_logprobs,
+                    loss_mask,
+                )
             )
 
         return status
