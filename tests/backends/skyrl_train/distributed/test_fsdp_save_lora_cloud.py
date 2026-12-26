@@ -3,29 +3,15 @@
 import json
 import os
 import shutil
-from dataclasses import dataclass
-from enum import Enum
 from types import SimpleNamespace
 
 import pytest
 import torch
+from peft import LoraConfig, TaskType
 from safetensors.torch import load_file
 
 from skyrl.backends.skyrl_train.distributed import fsdp_strategy, fsdp_utils
 from skyrl.backends.skyrl_train.utils.io import io as skyrl_io
-
-
-class _FakeEnum(Enum):
-    LORA = "LORA"
-    CAUSAL_LM = "CAUSAL_LM"
-
-
-@dataclass
-class _FakePeftConfig:
-    task_type: _FakeEnum = _FakeEnum.CAUSAL_LM
-    peft_type: _FakeEnum = _FakeEnum.LORA
-    target_modules: tuple = ("q_proj", "v_proj")
-    r: int = 8
 
 
 def _make_strategy(is_rank_0: bool = True):
@@ -36,7 +22,10 @@ def _make_strategy(is_rank_0: bool = True):
 
 
 def _make_model():
-    return SimpleNamespace(peft_config={"default": _FakePeftConfig()})
+    config = LoraConfig(
+        task_type=TaskType.CAUSAL_LM, r=8, target_modules=["q_proj", "v_proj"]
+    )
+    return SimpleNamespace(peft_config={"default": config})
 
 
 @pytest.mark.parametrize(
@@ -78,7 +67,7 @@ def test_save_lora_adapters_cloud_local_work_dir(monkeypatch, tmp_path, ckpt_dir
     config = json.loads((mirror_dir / "adapter_config.json").read_text("utf-8"))
     assert config["peft_type"] == "LORA"
     assert config["task_type"] == "CAUSAL_LM"
-    assert config["target_modules"] == ["q_proj", "v_proj"]
+    assert sorted(config["target_modules"]) == ["q_proj", "v_proj"]
 
 
 def test_save_lora_adapters_writes_directly_for_local_path(monkeypatch, tmp_path):
