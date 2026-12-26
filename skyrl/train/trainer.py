@@ -1413,7 +1413,7 @@ class RayPPOTrainer:
             - `["action_log_probs"]`: Float[torch.Tensor, "batch_size response_len"]
             - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
         """
-        fwd_keys = ["sequences", "attention_mask"]
+        fwd_keys = ["sequences", "attention_mask", "response_mask"]
         if (
             self.cfg.trainer.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
             and self.cfg.trainer.fused_lm_head_block_sparse_forward_only
