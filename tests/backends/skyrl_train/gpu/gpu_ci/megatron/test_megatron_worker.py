@@ -12,18 +12,28 @@ from skyrl.backends.skyrl_train.distributed.dispatch import (
     WorkerOutput,
     loss_fn_outputs_to_tensor,
 )
-from skyrl.backends.skyrl_train.inference_engines.utils import (
+from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     get_sampling_params_for_backend,
 )
 from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
+from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossType
 from skyrl.backends.skyrl_train.utils.torch_utils import logprobs_from_logits
-from skyrl.env_vars import _SKYRL_USE_NEW_INFERENCE
+from skyrl.backends.skyrl_train.weight_sync.sources import is_megatron_mtp_param
 from skyrl.train.config import (
-    MegatronTorchProfilerConfig,
     SkyRLLoraConfig,
     SkyRLTrainConfig,
+    TorchProfilerConfig,
 )
-from skyrl.train.utils.utils import print_mem, validate_cfg
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
+from skyrl.train.utils.utils import (
+    print_mem,
+    validate_cfg,
+)
+from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_mtp_weight_sync import (
+    MtpExportPolicyWorker,
+    MtpFingerprintWorker,
+    _assert_draft_matches_megatron_export,
+)
 from tests.backends.skyrl_train.gpu.utils import (
     InferenceEngineState,
     Timer,
@@ -39,6 +49,8 @@ MODEL_NAME = "Qwen/Qwen3-0.6B"
 # this might be a model specific mbridge issue - see if this persists when we transition to Megatron-Bridge
 # MOE_MODEL_NAME = "Qwen/Qwen1.5-MoE-A2.7B"
 MOE_MODEL_NAME = "Qwen/Qwen3-30B-A3B"
+# Dense: sharded_rdt cannot bake the GatedDeltaNet layers of Qwen3.5, the MTP tests' other model.
+MTP_MODEL_NAME = "XiaomiMiMo/MiMo-7B-RL"
 
 
 def get_test_actor_config(model_name=MODEL_NAME) -> SkyRLTrainConfig:
@@ -117,28 +129,95 @@ def get_test_training_batch(batch_size=4) -> TrainingInputBatch:
     return data
 
 
+class _MtpPolicyWorker(MtpExportPolicyWorker):
+    def skyrl_move_mtp_head(self) -> int:
+        """Move the MTP head off the checkpoint the engines booted from, so only a synced drafter matches it."""
+        params = [p for chunk in self.actor_module for n, p in chunk.named_parameters() if is_megatron_mtp_param(n)]
+        for param in params:
+            param.data.add_(1)
+        return len(params)
+
+    def skyrl_holds_mtp_head(self) -> bool:
+        return any("mtp" in name for name in self._weight_sync_engine.source.held_names() or [])
+
+
 @pytest.mark.parametrize(
-    ("colocate_all", "inference_tp", "megatron_tp", "megatron_pp", "megatron_ep", "megatron_etp", "lora"),
+    (
+        "weight_sync_backend",
+        "colocate_all",
+        "inference_tp",
+        "megatron_tp",
+        "megatron_pp",
+        "megatron_ep",
+        "megatron_etp",
+        "lora",
+        "num_engines",
+        "mtp",
+    ),
     [
-        pytest.param(True, 4, 2, 2, 1, None, False, id="colocate_all"),
-        pytest.param(False, 2, 2, 1, 1, None, False, id="non_colocated"),
-        pytest.param(True, 4, 2, 2, 1, None, True, id="colocate_all_lora"),
+        pytest.param("nccl", True, 4, 2, 2, 1, None, False, 1, False, id="nccl_colocate_all"),
+        pytest.param("nccl", False, 2, 2, 1, 1, None, False, 1, False, id="nccl_non_colocated"),
+        pytest.param("nccl", True, 4, 2, 2, 1, None, True, 1, False, id="nccl_colocate_all_lora"),
+        # sharded_rdt (NIXL pull): non-colocated only. All variants fit 4 GPUs --
+        # policy world = megatron_tp*megatron_pp, engines = inference_tp*num_engines.
+        #
+        #   TP2/TP2:  2 policy + 1 engine x TP2  = 4. Trainer TP gather feeding an
+        #             inference-TP-sharded consumer plan. The model is dense and
+        #             pp == 1, so this covers the plain whole-model weight source.
+        #   TP1/PP2:  2 policy + 2 engines x TP1 = 4. Covers trainer PP>1, so the
+        #             stacked source's PP-local serving engages (each stage declares
+        #             only its own layers via held_names), AND num_engines>1, so the
+        #             consumer ids are offset per deployment by replica_rank -- the
+        #             M:N path that deadlocked before that fix.
+        #   + MTP:    TP1/PP2 with trainer.mtp and vLLM drafting with MTP: the head sits on the
+        #             last stage, whose PP-local walk syncs it into each engine's drafter.
+        pytest.param("sharded_rdt", False, 2, 2, 1, 1, None, False, 1, False, id="sharded_rdt_infer_tp2_trainer_tp2"),
+        pytest.param(
+            "sharded_rdt", False, 1, 1, 2, 1, None, False, 2, False, id="sharded_rdt_infer_tp1_trainer_pp2_2engines"
+        ),
+        # H100 only: on a 22 GiB L4, the 14.6 GiB MiMo-7B leaves too little memory for vLLM 0.35's KV cache plus the
+        # 1.16 GiB the engine allocates to apply the synced weights.
+        pytest.param(
+            "sharded_rdt",
+            False,
+            1,
+            1,
+            2,
+            1,
+            None,
+            False,
+            2,
+            True,
+            id="sharded_rdt_mtp_trainer_pp2_2engines",
+            marks=pytest.mark.h100,
+        ),
     ],
 )
 @pytest.mark.asyncio
 @pytest.mark.megatron
 async def test_megatron_policy_weight_sync(
-    ray_init_fixture, colocate_all, inference_tp, megatron_tp, megatron_pp, megatron_ep, megatron_etp, lora
+    ray_init_fixture,
+    weight_sync_backend,
+    colocate_all,
+    inference_tp,
+    megatron_tp,
+    megatron_pp,
+    megatron_ep,
+    megatron_etp,
+    lora,
+    num_engines,
+    mtp,
 ):
     """
     Test that we can sync weights between policy and inference for megatron then run inference
     """
+    model = MTP_MODEL_NAME if mtp else MODEL_NAME
     try:
-        cfg = get_test_actor_config(model_name=MODEL_NAME)
+        cfg = get_test_actor_config(model_name=model)
         if lora:
             cfg.trainer.policy.model.lora = SkyRLLoraConfig(rank=16, alpha=16)
         cfg.trainer.placement.colocate_all = colocate_all
-        cfg.generator.inference_engine.weight_sync_backend = "nccl"
+        cfg.generator.inference_engine.weight_sync_backend = weight_sync_backend
         cfg.trainer.strategy = "megatron"
         cfg.generator.inference_engine.backend = "vllm"
         cfg.generator.inference_engine.tensor_parallel_size = inference_tp
@@ -148,13 +227,25 @@ async def test_megatron_policy_weight_sync(
         cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = megatron_pp
         cfg.trainer.policy.megatron_config.expert_model_parallel_size = megatron_ep
         cfg.trainer.policy.megatron_config.expert_tensor_parallel_size = megatron_etp
+        if mtp:
+            cfg.trainer.mtp.enabled = True
+            cfg.trainer.policy.megatron_config.mtp_num_layers = None  # zeroed by the first validate_cfg
+            cfg.trainer.policy.inference_only_init = True  # no optimizer, so the 7B fits the CI GPUs
+            cfg.generator.inference_engine.engine_init_kwargs = {
+                "max_model_len": 2048,
+                "worker_extension_cls": f"{MtpFingerprintWorker.__module__}.MtpFingerprintWorker",
+            }
+            placement = cfg.trainer.placement  # the policy world, for validate_cfg
+            placement.policy_num_gpus_per_node = placement.ref_num_gpus_per_node = megatron_tp * megatron_pp
+            validate_cfg(cfg)  # sets the engines' MTP speculative_config
 
         # If colocate is True, this will load the engine, sleep, and wake up the engine
         async with InferenceEngineState.create(
             cfg=cfg,
-            model=MODEL_NAME,
+            model=model,
             use_local=True,
             backend="vllm",
+            num_inference_engines=num_engines,
             sleep_level=2,  # since we explicitly sync weights
         ) as engines:
             client, pg = engines.client, engines.pg
@@ -164,9 +255,14 @@ async def test_megatron_policy_weight_sync(
                 "policy",
                 shared_pg=pg,
                 colocate_all=cfg.trainer.placement.colocate_all,
-                num_gpus_per_node=cfg.generator.inference_engine.tensor_parallel_size,
+                # The policy world is what the megatron geometry needs, which is not
+                # necessarily inference_tp (e.g. inference TP1 + trainer PP2).
+                num_gpus_per_node=megatron_tp * megatron_pp,
                 cfg=cfg,
+                worker_cls=ray.remote(num_gpus=1)(_MtpPolicyWorker) if mtp else None,
             )
+            if mtp:
+                assert sum(ray.get(policy.async_run_ray_method("pass_through", "skyrl_move_mtp_head"))) > 0
             ray.get(
                 policy.async_run_ray_method(
                     "pass_through", "init_weight_sync_state", client, cfg.generator.inference_engine
@@ -183,16 +279,19 @@ async def test_megatron_policy_weight_sync(
                         "pass_through", "broadcast_to_inference_engines", client, cfg.generator.inference_engine
                     )
                 )
+            if mtp:
+                # The sync ran the PP-local walk (no whole-model fallback), with the head on the last stage; and
+                # every drafter tensor in every engine matches the trainer's export, in the engine's dtype.
+                assert ray.get(policy.async_run_ray_method("pass_through", "skyrl_holds_mtp_head")) == [False, True]
+                await _assert_draft_matches_megatron_export(client, policy)
 
             policy.offload_to_cpu()
             await client.wake_up(tags=["kv_cache"])
             sampling_params = get_sampling_params_for_backend(
                 cfg.generator.inference_engine.backend, cfg.generator.sampling_params
             )
-            tokenizer = (
-                AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True) if _SKYRL_USE_NEW_INFERENCE else None
-            )
-            outputs = await run_inference(client, get_test_prompts(MODEL_NAME), sampling_params, tokenizer=tokenizer)
+            tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+            outputs = await run_inference(client, get_test_prompts(model), sampling_params, tokenizer=tokenizer)
 
             print(f"Example output: {outputs['responses'][0]}, {outputs['stop_reasons'][0]}")
     finally:
@@ -471,19 +570,23 @@ async def test_megatron_lora_forward(ray_init_fixture, tp, pp, cp, ep, etp, gpus
         "gpus_per_node",
         "remove_microbatch_padding",
         "use_entropy_loss",
+        "fused_lm_head_backend",
         "lora",
         "cp_comm_type",
     ),
     [
-        ("policy", 2, 2, 1, 1, 1, 4, True, False, False, None),
-        ("policy", 2, 2, 1, 1, 1, 4, True, True, False, None),
-        ("policy", 2, 2, 1, 1, 1, 4, True, False, True, None),
-        ("policy", 2, 2, 1, 1, 1, 4, False, False, False, None),
-        ("policy", 2, 1, 2, 1, 1, 4, True, False, False, None),
-        ("policy", 2, 1, 2, 1, 1, 4, True, True, False, None),
-        ("policy", 2, 1, 2, 1, 1, 4, True, False, False, "a2a"),
-        ("policy", 4, 1, 1, 4, 1, 4, True, False, False, None),
-        ("policy", 4, 1, 1, 4, 1, 4, True, False, True, None),
+        ("policy", 2, 2, 1, 1, 1, 4, True, False, None, False, None),
+        ("policy", 2, 2, 1, 1, 1, 4, True, True, None, False, None),
+        ("policy", 2, 2, 1, 1, 1, 4, True, False, None, True, None),
+        ("policy", 2, 2, 1, 1, 1, 4, False, False, None, False, None),
+        ("policy", 2, 1, 2, 1, 1, 4, True, False, None, False, None),
+        ("policy", 2, 1, 2, 1, 1, 4, True, True, None, False, None),
+        ("policy", 2, 1, 2, 1, 1, 4, True, True, "torch", False, None),
+        ("policy", 2, 1, 2, 1, 1, 4, True, True, "triton", False, None),
+        ("policy", 2, 1, 2, 1, 1, 4, True, True, FusedLmHeadBackend.TRITON_BLOCK_SPARSE, False, None),
+        ("policy", 2, 1, 2, 1, 1, 4, True, False, None, False, "a2a"),
+        ("policy", 4, 1, 1, 4, 1, 4, True, False, None, False, None),
+        ("policy", 4, 1, 1, 4, 1, 4, True, False, None, True, None),
     ],
     ids=[
         "tp2_pp2_policy_seq_packing",
@@ -492,6 +595,9 @@ async def test_megatron_lora_forward(ray_init_fixture, tp, pp, cp, ep, etp, gpus
         "tp2_pp2_policy_unpacked",
         "tp2_cp2_policy_seq_packing_no_entropy_loss",
         "tp2_cp2_policy_seq_packing_with_entropy_loss",
+        "tp2_cp2_policy_seq_packing_fused_torch_entropy_loss",
+        "tp2_cp2_policy_seq_packing_fused_triton_entropy_loss",
+        "tp2_cp2_policy_seq_packing_fused_triton_block_sparse_entropy_loss",
         "tp2_cp2_policy_seq_packing_no_entropy_loss_a2a",
         "tp4_pp1_cp1_ep4_etp1_policy_seq_packing",
         "tp4_pp1_cp1_ep4_etp1_policy_seq_packing_lora",
@@ -509,6 +615,7 @@ async def test_megatron_train(
     gpus_per_node,
     remove_microbatch_padding,
     use_entropy_loss,
+    fused_lm_head_backend,
     lora,
     cp_comm_type,
 ):
@@ -533,6 +640,12 @@ async def test_megatron_train(
     if use_entropy_loss:
         cfg.trainer.algorithm.use_entropy_loss = True
         cfg.trainer.algorithm.entropy_loss_coef = 0.01
+    if fused_lm_head_backend is not None:
+        cfg.trainer.fused_lm_head_logprob = True
+        cfg.trainer.fused_lm_head_logprob_backend = fused_lm_head_backend
+        if fused_lm_head_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE:
+            cfg.trainer.algorithm.policy_loss_type = PolicyLossType.ROLLOUT_IS
+            batch["action_log_probs"] = None
     if lora:
         cfg.trainer.policy.model.lora = SkyRLLoraConfig(rank=16, alpha=16)
 
@@ -687,7 +800,7 @@ async def test_megatron_dp(ray_init_fixture, worker_type, tp, pp, gpus_per_node)
     cfg.trainer.micro_train_batch_size_per_gpu = 4
 
     # set torch profiler config
-    cfg.trainer.policy.megatron_config.torch_profiler_config = MegatronTorchProfilerConfig(
+    cfg.trainer.policy.torch_profiler_config = TorchProfilerConfig(
         enable=False, ranks=[0], save_path=f"/home/ray/megatron_prof/tp{tp}_pp{pp}/"
     )
 
@@ -729,7 +842,7 @@ async def test_megatron_dp(ray_init_fixture, worker_type, tp, pp, gpus_per_node)
     cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 1
 
     # set torch profiler config
-    cfg.trainer.policy.megatron_config.torch_profiler_config = MegatronTorchProfilerConfig(
+    cfg.trainer.policy.torch_profiler_config = TorchProfilerConfig(
         enable=False, ranks=[0], save_path="/home/ray/megatron_prof/dp4/"
     )
 
@@ -976,5 +1089,8 @@ async def test_megatron_offload_memory_and_correctness(ray_init_fixture, worker_
         result_backload = results_backload[i]
         for k, v in result.metrics.items():
             assert k in result_backload.metrics
+            # The first optim_step initializes optimizer state, so the second forward_backward has a higher peak.
+            if k in {"peak_mem_allocated_gb_max", "peak_mem_reserved_gb_max"}:
+                continue
             assert v == result_backload.metrics[k], f"Metrics mismatch for {k}: {v} != {result_backload.metrics[k]}"
         assert result.loss_fn_outputs == result_backload.loss_fn_outputs, "loss_fn_outputs mismatch after backload"

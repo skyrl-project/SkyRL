@@ -2,9 +2,45 @@
 Utility functions for MoE Router Replay.
 """
 
-from typing import List
+from collections.abc import Sequence
+from contextlib import contextmanager
+from typing import Optional
 
 import torch
+
+from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
+from skyrl.backends.skyrl_train.utils.packed_tensor import PackedTensor
+
+
+def replay_padding_row(
+    topk: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str | int | None = None,
+) -> torch.Tensor:
+    """Return one dummy route of ``topk`` distinct experts.
+
+    Synthetic padding tokens still have to satisfy Megatron's dropless
+    ``tokens * topk`` dispatcher invariant, so they route to distinct experts
+    rather than repeating one. ``router_padding_mask`` excludes these rows from
+    expert-bias accounting.
+    """
+    if topk < 1:
+        raise ValueError(f"Replay route padding requires a positive topk dimension, got {topk}")
+    return torch.arange(topk, dtype=dtype, device=device)
+
+
+def make_replay_padding_indices(
+    shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str | int | None = None,
+) -> torch.Tensor:
+    """Return dummy routes with ``topk`` distinct experts in every row."""
+    if not shape:
+        raise ValueError(f"Replay route padding requires a positive topk dimension, got {shape}")
+    padding_row = replay_padding_row(shape[-1], dtype=dtype, device=device)
+    return padding_row.expand(shape).clone()
 
 
 def patch_topk_router_layer_number():
@@ -39,165 +75,17 @@ def patch_topk_router_layer_number():
     TopKRouter._set_layer_number_patched = True
 
 
-def _patch_alltoall_dispatcher_for_replay():
-    """Monkey-patch MoEAlltoAllTokenDispatcher.preprocess to handle router replay.
+def model_scatters_router_padding_mask(model) -> bool:
+    """Whether the model scatters ``padding_mask`` to its sequence-parallel layout itself.
 
-    When router replay is enabled, duplicate indices in top_indices can cause
-    routing_map.sum() < num_tokens * topk, leading to a split size mismatch
-    in the alltoall collective.  We fix this by deriving num_out_tokens from
-    the routing map instead of the static num_tokens * topk formula.
-
-    Reference: https://github.com/verl-project/verl/pull/4986
+    GPTModel scatters its mask beside the embedding on the first PP stage. HybridModel
+    scatters only the embedding, so its mask must always arrive already scattered.
     """
-    try:
-        from megatron.core.transformer.moe.token_dispatcher import (
-            MoEAlltoAllTokenDispatcher,
-        )
-    except ImportError:
-        return
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.utils import unwrap_model
 
-    if getattr(MoEAlltoAllTokenDispatcher, "_preprocess_patched", False):
-        return
-
-    original_preprocess = MoEAlltoAllTokenDispatcher.preprocess
-
-    def patched_preprocess(self, routing_map):
-        result = original_preprocess(self, routing_map)
-        if (
-            getattr(self.config, "moe_enable_routing_replay", False)
-            and not self.drop_and_pad
-            and self.config.moe_expert_capacity_factor is None
-            and not self.config.moe_router_padding_for_quantization
-        ):
-            self.num_out_tokens = int(routing_map.sum().item())
-        return result
-
-    MoEAlltoAllTokenDispatcher.preprocess = patched_preprocess
-    MoEAlltoAllTokenDispatcher._preprocess_patched = True
-
-
-def _split_replay_indices(rollout_expert_indices: torch.Tensor) -> List[torch.Tensor]:
-    if rollout_expert_indices is None:
-        return None
-    if rollout_expert_indices.dim() != 4:
-        raise ValueError(f"Expected 4D replay indices, got shape {rollout_expert_indices.shape}")
-    per_layer = rollout_expert_indices.permute(2, 0, 1, 3).contiguous()
-    # flatten [batch, seq, topk] to [batch * seq, topk] for each layer
-    return [per_layer[i].reshape(-1, per_layer.shape[-1]) for i in range(per_layer.shape[0])]
-
-
-def _remove_left_padding_from_indices(
-    rollout_expert_indices: torch.Tensor,
-    attention_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Apply the same left-padding removal as remove_left_padding to routing indices.
-
-    Args:
-        rollout_expert_indices: [batch, padded_seq_len, layers, topk]
-        attention_mask: [batch, padded_seq_len] (int or bool)
-
-    Returns:
-        [batch, effective_seq_len, layers, topk] with real tokens packed left.
-    """
-    import megatron.core.parallel_state as mpu
-
-    seq_lens = attention_mask.sum(dim=1)
-    effective_seq_len = seq_lens.max().item()
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    cp_size = mpu.get_context_parallel_world_size()
-    align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-    if align_size > 1:
-        pad_size = (align_size - effective_seq_len % align_size) % align_size
-        effective_seq_len += pad_size
-
-    batch_size = rollout_expert_indices.shape[0]
-    new_rii = torch.zeros(
-        batch_size,
-        effective_seq_len,
-        rollout_expert_indices.shape[2],
-        rollout_expert_indices.shape[3],
-        dtype=rollout_expert_indices.dtype,
-        device=rollout_expert_indices.device,
-    )
-    for i in range(batch_size):
-        mask = attention_mask[i].bool()
-        new_rii[i, : seq_lens[i]] = rollout_expert_indices[i, mask]
-    return new_rii
-
-
-def _pack_replay_indices(
-    rollout_expert_indices: torch.Tensor,
-    attention_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Pack routing indices to match the token layout produced by preprocess_packed_seqs.
-
-    With sample packing, Megatron concatenates all sequences into one packed
-    sequence with per-sample alignment padding.  The MoE router sees tokens in
-    this packed order, so replay indices must follow the same layout.
-
-    Returns:
-        [1, total_packed_len, layers, topk] matching the packed model input.
-    """
-    import megatron.core.parallel_state as mpu
-
-    batch_size = rollout_expert_indices.shape[0]
-    num_layers = rollout_expert_indices.shape[2]
-    topk = rollout_expert_indices.shape[3]
-
-    seq_lens = attention_mask.sum(dim=-1, dtype=torch.int32)
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    cp_size = mpu.get_context_parallel_world_size()
-    align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-
-    pad_sizes = (align_size - seq_lens % align_size) % align_size
-    seqlens_padded = seq_lens + pad_sizes
-
-    total_packed_len = int(seqlens_padded.sum().item())
-
-    packed = torch.zeros(
-        total_packed_len,
-        num_layers,
-        topk,
-        dtype=rollout_expert_indices.dtype,
-        device=rollout_expert_indices.device,
-    )
-
-    seq_lens_cpu = seq_lens.tolist()
-    seqlens_padded_cpu = seqlens_padded.tolist()
-    offset = 0
-    for i in range(batch_size):
-        n = seq_lens_cpu[i]
-        mask = attention_mask[i].bool()
-        d = rollout_expert_indices[i, mask]
-        packed[offset : offset + n] = d
-        offset += seqlens_padded_cpu[i]
-
-    if cp_size > 1:
-        cp_rank = mpu.get_context_parallel_rank()
-        out = torch.zeros(
-            total_packed_len // cp_size,
-            num_layers,
-            topk,
-            dtype=packed.dtype,
-            device=packed.device,
-        )
-        src_offset = 0
-        dst_offset = 0
-        for i in range(batch_size):
-            seqlen_padded_i = seqlens_padded_cpu[i]
-            seqlen_per_cp = seqlen_padded_i // cp_size
-            half = seqlen_per_cp // 2
-            out[dst_offset : dst_offset + half] = packed[
-                src_offset + half * cp_rank : src_offset + half * (cp_rank + 1)
-            ]
-            back_start = src_offset + seqlen_padded_i - half * (cp_rank + 1)
-            back_end = src_offset + seqlen_padded_i - half * cp_rank
-            out[dst_offset + half : dst_offset + seqlen_per_cp] = packed[back_start:back_end]
-            src_offset += seqlen_padded_i
-            dst_offset += seqlen_per_cp
-        packed = out
-
-    return packed.unsqueeze(0)  # [1, packed_len_per_cp, layers, topk]
+    unwrapped_model = unwrap_model(model)
+    return not isinstance(unwrapped_model, HybridModel) and bool(unwrapped_model.pre_process)
 
 
 def _get_current_pp_stage_layer_range(model_config) -> tuple[int, int]:
@@ -217,83 +105,152 @@ def _get_current_pp_stage_layer_range(model_config) -> tuple[int, int]:
     return offset, num_layers
 
 
-def setup_per_microbatch_replay_forward(
-    rollout_expert_indices: torch.Tensor,
-    attention_mask: torch.Tensor,
-    model_config,
-    remove_microbatch_padding: bool = False,
-) -> None:
-    """Set up RouterReplay for a single micro-batch, aligning indices
-    with the left-padding-removed token layout that the MoE layer sees.
+def _get_local_router_layer_indices(
+    stage_layer_range: tuple[int, int],
+    hybrid_layer_pattern: Optional[str],
+    global_num_layers: int,
+    instances: Sequence,
+) -> list[int]:
+    local_layer_offset, local_num_layers = stage_layer_range
+    if local_num_layers == len(instances):
+        layer_indices = list(range(local_layer_offset, local_layer_offset + local_num_layers))
+    else:
+        # Dense-layer mismatch: map each MoE router to its global layer index.
+        # Prefer the patched layer_number; fall back to offset-based mapping
+        # (assumes dense layers precede MoE layers).
+        layer_indices = []
+        for local_router_index, router_instance in enumerate(instances):
+            layer_number = getattr(router_instance, "layer_number", None)
+            if layer_number is not None:
+                layer_index = layer_number - 1
+            else:
+                layer_index = local_layer_offset + local_router_index + (local_num_layers - len(instances))
+            layer_indices.append(layer_index)
 
-    Handles context parallelism: when CP > 1, the sequence is split into
-    2*cp_size chunks with each CP rank receiving a front chunk and a back
-    chunk (for causal-mask load balancing). Replay indices are split using
-    the same pattern so they stay aligned with the tokens each rank sees.
+    layer_indices = _hybrid_to_decoder_layer_indices(hybrid_layer_pattern, global_num_layers, layer_indices)
+    if any(layer_index < 0 or layer_index >= global_num_layers for layer_index in layer_indices):
+        raise ValueError(
+            f"Router replay layer indices {layer_indices} out of range for data with {global_num_layers} layers"
+        )
+    return layer_indices
 
-    Handles sequence parallelism: when TP > 1, the sequence is split across
-    TP ranks, so each rank's MoE router only sees its local chunk of tokens.
 
-    Handles dense-layer mismatch: DeepSeek V3-style models have dense FFN
-    layers before the MoE layers. vLLM reports routing indices for ALL
-    transformer layers, but Megatron only has RouterReplay instances for MoE
-    layers. We use each instance's global layer_number (set by the patched
-    TopKRouter.set_layer_number) to index into the correct slice of the data.
+# megatron-core's hybrid_layer_allocation.Symbols: the attention symbols ATTENTION "*", DS_ATTENTION "D", MLA "+" and
+# the DeepSeek-V4 CSA "C" / HCA "H" / WINDOW "W"; PIPE "|" and MTP_SEPARATOR "/" are separators.
+_HYBRID_ATTENTION_SYMBOLS = frozenset("*D+CHW")
 
-    Handles pipeline parallelism: when PP > 1, the sequence is split across
-    PP ranks, so each rank only sees its local RouterReplay instances. In cases
-    where the number of local RouterReplay instances does not match the local
-    layer count, indicating that the model has dense layers before MoE layers,
-    we use the global layer_number to index into the correct slice of the data.
 
+def _hybrid_to_decoder_layer_indices(
+    hybrid_layer_pattern: Optional[str], global_num_layers: int, layer_indices: list[int]
+) -> list[int]:
+    """Map HybridModel layer indices to the inference engine's decoder-layer indices.
+
+    Router ``layer_number`` counts hybrid layers, and vLLM returns routed experts per HF decoder layer. Models whose
+    decoder layers are single hybrid layers (e.g. Nemotron-H) need no mapping. Models whose decoder layer is an
+    attention layer followed by its MLP/MoE layer (DeepSeek-V4/V4.1: ``HECEWE...``; Beam: ``*-*-*E*E...``) have one
+    decoder layer per attention symbol: hybrid layer ``h`` belongs to decoder layer ``(attention symbols in
+    pattern[:h + 1]) - 1``. Decided from the pattern, not the indices: under pipeline parallelism an early stage's
+    hybrid indices all fit below the decoder-layer count and still need mapping.
     """
-    import megatron.core.parallel_state as mpu
+    if not hybrid_layer_pattern:
+        return layer_indices
+    flat = hybrid_layer_pattern.split("/")[0].replace("|", "")
+    attention = [symbol in _HYBRID_ATTENTION_SYMBOLS for symbol in flat]
+    if global_num_layers == len(flat) or global_num_layers != sum(attention):
+        return layer_indices
+    return [sum(attention[: h + 1]) - 1 for h in layer_indices]
+
+
+def select_rank_replay_routes(
+    rollout_expert_indices: PackedTensor,
+    router_padding_mask: torch.Tensor | None,
+    layout: TokenLayout,
+    *,
+    router_replay_instances: Sequence,
+    stage_layer_range: Optional[tuple[int, int]],
+    hybrid_layer_pattern: Optional[str],
+    tp_size: int,
+    tp_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select the routes this rank's routers replay, and align the router padding mask.
+
+    Runs on the host, before the microbatch is uploaded. Replay indices arrive packed to their
+    real tokens (``[sum(seqlen), layers, topk]`` plus ``cu_seqlens``) while the router padding
+    mask arrives batch-major; both are laid out against the microbatch's ``layout``, which
+    already carries the packing and the CP front/back chunk split.
+
+    Returns ``(routes, mask)``:
+
+    - ``routes`` is ``[local_layers, router_tokens, topk]`` in the compact rollout dtype. It
+      holds only the layers of ``router_replay_instances`` (this PP stage), and only the
+      contiguous sequence-parallel chunk ``tp_rank`` of the tokens, flattened sequence major
+      (Megatron's router token order). Padding tokens route to ``replay_padding_row``.
+    - ``mask`` is the router padding mask in the model's token layout, before any
+      sequence-parallel slice.
+
+    Handles dense-layer mismatch: DeepSeek V3-style models have dense FFN layers before the
+    MoE layers. vLLM reports routing indices for ALL transformer layers, but Megatron only has
+    RouterReplay instances for MoE layers. Each instance's global layer_number (set by the
+    patched TopKRouter.set_layer_number) indexes the correct slice of the data, also when
+    pipeline parallelism splits the layers across stages.
+    """
+    if router_padding_mask is None:
+        raise ValueError("router_padding_mask is required with rollout_expert_indices")
+    if len(rollout_expert_indices.row_shape) != 2:
+        raise ValueError(f"Expected [tokens, layers, topk] replay indices, got {rollout_expert_indices!r}")
+    if tuple(router_padding_mask.shape) != layout.batch_shape:
+        raise ValueError(
+            f"router_padding_mask shape {tuple(router_padding_mask.shape)} does not match "
+            f"the batch {layout.batch_shape}"
+        )
+    if not torch.equal(rollout_expert_indices.cu_seqlens.to(torch.long), layout.cu_lengths):
+        raise ValueError(
+            f"Replay indices hold segments {rollout_expert_indices.sequence_lengths.tolist()} for "
+            f"trajectories of {layout.sequence_lengths} tokens"
+        )
+    if stage_layer_range is None:
+        raise ValueError("rollout_expert_indices were given, but the model builds no MoE layers to replay them")
+
+    num_captured_layers, topk = rollout_expert_indices.row_shape
+    local_layer_indices = _get_local_router_layer_indices(
+        stage_layer_range, hybrid_layer_pattern, num_captured_layers, router_replay_instances
+    )
+    aligned_router_padding_mask = layout.place(router_padding_mask.to(torch.bool), True)
+
+    # A route row is its token's ordinal, so lay out ordinals rather than the routes themselves
+    # and gather only the rows this rank replays; NO_TOKEN marks a padding token.
+    values = rollout_expert_indices.values
+    aligned_rows = layout.ordinals
+    # Sequence parallelism: each TP rank's routers see one contiguous chunk of the sequence.
+    # Megatron flattens router tokens in [sequence, batch] order.
+    chunk_size = aligned_rows.shape[1] // tp_size
+    rows = aligned_rows[:, tp_rank * chunk_size : (tp_rank + 1) * chunk_size].transpose(0, 1).reshape(-1)
+
+    layers = torch.tensor(local_layer_indices, dtype=torch.long, device=values.device)
+    padding_row = replay_padding_row(topk, dtype=values.dtype, device=values.device)
+    if values.shape[0] == 0:
+        local = padding_row.expand(rows.shape[0], len(local_layer_indices), topk).clone()
+    else:
+        local = values[rows.clamp(min=0)[:, None], layers[None, :]]
+        local[rows < 0] = padding_row
+    return local.transpose(0, 1).contiguous(), aligned_router_padding_mask
+
+
+def install_replay_forward(routes: torch.Tensor) -> None:
+    """Install one microbatch's ``[local_layers, router_tokens, topk]`` routes for replay.
+
+    Widens the compact rollout dtype to the int32 Megatron's routers consume.
+    """
     from megatron.core.transformer.moe.router_replay import (
         RouterReplay,
         RouterReplayAction,
     )
 
-    _patch_alltoall_dispatcher_for_replay()
-
-    if remove_microbatch_padding:
-        aligned = _pack_replay_indices(rollout_expert_indices, attention_mask)
-    else:
-        aligned = _remove_left_padding_from_indices(rollout_expert_indices, attention_mask)
-
-    # TP splitting: sequence parallelism across the tensor model parallel region
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    if tp_size > 1:
-        tp_rank = mpu.get_tensor_model_parallel_rank()
-        seq_len = aligned.shape[1]
-        chunk_size = seq_len // tp_size
-        aligned = aligned[:, tp_rank * chunk_size : (tp_rank + 1) * chunk_size, :, :]
-    per_layer_data = _split_replay_indices(aligned)
-    global_num_layers_in_data = len(per_layer_data)
-    instances = RouterReplay.global_router_replay_instances
-    num_instances = len(instances)
-    local_layer_offset, local_num_layers = _get_current_pp_stage_layer_range(model_config)
-
-    if local_num_layers == num_instances:
-        local_per_layer_data = per_layer_data[local_layer_offset : local_layer_offset + local_num_layers]
-        RouterReplay.set_replay_data(local_per_layer_data)
-    else:
-        # Dense-layer mismatch: map each MoE router to its global layer index.
-        # Prefer the patched layer_number; fall back to offset-based mapping
-        # (assumes dense layers precede MoE layers).
-        for local_router_idx, router_instance in enumerate(instances):
-            layer_number = getattr(router_instance, "layer_number", None)
-            if layer_number is not None:
-                layer_idx = layer_number - 1  # layer_number is 1-based
-            else:
-                layer_idx = local_layer_offset + local_router_idx + (local_num_layers - num_instances)
-            if layer_idx < 0 or layer_idx >= global_num_layers_in_data:
-                raise ValueError(
-                    f"Router replay layer index {layer_idx} out of range "
-                    f"for data with {global_num_layers_in_data} layers "
-                    f"({num_instances} router instances)"
-                )
-            router_instance.set_target_indices(per_layer_data[layer_idx])
-    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    # The MTP heads' routers route on their own: vLLM captures routes for the target model's layers only.
+    instances = RouterReplay.get_instances(is_mtp_layer=False)
+    for instance, indices in zip(instances, routes.to(torch.int32).unbind(0), strict=True):
+        instance.set_target_indices(indices)
+    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD, is_mtp_layer=False)
 
 
 def setup_per_microbatch_replay_backward() -> None:
@@ -306,7 +263,7 @@ def setup_per_microbatch_replay_backward() -> None:
         RouterReplayAction,
     )
 
-    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_BACKWARD, is_mtp_layer=False)
 
 
 def clear_router_replay():
@@ -315,3 +272,22 @@ def clear_router_replay():
 
     RouterReplay.clear_global_indices()
     RouterReplay.clear_global_router_replay_action()
+
+
+@contextmanager
+def router_replay_schedule(enabled: bool):
+    """Isolate global RouterReplay state to one Megatron pipeline schedule.
+
+    The backward FIFO spans all microbatches in a training schedule, so it must
+    only be cleared at schedule boundaries. Forward-only schedules leave that
+    FIFO unconsumed, and failed schedules may leave it partially consumed.
+    """
+    if not enabled:
+        yield
+        return
+
+    clear_router_replay()
+    try:
+        yield
+    finally:
+        clear_router_replay()

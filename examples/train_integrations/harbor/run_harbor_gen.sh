@@ -17,6 +17,16 @@ TRAIN_DATA="['$DATA_DIR/CodeContests']"
 CHAT_TEMPLATE_PATH="$(dirname "$0")/../../../skyrl/train/utils/templates/qwen3_acc_thinking.jinja2"
 TRIALS_DIR="$HOME/trials_run"
 
+#-----------------------
+# Sandbox setup
+#-----------------------
+# Sandbox size and agent time limit. Harbor uses them for every task in place of the task's own
+# values; set one to null to use each task's own.
+SANDBOX_CPUS=1
+SANDBOX_MEMORY_MB=1024
+SANDBOX_STORAGE_MB=1024
+AGENT_TIMEOUT_SEC=1200
+
 #----------------
 # Infrastructure setup
 #----------------
@@ -30,20 +40,20 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   data.train_data=$TRAIN_DATA \
   data.val_data=$TRAIN_DATA \
   harbor_trial_config.trials_dir=$TRIALS_DIR \
+  harbor_trial_config.agent.override_timeout_sec=$AGENT_TIMEOUT_SEC \
+  harbor_trial_config.environment.override_cpus=$SANDBOX_CPUS \
+  harbor_trial_config.environment.override_memory_mb=$SANDBOX_MEMORY_MB \
+  harbor_trial_config.environment.override_storage_mb=$SANDBOX_STORAGE_MB \
   trainer.policy.model.path="Qwen/Qwen3-8B" \
   generator.inference_engine.served_model_name="Qwen3-8B" \
   generator.inference_engine.num_engines=$NUM_GPUS \
   generator.inference_engine.tensor_parallel_size=1 \
-  generator.inference_engine.enable_http_endpoint=true \
-  generator.inference_engine.http_endpoint_host="127.0.0.1" \
-  generator.inference_engine.http_endpoint_port=8000 \
   generator.sampling_params.max_generate_length=4096 \
   trainer.algorithm.max_seq_len=$MAX_MODEL_LEN \
   generator.inference_engine.engine_init_kwargs.max_model_len=$MAX_MODEL_LEN \
   generator.inference_engine.backend=vllm \
   generator.inference_engine.run_engines_locally=true \
   generator.inference_engine.weight_sync_backend=nccl \
-  generator.inference_engine.async_engine=true \
   generator.inference_engine.gpu_memory_utilization=0.8 \
   generator.inference_engine.engine_init_kwargs.chat_template=$CHAT_TEMPLATE_PATH \
   trainer.algorithm.advantage_estimator="grpo" \

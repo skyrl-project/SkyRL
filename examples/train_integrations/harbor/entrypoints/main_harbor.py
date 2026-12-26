@@ -7,6 +7,7 @@ import sys
 import ray
 import yaml
 from dataclasses import dataclass, field
+from loguru import logger
 from pathlib import Path
 from typing import Any, Dict
 
@@ -15,8 +16,9 @@ from skyrl.train.config import SkyRLTrainConfig, GeneratorConfig, get_config_as_
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
 from skyrl.train.utils.rate_limiter import RateLimiterConfig
-from ..harbor_generator import HarborGenerator
-from ..dataset import HarborTaskDataset
+from skyrl.integration.harbor.harbor_generator import HarborGenerator
+from skyrl.integration.harbor.dataset import HarborTaskDataset
+from skyrl.integration.harbor.masking import TIMEOUT_MASK_INSTANCE_FRACTION
 
 # NOTE (sumanthrh): We use a YAML to store the defaults for the Harbor trial configuration
 # TODO: Convert to a dataclass
@@ -33,11 +35,49 @@ def _deep_merge(base: dict, overrides: dict) -> dict:
     return base
 
 
+def load_harbor_trial_config(cli_overrides: dict) -> dict:
+    """Returns Harbor's trial config: the defaults in ``default.yaml`` with ``cli_overrides`` merged on top.
+
+    Logs the ``override_*`` values that are set. Each one replaces the matching value of every task; without
+    one, each task's own resources and timeouts apply.
+    """
+    with open(HARBOR_DEFAULT_CONFIG) as f:
+        trial_config = _deep_merge(yaml.safe_load(f), cli_overrides)
+    overrides = {
+        f"{section}.{name}": value
+        for section, values in trial_config.items()
+        if isinstance(values, dict)
+        for name, value in values.items()
+        if name.startswith("override_") and value is not None
+    }
+    if overrides:
+        logger.info(f"Harbor trial overrides, used for every task in place of the task's own value: {overrides}")
+    else:
+        logger.debug("No Harbor trial overrides are set: each task's own resources and timeouts apply.")
+    return trial_config
+
+
 @dataclass
 class HarborGeneratorConfig(GeneratorConfig):
-    """GeneratorConfig with Harbor-specific rate limiting."""
+    """GeneratorConfig with Harbor-specific rate limiting and failure masking."""
 
     rate_limit: RateLimiterConfig = field(default_factory=RateLimiterConfig)
+    timeout_mask_instance_fraction: float = TIMEOUT_MASK_INSTANCE_FRACTION
+    """An instance is masked whole once this share of its trials timed out; below it, only those trials are.
+
+    A timed-out trial ran out of Harbor's agent time (``AgentTimeoutError``). The default, ``0.25``, masks a group of
+    8 at two timeouts and a group of 16 at four. ``0`` masks the instance on any timeout; ``1`` masks only the
+    timed-out trials. Below the fraction, the instance's other trials train; advantage estimators that compare an
+    instance's trials (``grpo``, ``rloo``, ``maxrl``) still count a masked trial as reward 0. A trial that fails any
+    other way (a sandbox that never starts, no verifier result, a crash) always masks its instance."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not 0 <= self.timeout_mask_instance_fraction <= 1:
+            raise ValueError(
+                "generator.timeout_mask_instance_fraction must be between 0 and 1, "
+                f"got {self.timeout_mask_instance_fraction}."
+            )
 
 
 @dataclass
@@ -99,10 +139,7 @@ def skyrl_entrypoint(cfg):
 def main() -> None:
     cfg = HarborSkyRLConfig.from_cli_overrides(sys.argv[1:])
 
-    # Load harbor defaults and merge CLI overrides on top
-    with open(HARBOR_DEFAULT_CONFIG) as f:
-        defaults = yaml.safe_load(f)
-    cfg.harbor_trial_config = _deep_merge(defaults, cfg.harbor_trial_config)
+    cfg.harbor_trial_config = load_harbor_trial_config(cfg.harbor_trial_config)
 
     validate_cfg(cfg)
     if cfg.trainer.algorithm.max_seq_len is None:

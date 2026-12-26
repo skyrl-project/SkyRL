@@ -29,6 +29,16 @@ EXPORTS_DIR="$STORAGE_ROOT/exports"
 LOG_DIR="$STORAGE_ROOT/logs"
 
 #-----------------------
+# Sandbox setup
+#-----------------------
+# Sandbox size and agent time limit. Harbor uses them for every task, train and eval, in place of the
+# task's own values; set one to null to use each task's own.
+SANDBOX_CPUS=1
+SANDBOX_MEMORY_MB=1024
+SANDBOX_STORAGE_MB=1024
+AGENT_TIMEOUT_SEC=1200
+
+#-----------------------
 # Training setup
 #-----------------------
 N_SAMPLES_PER_PROMPT=8
@@ -68,6 +78,10 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   trainer.policy.model.path=Qwen/Qwen3-8B \
   generator.inference_engine.served_model_name=Qwen3-8B \
   harbor_trial_config.trials_dir=$TRIALS_DIR \
+  harbor_trial_config.agent.override_timeout_sec=$AGENT_TIMEOUT_SEC \
+  harbor_trial_config.environment.override_cpus=$SANDBOX_CPUS \
+  harbor_trial_config.environment.override_memory_mb=$SANDBOX_MEMORY_MB \
+  harbor_trial_config.environment.override_storage_mb=$SANDBOX_STORAGE_MB \
   trainer.export_path=$EXPORTS_DIR \
   trainer.ckpt_path=$CKPTS_DIR \
   trainer.log_path=$LOG_DIR \
@@ -115,12 +129,8 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   generator.inference_engine.backend=vllm \
   generator.inference_engine.run_engines_locally=true \
   generator.inference_engine.weight_sync_backend=nccl \
-  generator.inference_engine.async_engine=true \
   generator.batched=false \
   generator.inference_engine.enforce_eager=false \
-  generator.inference_engine.enable_http_endpoint=true \
-  generator.inference_engine.http_endpoint_host=127.0.0.1 \
-  generator.inference_engine.http_endpoint_port=8000 \
   generator.rate_limit.enabled=$ENABLE_RATE_LIMITING \
   generator.rate_limit.trajectories_per_second=$TRAJECTORIES_PER_SECOND \
   generator.rate_limit.max_concurrency=$MAX_CONCURRENCY \

@@ -5,7 +5,11 @@ UID tracking, and the consumer's exhaustion-aware buffer drain.
 """
 
 import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from torchdata.stateful_dataloader import StatefulDataLoader
@@ -16,6 +20,9 @@ from skyrl.train.fully_async_trainer import (
     _AsyncDataloader,
     _AsyncStalenessManager,
 )
+from skyrl.train.trainer import RayPPOTrainer
+from skyrl.train.utils import deadline
+from skyrl.train.utils.async_utils import BackgroundFailure
 
 
 def _make_async_dataloader(num_prompts: int, mini_batch_size: int) -> _AsyncDataloader:
@@ -150,13 +157,14 @@ async def test_drain_next_group_returns_buffered_items_then_exhaustion():
     # _drain_next_group uses no instance state, so a bare object stands in for `self`.
     drain = FullyAsyncRayPPOTrainer._drain_next_group
     dummy = object()
+    failure = BackgroundFailure()
 
-    assert await drain(dummy, buffer, done) == "a"
-    assert await drain(dummy, buffer, done) == "b"
+    assert await drain(dummy, buffer, done, failure) == "a"
+    assert await drain(dummy, buffer, done, failure) == "b"
 
     # Buffer empty and generators done -> exhausted.
-    done.set()
-    assert await drain(dummy, buffer, done) is None
+    await FullyAsyncRayPPOTrainer._watch_generators_done([asyncio.create_task(asyncio.sleep(0))], done, failure)
+    assert await drain(dummy, buffer, done, failure) is None
 
 
 @pytest.mark.asyncio
@@ -169,8 +177,8 @@ async def test_drain_next_group_drains_remaining_before_exhaustion():
 
     drain = FullyAsyncRayPPOTrainer._drain_next_group
     dummy = object()
-    assert await drain(dummy, buffer, done) == "a"
-    assert await drain(dummy, buffer, done) is None
+    assert await drain(dummy, buffer, done, BackgroundFailure()) == "a"
+    assert await drain(dummy, buffer, done, BackgroundFailure()) is None
 
 
 @pytest.mark.asyncio
@@ -185,8 +193,43 @@ async def test_drain_next_group_blocks_until_item_arrives():
         buffer.put_nowait("x")
 
     producer = asyncio.create_task(delayed_put())
-    assert await drain(dummy, buffer, done) == "x"
+    assert await drain(dummy, buffer, done, BackgroundFailure()) == "x"
     await producer
+
+
+@pytest.mark.asyncio
+async def test_drain_next_group_raises_when_worker_fails_mid_drain():
+    """A worker failure while other workers are still alive must raise, not block or read as exhaustion."""
+    buffer: asyncio.Queue = asyncio.Queue()
+    done = asyncio.Event()
+    failure = BackgroundFailure()
+    drain = FullyAsyncRayPPOTrainer._drain_next_group
+    err = RuntimeError("generator crashed")
+    trainer = FullyAsyncRayPPOTrainer.__new__(FullyAsyncRayPPOTrainer)
+    trainer.async_train_dataloader = SimpleNamespace(get_next_non_consumed_data=AsyncMock(side_effect=err))
+
+    async def live_worker():
+        await asyncio.sleep(3600)
+
+    tasks = [
+        asyncio.create_task(trainer._run_generate_for_a_group_loop(buffer, failure)),
+        asyncio.create_task(live_worker()),
+    ]
+    watcher = asyncio.create_task(FullyAsyncRayPPOTrainer._watch_generators_done(tasks, done, failure))
+    with pytest.raises(RuntimeError) as exc_info:
+        await asyncio.wait_for(drain(trainer, buffer, done, failure), timeout=5)
+    assert exc_info.value is err
+    assert err.__notes__ == ["raised in background generation worker"]
+    assert not done.is_set()
+    buffer.put_nowait("a")
+    with pytest.raises(RuntimeError) as buffered_exc:
+        await drain(trainer, buffer, done, failure)
+    assert buffered_exc.value is err
+    assert buffer.get_nowait() == "a"
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.wait_for(watcher, timeout=5)
 
 
 # --------------------------------------------------------------------------------------
@@ -258,3 +301,336 @@ def test_should_keep_group_token_level_rewards():
         )
         is True
     )
+
+
+# ---------------------------------------------------------------------------
+# Subclass hooks
+# ---------------------------------------------------------------------------
+
+
+def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
+    """A subclass sees its hooks in this order per step: before training, training, checkpoint (when
+    ``_checkpoint_before_weight_sync`` returns ``True``), weight sync. ``_after_training_loop`` runs once,
+    before the final checkpoint."""
+    from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+    from tests.train.test_rl_callbacks import (
+        _FAKE_CKPT_PATH,
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    order = []
+
+    class _Hooked(FullyAsyncRayPPOTrainer):
+        def _validate_placement_and_capacity(self) -> None:
+            order.append("validate")
+
+        async def _before_training_step(self) -> None:
+            order.append("before")
+
+        def _checkpoint_before_weight_sync(self) -> bool:
+            return True
+
+        async def _sync_weights_after_training_step(self) -> None:
+            order.append("sync")
+
+        async def _after_training_loop(self) -> None:
+            order.append("after_loop")
+
+    cfg = _build_test_cfg()
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+    cfg.trainer.ckpt_interval = 1
+    tokenizer = MagicMock()
+    tokenizer.pad_token_id = 0
+    tokenizer.eos_token_id = 2
+    trainer = _Hooked(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=tokenizer,
+        train_dataset=DummyDataset(size=4),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    assert order == ["validate"]
+
+    dispatch_mock = MagicMock()
+    dispatch_mock.save_weights_for_sampler = AsyncMock(side_effect=lambda *a, **k: order.append("initial_sync"))
+    dispatch_mock.get_timing_metrics = MagicMock(return_value={})
+    trainer.dispatch = dispatch_mock
+    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+    monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", AsyncMock(return_value=None))
+    step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"]])
+
+    async def _collect(*_args, **_kwargs):
+        return [SimpleNamespace(uid=uid, generator_output={}) for uid in next(step_groups)], [], False
+
+    async def _train(*_args, **_kwargs):
+        order.append("train")
+        return {"policy_loss": 0.1}
+
+    def _save():
+        order.append("ckpt")
+        return _FAKE_CKPT_PATH
+
+    monkeypatch.setattr(trainer, "_collect_generation_mini_batch", _collect)
+    monkeypatch.setattr(
+        trainer, "convert_generation_group_mini_batch_to_training_input", lambda *_args: _stub_training_input()
+    )
+    monkeypatch.setattr(trainer, "_run_training", _train)
+    monkeypatch.setattr(trainer, "eval", AsyncMock(return_value={"eval/score": 0.5}))
+    monkeypatch.setattr(trainer, "save_checkpoints", _save)
+    monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
+
+    asyncio.run(trainer.train())
+
+    assert order == [
+        "validate",
+        "initial_sync",
+        "before",
+        "train",
+        "ckpt",
+        "sync",
+        "before",
+        "train",
+        "ckpt",
+        "sync",
+        "after_loop",
+        "ckpt",
+    ], order
+    # Each step logs the groups still generating at its weight sync.
+    logged = [c.args[0] for c in trainer.tracker.log.call_args_list]
+    assert sum("async/groups_in_flight_at_weight_sync" in payload for payload in logged) == 2
+
+
+# ---------------------------------------------------------------------------
+# Logged metrics
+# ---------------------------------------------------------------------------
+
+
+def _logged_steps(monkeypatch, trainer_cls) -> list[dict]:
+    """Runs one 2-step epoch of ``trainer_cls`` with generation, the models, eval and checkpoint writes stubbed,
+    and returns what each step logs. Every step trains on ``_stub_training_input()`` (4 tokens) on 2 policy GPUs,
+    then evaluates and saves a checkpoint."""
+    from tests.train.test_rl_callbacks import (
+        _FAKE_CKPT_PATH,
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    is_async = trainer_cls is FullyAsyncRayPPOTrainer
+    cfg = _build_test_cfg()
+    cfg.trainer.eval_interval = 1
+    cfg.trainer.ckpt_interval = 1
+    cfg.trainer.placement.policy_num_gpus_per_node = 2
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.trainer.fully_async.enabled = is_async
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    trainer = trainer_cls(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=MagicMock(pad_token_id=0, eos_token_id=2),
+        train_dataset=DummyDataset(size=4),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    trainer.dispatch = MagicMock(save_weights_for_sampler=AsyncMock())
+    trainer.dispatch.get_lcm_dp_size.return_value = 1
+    trainer.dispatch.get_timing_metrics.return_value = {}
+    trainer._mfu_tracker = SimpleNamespace(step_metrics=lambda *_args, **_kwargs: {"trainer/mfu": 0.5})
+
+    def train_critic_and_policy(_batch):
+        time.sleep(0.01)
+        return {"policy_loss": 0.1}
+
+    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+    monkeypatch.setattr(trainer, "postprocess_generator_output", lambda output, uids, **_kwargs: (output, uids))
+    monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_args: _stub_training_input())
+    monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda batch: batch)
+    monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda batch: batch)
+    monkeypatch.setattr(trainer, "train_critic_and_policy", train_critic_and_policy)
+    monkeypatch.setattr(trainer, "eval", AsyncMock(return_value={"eval/score": 0.5}))
+    monkeypatch.setattr(trainer, "save_checkpoints", lambda: _FAKE_CKPT_PATH)
+    if is_async:
+        uids = iter(range(4))
+        output = {"prompt_token_ids": [[1]], "response_ids": [[2]], "rewards": [1.0], "loss_masks": [[1]]}
+
+        async def collect(*_args):
+            groups = [GeneratedOutputGroup(dict(output), str(next(uids)), trainer.global_step) for _ in range(2)]
+            return groups, [], False
+
+        monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", AsyncMock(return_value=None))
+        monkeypatch.setattr(trainer, "_collect_generation_mini_batch", collect)
+        monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
+    else:
+        output = {"rollout_metrics": None, "response_ids": [[1]], "rewards": [0.0]}
+        monkeypatch.setattr(trainer, "generate", AsyncMock(return_value=output))
+        monkeypatch.setattr(
+            "skyrl.train.trainer.prepare_generator_input",
+            lambda *_args: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
+        )
+
+    asyncio.run(trainer.train())
+    return [call.args[0] for call in trainer.tracker.log.call_args_list]
+
+
+def test_the_async_trainer_logs_every_metric_the_sync_trainer_logs(monkeypatch):
+    """On the same batch, each fully async step logs every key a synchronous step logs in this configuration,
+    except ``timing/generate``: generation runs in the background, so an async step has no generation call to
+    time."""
+    sync_steps = _logged_steps(monkeypatch, RayPPOTrainer)
+    async_steps = _logged_steps(monkeypatch, FullyAsyncRayPPOTrainer)
+
+    assert len(sync_steps) == len(async_steps) == 2
+    for sync_step, async_step in zip(sync_steps, async_steps):
+        assert {"timing/eval", "timing/save_checkpoints"} <= set(sync_step)
+        assert set(sync_step) - set(async_step) == {"timing/generate"}
+        for step in (sync_step, async_step):
+            # The batch's 4 tokens over the time training took, per policy GPU.
+            assert step["trainer/tokens_per_second_per_gpu"] == pytest.approx(
+                4 / (step["timing/train_critic_and_policy"] * 2)
+            )
+
+
+# ---------------------------------------------------------------------------
+# Trajectory IDs for on_step_end
+# ---------------------------------------------------------------------------
+
+
+def test_the_batch_trajectory_ids_line_up_with_the_merged_rows(monkeypatch):
+    """With merge_stepwise_output, each two-turn trajectory becomes one training row. The IDs passed to
+    on_step_end must describe those two rows, not the four pre-merge turns."""
+    from unittest.mock import MagicMock
+
+    from skyrl.train.generators.base import TrajectoryID
+    from tests.train.test_rl_callbacks import (
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    cfg = _build_test_cfg()
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+    cfg.generator.step_wise_trajectories = True
+    cfg.generator.merge_stepwise_output = True
+    trainer = FullyAsyncRayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=MagicMock(),
+        train_dataset=DummyDataset(size=4),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+
+    def two_turns(uid, reward):
+        # Turn 2's prompt extends turn 1's prompt and response, so the two merge into one row.
+        tid = TrajectoryID(uid, 0)
+        return GeneratedOutputGroup(
+            generator_output={
+                "prompt_token_ids": [[10], [10, 20, 30]],
+                "response_ids": [[20], [40]],
+                "rewards": [[0.0], [reward]],
+                "loss_masks": [[1], [1]],
+                "stop_reasons": ["continue", "eos"],
+                "rollout_logprobs": [[-0.5], [-0.3]],
+                "rollout_metrics": {},
+                "trajectory_ids": [tid, tid],
+                "is_last_step": [False, True],
+            },
+            uid=uid,
+            global_step_when_scheduled=trainer.global_step,
+        )
+
+    trained = {}
+
+    def convert_to_training_input(generator_output, uids):
+        trained["rows"] = len(generator_output["response_ids"])
+        return _stub_training_input()
+
+    monkeypatch.setattr(trainer, "convert_to_training_input", convert_to_training_input)
+    trainer.convert_generation_group_mini_batch_to_training_input([two_turns("uid-0", 1.0), two_turns("uid-1", 0.0)])
+
+    assert trained["rows"] == 2
+    assert trainer._batch_trajectory_ids == [TrajectoryID("uid-0", 0), TrajectoryID("uid-1", 0)]
+
+
+# ---------------------------------------------------------------------------
+# The trainer's blocking calls run on its own threads
+# ---------------------------------------------------------------------------
+
+
+class _TrainingBatch(dict):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.metadata = {"uids": []}
+
+
+def _training_step_trainer(on_fwd) -> FullyAsyncRayPPOTrainer:
+    """A trainer whose ``_run_training`` runs with every model call stubbed; ``on_fwd`` runs in place of
+    ``fwd_logprobs_values_reward``, the step's first blocking call."""
+    trainer = FullyAsyncRayPPOTrainer.__new__(FullyAsyncRayPPOTrainer)
+    trainer.all_timings, trainer.all_metrics = {}, {}
+    trainer.cfg = SimpleNamespace(
+        trainer=SimpleNamespace(algorithm=SimpleNamespace(use_kl_in_reward=False), dump_data_batch=False)
+    )
+
+    def fwd_logprobs_values_reward(training_input):
+        on_fwd()
+        return training_input
+
+    trainer.fwd_logprobs_values_reward = fwd_logprobs_values_reward
+    trainer.compute_advantages_and_returns = lambda training_input: training_input
+    trainer.train_critic_and_policy = lambda _training_input: {}
+    trainer.training_throughput_metrics = lambda _training_input: {}
+    return trainer
+
+
+@pytest.mark.asyncio
+async def test_training_step_does_not_queue_on_the_default_executor():
+    """The training step must start while blocking calls hold every thread of the loop's default executor.
+
+    Harbor agents on the trainer's loop run their LLM calls through ``asyncio.to_thread``. When the engines
+    are paused for the step (as the partial-rollout trainer does), those calls return only after it: a step
+    queued behind them would wait for the engines' request timeout."""
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    release = threading.Event()
+    held = loop.run_in_executor(None, release.wait)
+    # Free the thread after a while: a step queued behind it then runs late (and the test fails) instead of
+    # never (and the test hangs).
+    loop.call_later(2, release.set)
+    ran_while_held = []
+    trainer = _training_step_trainer(lambda: ran_while_held.append(not release.is_set()))
+    try:
+        await trainer._run_training(_TrainingBatch(rewards=None))
+    finally:
+        release.set()
+        await held
+        pool.shutdown()
+
+    assert ran_while_held == [True]
+
+
+@pytest.mark.asyncio
+async def test_training_step_sees_the_step_deadline():
+    """The trainer's threads get the caller's context, from which ``deadline.ray_get`` reads its budget."""
+    remaining = []
+    trainer = _training_step_trainer(lambda: remaining.append(deadline.remaining()))
+
+    async with deadline.step_deadline(global_step=1, budget_s=60):
+        await trainer._run_training(_TrainingBatch(rewards=None))
+
+    assert remaining[0] is not None and 0 < remaining[0] <= 60

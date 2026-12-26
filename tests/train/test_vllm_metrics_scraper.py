@@ -3,8 +3,9 @@ uv run --isolated --extra dev pytest tests/train/test_vllm_metrics_scraper.py
 """
 
 import asyncio
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from skyrl.train.utils.vllm_metrics_scraper import (
@@ -76,6 +77,35 @@ def _snapshot(
     emit_counter("ray_vllm_generation_tokens", gen_toks)
     emit_histogram_sumcount("ray_vllm_time_to_first_token_seconds", ttft_sum, ttft_count)
     emit_histogram_sumcount("ray_vllm_inter_token_latency_seconds", itl_sum, itl_count)
+    return "\n".join(lines) + "\n"
+
+
+def _spec_snapshot(*, drafts: float, draft_tokens: float, accepted_tokens: float, per_pos, replicas: int = 2) -> str:
+    """Prometheus payload with the four vLLM spec-decode counters split across ``replicas``.
+
+    ``per_pos`` is a list of accepted-token counts indexed by draft position (0-based); each is
+    emitted on the ``..._per_pos`` counter with a ``position`` label so ``sum_by_position`` can
+    recover the per-depth breakdown.
+    """
+    lines = []
+
+    def split(value: float):
+        return [value / replicas] * replicas
+
+    def emit_counter(name_base: str, value: float):
+        lines.append(f"# TYPE {name_base} counter")
+        for i, v in enumerate(split(value)):
+            lines.append(f'{name_base}_total{{ReplicaId="r{i}"}} {v}')
+
+    emit_counter("ray_vllm_spec_decode_num_drafts", drafts)
+    emit_counter("ray_vllm_spec_decode_num_draft_tokens", draft_tokens)
+    emit_counter("ray_vllm_spec_decode_num_accepted_tokens", accepted_tokens)
+    lines.append("# TYPE ray_vllm_spec_decode_num_accepted_tokens_per_pos counter")
+    for pos, count in enumerate(per_pos):
+        for i, v in enumerate(split(count)):
+            lines.append(
+                f'ray_vllm_spec_decode_num_accepted_tokens_per_pos_total{{ReplicaId="r{i}",position="{pos}"}} {v}'
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -212,10 +242,64 @@ async def test_scraper_second_call_derives_rates_and_averages():
     assert out["vllm/prompt_throughput_tok_s"] == pytest.approx(100.0)
     assert out["vllm/prefix_cache_hit_rate"] == pytest.approx(40.0 / 50.0)
     assert out["vllm/ttft_seconds_avg"] == pytest.approx(1.0 / 5.0)
-    assert out["vllm/tpot_seconds_avg"] == pytest.approx(0.5 / 100.0)
+    assert "vllm/tpot_seconds_avg" not in out
+    assert "vllm/itl_seconds_avg" not in out
     # Gauges still flow through.
     assert out["vllm/num_requests_running"] == pytest.approx(5)
     assert out["vllm/kv_cache_usage_perc"] == pytest.approx(0.35)
+    # No spec-decode counters in these snapshots => no draft metrics.
+    assert not any(k.startswith("vllm/draft_") for k in out)
+
+
+@pytest.mark.asyncio
+async def test_scraper_derives_spec_decode_acceptance():
+    """Spec-decode counters reduce to an overall acceptance rate plus a per-position (1-based) rate.
+
+    snap1 -> snap2 delta: 100 drafts, 200 draft tokens, 150 accepted (0.75 overall);
+    per position accepted 90 and 60 over 100 drafts => pos_1=0.9, pos_2=0.6. Counters are summed
+    across the two replicas before the delta.
+    """
+    scraper = VLLMMetricsScraper(urls=["http://stub/metrics"])
+    snap1 = _spec_snapshot(drafts=0, draft_tokens=0, accepted_tokens=0, per_pos=[0, 0])
+    snap2 = _spec_snapshot(drafts=100, draft_tokens=200, accepted_tokens=150, per_pos=[90, 60])
+    texts = iter([snap1, snap2])
+
+    async def fake_fetch_all():
+        return parse_metrics_text(next(texts))
+
+    with patch.object(scraper, "_fetch_all", fake_fetch_all):
+        await scraper.sample()
+        out = await scraper.sample()
+
+    assert out["vllm/draft_num_draft_tokens"] == pytest.approx(200)
+    assert out["vllm/draft_num_accepted_tokens"] == pytest.approx(150)
+    assert out["vllm/draft_acceptance_rate"] == pytest.approx(0.75)
+    assert out["vllm/draft_acceptance_rate_pos_1"] == pytest.approx(0.9)
+    assert out["vllm/draft_acceptance_rate_pos_2"] == pytest.approx(0.6)
+    # Mean acceptance length = 1 + accepted/drafts = 1 + 150/100 = 2.5.
+    assert out["vllm/draft_mean_acceptance_length"] == pytest.approx(2.5)
+
+
+@pytest.mark.asyncio
+async def test_spec_decode_acceptance_flows_through_windows():
+    """Windowed start/stop nests the draft metrics under the window label (train vs eval)."""
+    scraper = VLLMMetricsScraper(urls=["http://stub/metrics"])
+    texts = iter(
+        [
+            _spec_snapshot(drafts=0, draft_tokens=0, accepted_tokens=0, per_pos=[0]),
+            _spec_snapshot(drafts=50, draft_tokens=50, accepted_tokens=40, per_pos=[40]),
+        ]
+    )
+
+    async def fake_fetch_all():
+        return parse_metrics_text(next(texts))
+
+    with patch.object(scraper, "_fetch_all", fake_fetch_all):
+        await scraper.start("vllm/train")
+        out = await scraper.stop()
+
+    assert out["vllm/train/draft_acceptance_rate"] == pytest.approx(0.8)
+    assert out["vllm/train/draft_acceptance_rate_pos_1"] == pytest.approx(0.8)
 
 
 @pytest.mark.asyncio
@@ -280,7 +364,8 @@ async def test_scraper_throughput_uses_generation_time_not_wall_clock():
     # Time-independent derived metrics are unchanged by the window choice.
     assert out["vllm/prefix_cache_hit_rate"] == pytest.approx(40.0 / 50.0)
     assert out["vllm/ttft_seconds_avg"] == pytest.approx(1.0 / 5.0)
-    assert out["vllm/tpot_seconds_avg"] == pytest.approx(0.5 / 100.0)
+    assert "vllm/tpot_seconds_avg" not in out
+    assert "vllm/itl_seconds_avg" not in out
 
 
 @pytest.mark.asyncio
@@ -595,3 +680,165 @@ def test_discover_ray_metrics_urls_filters_dead_and_missing(monkeypatch):
         "http://10.0.0.1:51001/metrics",
         "http://10.0.0.4:51004/metrics",
     ]
+
+
+@pytest.mark.asyncio
+async def test_worker_filter_and_merged_latency_buckets():
+    from unittest.mock import AsyncMock
+
+    scraper = VLLMMetricsScraper(urls=["http://test/metrics"], worker_ids=["ours"])
+    text = """ray_vllm_generation_tokens_total{WorkerId="ours"} 10
+ray_vllm_generation_tokens_total{WorkerId="other"} 900
+ray_vllm_time_to_first_token_seconds_bucket{WorkerId="ours",le="1"} 2
+ray_vllm_time_to_first_token_seconds_bucket{WorkerId="ours",le="+Inf"} 3
+ray_vllm_time_to_first_token_seconds_bucket{WorkerId="other",le="1"} 900
+"""
+    scraper._fetch_all = AsyncMock(return_value=parse_metrics_text(text))
+    snapshot = await scraper._read_snapshot()
+    assert snapshot["ray_vllm_generation_tokens_total"] == 10
+    assert snapshot["ray_vllm_time_to_first_token_seconds_bucket::1"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+async def test_cold_start_tokens_are_included_in_step_and_run_metrics(monkeypatch, sync):
+    phase = 0
+    now = 0.0
+    monkeypatch.setattr("skyrl.train.utils.vllm_metrics_scraper.time", Mock(monotonic=lambda: now))
+
+    def respond(request):
+        text = 'ray_vllm_num_requests_running{WorkerId="worker"} 0\n'
+        if phase:
+            generated, prompted = {1: (100, 200), 2: (300, 500)}[phase]
+            text += (
+                f'ray_vllm_generation_tokens_total{{WorkerId="worker"}} {generated}\n'
+                f'ray_vllm_prompt_tokens_total{{WorkerId="worker"}} {prompted}\n'
+            )
+        return httpx.Response(200, text=text)
+
+    scraper = VLLMMetricsScraper(urls=["http://test/metrics"], worker_ids=["worker"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        scraper._client = client
+        if not sync:
+            await scraper.sample()
+        for next_phase, seconds in ((1, 2), (2, 8)):
+            if sync:
+                await scraper.start("vllm/train")
+            phase = next_phase
+            now += seconds
+            metrics = await scraper.stop() if sync else await scraper.sample()
+            if phase == 1:
+                prefix = "vllm/train/" if sync else "vllm/"
+                assert metrics[prefix + "generation_throughput_tok_s"] == 50
+                assert metrics[prefix + "prompt_throughput_tok_s"] == 100
+        summary = scraper.run_statistics.summary()
+
+    prefix = "vllm_correct_aggregate/train/" if sync else "vllm_correct_aggregate/combined/"
+    assert summary[prefix + "output_tokens_total"] == 300
+    assert summary[prefix + "prompt_tokens_total"] == 500
+    assert summary[prefix + "generation_throughput_tok_s"] == 30
+    assert summary[prefix + "prompt_throughput_tok_s"] == 50
+    assert summary[prefix + "measurement_seconds"] == 10
+
+
+@pytest.mark.asyncio
+async def test_failed_node_scrape_skips_partial_totals_and_reestablishes_baseline():
+    step = 0
+
+    def respond(request):
+        worker = request.url.host
+        if step == 1 and worker == "b":
+            return httpx.Response(503)
+        text = (
+            f'ray_vllm_num_requests_running{{WorkerId="{worker}"}} 1\n'
+            f'ray_vllm_generation_tokens_total{{WorkerId="{worker}"}} {step * 10}\n'
+        )
+        return httpx.Response(200, text=text)
+
+    scraper = VLLMMetricsScraper(urls=["http://a/metrics", "http://b/metrics"], worker_ids=["a", "b"])
+    with patch("skyrl.train.utils.vllm_metrics_scraper.logger") as mock_logger:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            scraper._client = client
+            await scraper.sample(generation_time_s=1)
+            step = 1
+            assert await scraper.sample(generation_time_s=1) == {}
+            step = 2
+            recovered = await scraper.sample(generation_time_s=1)
+            assert "vllm/generation_throughput_tok_s" not in recovered
+            step = 3
+            metrics = await scraper.sample(generation_time_s=1)
+    mock_logger.warning.assert_called_once()
+    assert "503" in mock_logger.warning.call_args.args[0]
+    assert metrics["vllm/generation_throughput_tok_s"] == 20
+
+
+def test_offload_and_preemption_scalar_reductions():
+    current = {
+        "ray_vllm_num_preemptions_total": 2,
+        "ray_vllm_generation_tokens_total": 100,
+        "ray_vllm_external_prefix_cache_queries_total": 30,
+        "ray_vllm_external_prefix_cache_hits_total": 12,
+        "ray_vllm_kv_offload_store_bytes_total": 1000,
+        "ray_vllm_kv_offload_load_bytes_total": 500,
+    }
+    metrics = VLLMMetricsScraper._derive(current, dict.fromkeys(current, 0), 5, "vllm/")
+    assert metrics["vllm/num_preemptions"] == 2
+    assert metrics["vllm/preemptions_per_million_tokens"] == 20000
+    assert metrics["vllm/external_prefix_cache_hit_rate"] == 0.4
+    assert "vllm/kv_offload_store_throughput_bytes_s" not in metrics
+    assert metrics["vllm/kv_offload_load_throughput_bytes_s"] == 100
+
+
+def test_logged_tpot_uses_request_histogram_and_only_mean_p90():
+    current = {}
+    for name, count, total in [
+        ("time_to_first_token_seconds", 10, 12),
+        ("request_time_per_output_token_seconds", 4, 2),
+        ("inter_token_latency_seconds", 100, 0.1),
+    ]:
+        base = "ray_vllm_" + name
+        current.update(
+            {
+                base + "_count": count,
+                base + "_sum": total,
+                base + "_bucket::1": count / 2,
+                base + "_bucket::2": count,
+                base + "_bucket::+Inf": count,
+            }
+        )
+    metrics = VLLMMetricsScraper._derive(current, dict.fromkeys(current, 0), 5, "vllm/")
+    assert metrics["vllm/tpot_seconds_avg"] == pytest.approx(0.5)
+    assert metrics["vllm/tpot_seconds_p90"] == pytest.approx(1.8)
+    assert metrics["vllm/ttft_seconds_avg"] == pytest.approx(1.2)
+    assert metrics["vllm/ttft_seconds_p90"] == pytest.approx(1.8)
+    assert not any("itl" in key or "request_tpot" in key or "p50" in key for key in metrics)
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("identity failed"), TimeoutError("identity timed out")])
+def test_worker_identity_lookup_is_bounded_and_failure_does_not_abort_setup(tmp_path, monkeypatch, error):
+    from skyrl.train.config import SkyRLTrainConfig
+    from skyrl.train.entrypoints.main_base import BasePPOExp
+
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.export_path = str(tmp_path / "export")
+    cfg.trainer.ckpt_path = str(tmp_path / "checkpoints")
+    cfg.trainer.fully_async.simulate_training = True
+    experiment = BasePPOExp.__new__(BasePPOExp)
+    experiment.cfg = cfg
+    experiment.tokenizer = Mock()
+    experiment.train_dataset = None
+    experiment.eval_dataset = None
+    experiment.colocate_pg = None
+    actor = Mock()
+    actor.get_ray_worker_id.remote.return_value = "identity-ref"
+    experiment._server_groups = [Mock(get_actors=Mock(return_value=[actor]))]
+    trainer = Mock()
+    experiment.get_trainer = Mock(return_value=trainer)
+    for method in ("get_tracker", "get_inference_client", "get_generator", "get_trajectory_logger"):
+        setattr(experiment, method, Mock())
+    lookup = Mock(return_value=["owner"], side_effect=error)
+    monkeypatch.setattr("skyrl.train.entrypoints.main_base.ray.get", lookup)
+
+    assert experiment._setup_trainer() is trainer
+    lookup.assert_called_once_with(["identity-ref"], timeout=10)
+    trainer._vllm_metrics_scraper.set_worker_ids.assert_called_once_with([] if error else ["owner"])

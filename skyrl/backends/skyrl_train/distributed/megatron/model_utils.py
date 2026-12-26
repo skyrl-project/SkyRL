@@ -16,11 +16,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+from functools import cache
+from math import prod
 from typing import Any, Optional
 
 import megatron.core.parallel_state as mpu
 import torch
 import torch.distributed as dist
+
+from skyrl.backends.skyrl_train.distributed.megatron.active_spans import ActiveSpans
+from skyrl.backends.skyrl_train.utils.numerics import (
+    expm1,
+    log_softmax,
+    log_softmax_parts,
+    selected_log_softmax,
+)
+from skyrl.backends.skyrl_train.utils.packed_tensor import lengths_from_offsets
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
 
 @torch.no_grad()
@@ -40,25 +53,15 @@ def _compute_distributed_log_softmax(
         torch.Tensor: Log softmax output with the same shape as input, but values represent
             log probabilities normalized across the full vocabulary dimension.
     """
-    logits_max = torch.amax(vocab_parallel_logits, dim=-1, keepdim=True)
-    torch.distributed.all_reduce(
-        logits_max,
-        op=torch.distributed.ReduceOp.MAX,
-        group=group,
-    )
+    return log_softmax(vocab_parallel_logits, group)
 
-    # Subtract the maximum value.
-    vocab_parallel_logits = vocab_parallel_logits - logits_max
 
-    sum_exp_logits = vocab_parallel_logits.exp().sum(-1, keepdim=True).float()
-
-    torch.distributed.all_reduce(
-        sum_exp_logits,
-        op=torch.distributed.ReduceOp.SUM,
-        group=group,
-    )
-
-    return vocab_parallel_logits - sum_exp_logits.log_().to(vocab_parallel_logits.dtype)
+@torch.no_grad()
+def _distributed_log_softmax_parts(
+    vocab_parallel_logits: torch.Tensor, group: torch.distributed.ProcessGroup
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(logits - max, max, log_normalizer)`` over the full vocabulary; see :func:`log_softmax_parts`."""
+    return log_softmax_parts(vocab_parallel_logits, group)
 
 
 class DistributedLogprob(torch.autograd.Function):
@@ -82,13 +85,13 @@ class DistributedLogprob(torch.autograd.Function):
         masked_target = target - vocab_start_index
         masked_target[target_mask] = 0
 
-        vocab_parallel_logits = vocab_parallel_logits.to(dtype=torch.float32)
-
-        log_probs = _compute_distributed_log_softmax(vocab_parallel_logits, group=group)
-        softmax_output = log_probs.exp()
-
-        log_probs = torch.gather(log_probs, -1, masked_target.unsqueeze(-1)).squeeze(-1)
+        shifted, maximum, log_normalizer = _distributed_log_softmax_parts(vocab_parallel_logits, group=group)
+        # fp64 selected log-probs; the shard that owns no target contributes an exact 0 to the sum.
+        log_probs = selected_log_softmax(
+            vocab_parallel_logits, masked_target.unsqueeze(-1), maximum, log_normalizer
+        ).squeeze(-1)
         log_probs[target_mask] = 0.0
+        vocab_log_probs = shifted.sub_(log_normalizer)
 
         torch.distributed.all_reduce(
             log_probs,
@@ -97,8 +100,10 @@ class DistributedLogprob(torch.autograd.Function):
         )
 
         if not inference_only:
-            # only save for backward when we have inference only=False
-            ctx.save_for_backward(softmax_output, target_mask, masked_target)
+            # only save for backward when we have inference only=False. The backward uses this shard's
+            # fp32 selected log-prob, as ChunkedDistributedLogprob recomputes it, so the two match exactly.
+            selected_log_probs = vocab_log_probs.gather(-1, masked_target.unsqueeze(-1)).squeeze(-1)
+            ctx.save_for_backward(vocab_log_probs.exp_(), selected_log_probs, target_mask, masked_target)
 
         return log_probs
 
@@ -108,31 +113,20 @@ class DistributedLogprob(torch.autograd.Function):
         *grad_outputs: torch.Tensor,
     ) -> tuple[torch.Tensor, None, None, None, None, None, None]:
         grad_output = grad_outputs[0]
-        softmax, target_mask, masked_target = ctx.saved_tensors
+        softmax, selected_log_probs, target_mask, masked_target = ctx.saved_tensors
 
-        if softmax.ndim == 3:
-            B, S, V = softmax.shape
-
-            # skip `torch.nn.functional.one_hot`
-            row = torch.arange(B, device=softmax.device).view(-1, 1).expand(-1, S).reshape(-1)
-            col = torch.arange(S, device=softmax.device).expand(B, -1).reshape(-1)
-            flat_idx = (row * S + col) * V
-
-            flat_chosen = flat_idx.masked_select(~target_mask.reshape(-1)) + masked_target.masked_select(~target_mask)
-
-            # `neg` is zero-copy
-            grad_input = softmax.neg()
-            grad_input = grad_input.mul_(grad_output.unsqueeze(-1))
-
-            grad_output_selected = grad_output.masked_select(~target_mask)
-            grad_input.view(-1).scatter_add_(0, flat_chosen, grad_output_selected)
-        else:
-            V = softmax.size(-1)
-            is_chosen = (~target_mask).unsqueeze(-1) * torch.nn.functional.one_hot(masked_target, num_classes=V)
-            grad_input = is_chosen.float().sub_(softmax)
-            grad_input.mul_(grad_output.unsqueeze(-1))
-
-        # if you add an argument to the forward method, then you must add a corresponding None here
+        grad_input = softmax.neg()
+        grad_input.scatter_(
+            -1,
+            masked_target.unsqueeze(-1),
+            torch.where(
+                target_mask,
+                grad_input.gather(-1, masked_target.unsqueeze(-1)).squeeze(-1),
+                -expm1(selected_log_probs),
+            ).unsqueeze(-1),
+        )
+        # grad_output is fp64 (fp64 log-probs); cast the per-row scalar so the vocabulary math stays fp32.
+        grad_input.mul_(grad_output.to(grad_input.dtype).unsqueeze(-1))
         return grad_input, None, None, None, None, None, None
 
 
@@ -172,14 +166,12 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             chunk_end = min(seq_size, (chunk_idx + 1) * chunk_size)
 
             logits = vocab_parallel_logits[:, chunk_start:chunk_end, :]
-            logits = logits.to(dtype=torch.float32)
 
-            log_probs = _compute_distributed_log_softmax(
-                logits,
-                group=tp_group,
-            )
-
-            log_probs = torch.gather(log_probs, -1, masked_target[:, chunk_start:chunk_end].unsqueeze(-1)).squeeze(-1)
+            # Drop the shifted chunk at once so the next chunk's does not coexist with it.
+            maximum, log_normalizer = _distributed_log_softmax_parts(logits, group=tp_group)[1:]
+            log_probs = selected_log_softmax(
+                logits, masked_target[:, chunk_start:chunk_end].unsqueeze(-1), maximum, log_normalizer
+            ).squeeze(-1)
             log_probs[target_mask[:, chunk_start:chunk_end]] = 0.0
 
             torch.distributed.all_reduce(
@@ -214,9 +206,15 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
         seq_size = int(vocab_parallel_logits.shape[1])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
 
-        all_grad_input = []
-
         batch_size = int(vocab_parallel_logits.shape[0])
+
+        # Stream chunk grads into a preallocated buffer instead of keeping every
+        # chunk alive until torch.cat. Each chunk owns one contiguous seq slice.
+        grad_input = torch.empty(
+            (batch_size, seq_size, partition_vocab_size),
+            dtype=torch.float32,
+            device=vocab_parallel_logits.device,
+        )
 
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * chunk_size
@@ -224,23 +222,23 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             chunk_len = chunk_end - chunk_start
 
             logits = vocab_parallel_logits[:, chunk_start:chunk_end, :]
-            logits = logits.to(dtype=torch.float32)
 
             softmax_output = _compute_distributed_log_softmax(
                 logits,
                 group=tp_group,
             )
-            softmax_output = softmax_output.exp()
+            selected_log_probs = softmax_output.gather(
+                -1, masked_target[:, chunk_start:chunk_end].unsqueeze(-1)
+            ).squeeze(-1)
+            softmax_output = softmax_output.exp_()
 
-            # Memory-efficient scatter-add fast path (ported from DistributedLogprob.backward).
-            # Materializing one_hot(masked_target, num_classes=partition_vocab_size) would
-            # allocate a [B, chunk_len, partition_vocab_size] int64 tensor (~8x the size of
-            # softmax_output in float32), which causes OOM for large vocabularies. Instead,
-            # compute -softmax * grad_output in place and add grad_output at the chosen-token
-            # positions via scatter_add_.
+            # Build -p in place, then overwrite the target with -expm1(log p_y).
+            # This preserves small target gradients without a vocabulary-sized one-hot.
             chunk_target_mask = target_mask[:, chunk_start:chunk_end]
             chunk_masked_target = masked_target[:, chunk_start:chunk_end]
-            chunk_grad_output = grad_output[:, chunk_start:chunk_end]
+            # grad_output is fp64 (fp64 log-probs); fp32 per-row scalars keep the vocabulary math fp32
+            # and match DistributedLogprob's backward bit for bit.
+            chunk_grad_output = grad_output[:, chunk_start:chunk_end].to(softmax_output.dtype)
 
             row = torch.arange(batch_size, device=softmax_output.device).view(-1, 1).expand(-1, chunk_len).reshape(-1)
             col = torch.arange(chunk_len, device=softmax_output.device).expand(batch_size, -1).reshape(-1)
@@ -251,18 +249,33 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             flat_chosen = flat_idx.masked_select(valid_mask.reshape(-1)) + chunk_masked_target.masked_select(valid_mask)
 
             # `neg` is zero-copy; the subsequent mul_ writes in place.
-            grad_input = softmax_output.neg_()
-            grad_input.mul_(chunk_grad_output.unsqueeze(-1))
+            chunk_grad_input = softmax_output.neg_()
+            chunk_grad_input.mul_(chunk_grad_output.unsqueeze(-1))
 
-            grad_output_selected = chunk_grad_output.masked_select(valid_mask)
-            grad_input.view(-1).scatter_add_(0, flat_chosen, grad_output_selected)
+            grad_output_selected = (-expm1(selected_log_probs) * chunk_grad_output).masked_select(valid_mask)
+            chunk_grad_input.view(-1).scatter_(0, flat_chosen, grad_output_selected.to(chunk_grad_input.dtype))
 
-            all_grad_input.append(grad_input)
-
-        grad_input = torch.cat(all_grad_input, dim=1)
+            # Write this chunk into its non-overlapping sequence slice.
+            grad_input[:, chunk_start:chunk_end, :] = chunk_grad_input
+            del softmax_output, chunk_grad_input
 
         # if you add an argument to the forward method, then you must add a corresponding None here
         return grad_input, None, None, None, None, None, None
+
+
+def _capped_chunk_logits(
+    logits: torch.Tensor, softcap: Optional[float], temperature: float
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Apply a final logit softcap (in fp32), then the temperature, to chunk logits.
+
+    Returns ``(softcap * tanh(z / softcap) / temperature, tanh(z / softcap))``; backward needs the
+    tanh (``d/dz = (1 - tanh²) / temperature``). Without a softcap the callers fold the
+    temperature into the weight, and this returns ``(logits, None)``.
+    """
+    if softcap is None:
+        return logits, None
+    tanh = torch.tanh(logits.float() / softcap)
+    return tanh * (softcap / temperature), tanh
 
 
 class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
@@ -290,6 +303,9 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         hidden: [B, S, H]                (decoder output, this CP/TP rank)
         weight: [V//TP, H]               (output-layer weight, this TP rank)
         target: [B, S]                   (already rolled by the caller)
+        softcap: final logit softcap (``softcap * tanh(logits / softcap)``, e.g. Beam), or None.
+        temperature: applied after the softcap; only used with a softcap (otherwise the caller
+            folds it into ``weight``).
     """
 
     @staticmethod
@@ -303,7 +319,15 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         chunk_size: int,
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
-    ) -> torch.Tensor:
+        compute_entropy: bool = False,
+        entropy_requires_grad: bool = False,
+        softcap: Optional[float] = None,
+        temperature: float = 1.0,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if entropy_requires_grad and not compute_entropy:
+            raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
+        if entropy_requires_grad and inference_only:
+            raise ValueError("entropy gradients are unavailable with inference_only=True")
         target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
         masked_target = target - vocab_start_index
         masked_target[target_mask] = 0
@@ -311,24 +335,34 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         seq_size = int(hidden.shape[1])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
         all_log_probs = []
+        all_entropy = []
 
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * chunk_size
             chunk_end = min(seq_size, (chunk_idx + 1) * chunk_size)
 
-            # Fused output projection for this chunk only; cast to fp32 inside
-            # the loop so a full fp32 logits tensor is never materialized.
+            # Fused output projection for this chunk only; the log-softmax
+            # works in fp32, so a full fp32 logits tensor is never materialized.
             # Cast hidden to the weight dtype first (matches what the
             # ColumnParallelLinear output layer does: hidden may be bf16 while
             # the output weight is fp32, or vice versa).
-            logits = torch.matmul(hidden[:, chunk_start:chunk_end, :].to(weight.dtype), weight.t()).to(
-                dtype=torch.float32
-            )
+            logits = torch.matmul(hidden[:, chunk_start:chunk_end, :].to(weight.dtype), weight.t())
+            logits, _ = _capped_chunk_logits(logits, softcap, temperature)
 
-            log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
-            log_probs = torch.gather(log_probs, -1, masked_target[:, chunk_start:chunk_end].unsqueeze(-1)).squeeze(-1)
-            log_probs[target_mask[:, chunk_start:chunk_end]] = 0.0
-            all_log_probs.append(log_probs)
+            shifted, maximum, log_normalizer = _distributed_log_softmax_parts(logits, group=tp_group)
+            selected_log_probs = selected_log_softmax(
+                logits, masked_target[:, chunk_start:chunk_end].unsqueeze(-1), maximum, log_normalizer
+            ).squeeze(-1)
+            del logits
+            if compute_entropy:
+                distributed_log_probs = shifted.sub_(log_normalizer)
+                entropy = -distributed_log_probs.exp().mul_(distributed_log_probs).sum(dim=-1)
+                torch.distributed.all_reduce(entropy, group=tp_group)
+                all_entropy.append(entropy)
+                del distributed_log_probs
+            del shifted
+            selected_log_probs[target_mask[:, chunk_start:chunk_end]] = 0.0
+            all_log_probs.append(selected_log_probs)
 
         # Defer the cross-TP combine to a single all_reduce over the full [B, S]
         # log-prob tensor instead of one per chunk. Each rank holds the log-prob
@@ -348,8 +382,17 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             ctx.save_for_backward(hidden, weight, target_mask, masked_target)
             ctx.chunk_size = chunk_size
             ctx.tp_group = tp_group
+            ctx.entropy_requires_grad = entropy_requires_grad
+            ctx.softcap = softcap
+            ctx.temperature = temperature
 
-        return log_probs
+        if not compute_entropy:
+            return log_probs
+
+        entropy = torch.cat(all_entropy, dim=1)
+        if not entropy_requires_grad:
+            ctx.mark_non_differentiable(entropy)
+        return log_probs, entropy
 
     @staticmethod
     def backward(
@@ -357,6 +400,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         *grad_outputs: torch.Tensor,
     ) -> tuple[Optional[torch.Tensor], ...]:
         grad_output = grad_outputs[0]
+        grad_entropy = grad_outputs[1] if ctx.entropy_requires_grad else None
         hidden, weight, target_mask, masked_target = ctx.saved_tensors
         chunk_size = ctx.chunk_size
         tp_group = ctx.tp_group
@@ -371,8 +415,16 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         # weight grad is accumulated in fp32. The full [B, S, V//TP] logit grad
         # is never built — each chunk's logit grad is immediately projected onto
         # grad_hidden / grad_weight and then freed.
+        # A frozen output layer (LoRA, or any run that does not train the LM head) needs no
+        # weight gradient: skip the per-chunk [V//TP, H] GEMM and the fp32 accumulator.
+        compute_weight_grad = ctx.needs_input_grad[1]
         grad_hidden = torch.empty_like(hidden)
-        grad_weight = torch.zeros((partition_vocab_size, hidden_size), dtype=torch.float32, device=weight.device)
+        grad_weight = (
+            torch.zeros((partition_vocab_size, hidden_size), dtype=torch.float32, device=weight.device)
+            if compute_weight_grad
+            else None
+        )
+        entropy_grad_needed = ctx.entropy_requires_grad and grad_entropy is not None
 
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * chunk_size
@@ -380,16 +432,29 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             chunk_len = chunk_end - chunk_start
 
             h_chunk = hidden[:, chunk_start:chunk_end, :]
-            logits = torch.matmul(h_chunk.to(weight.dtype), weight.t()).to(dtype=torch.float32)
-            softmax_output = _compute_distributed_log_softmax(logits, group=tp_group).exp_()
+            logits = torch.matmul(h_chunk.to(weight.dtype), weight.t())
+            logits, tanh = _capped_chunk_logits(logits, ctx.softcap, ctx.temperature)
+            distributed_log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
+            del logits
+            selected_log_probs = distributed_log_probs.gather(
+                -1, masked_target[:, chunk_start:chunk_end].unsqueeze(-1)
+            ).squeeze(-1)
+            if ctx.entropy_requires_grad:
+                softmax_output = distributed_log_probs.exp()
+                # The log-prob buffer now holds p * log p.
+                chunk_entropy = -distributed_log_probs.mul_(softmax_output).sum(dim=-1)
+                torch.distributed.all_reduce(chunk_entropy, group=tp_group)
+            else:
+                softmax_output = distributed_log_probs.exp_()
 
-            # Same memory-efficient scatter-add fast path as
-            # ChunkedDistributedLogprob.backward, computing
-            # (one_hot(target) - softmax) * grad_output without materializing
-            # one_hot over the partition vocab.
+            # Reuse the chunk buffer and overwrite the target gradient directly.
             chunk_target_mask = target_mask[:, chunk_start:chunk_end]
             chunk_masked_target = masked_target[:, chunk_start:chunk_end]
-            chunk_grad_output = grad_output[:, chunk_start:chunk_end]
+            chunk_grad_output = (
+                grad_output[:, chunk_start:chunk_end].to(softmax_output.dtype)
+                if grad_output is not None
+                else torch.zeros_like(softmax_output[..., 0])
+            )
 
             row = torch.arange(batch_size, device=softmax_output.device).view(-1, 1).expand(-1, chunk_len).reshape(-1)
             col = torch.arange(chunk_len, device=softmax_output.device).expand(batch_size, -1).reshape(-1)
@@ -398,27 +463,127 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             valid_mask = ~chunk_target_mask
             flat_chosen = flat_idx.masked_select(valid_mask.reshape(-1)) + chunk_masked_target.masked_select(valid_mask)
 
+            if entropy_grad_needed:
+                # dH/dz = -p * (log p + H), built in the p * log p buffer.
+                chunk_grad_entropy = grad_entropy[:, chunk_start:chunk_end].unsqueeze(-1)
+                distributed_log_probs.addcmul_(softmax_output, chunk_entropy.unsqueeze(-1))
+                distributed_log_probs.mul_(chunk_grad_entropy.neg())
             grad_logits = softmax_output.neg_()
             grad_logits.mul_(chunk_grad_output.unsqueeze(-1))
-            grad_output_selected = chunk_grad_output.masked_select(valid_mask)
-            grad_logits.view(-1).scatter_add_(0, flat_chosen, grad_output_selected)
+            grad_output_selected = (-expm1(selected_log_probs) * chunk_grad_output).masked_select(valid_mask)
+            grad_logits.view(-1).scatter_(0, flat_chosen, grad_output_selected.to(grad_logits.dtype))
+            if entropy_grad_needed:
+                grad_logits.add_(distributed_log_probs)
+            if tanh is not None:
+                # Chain through the softcap and temperature: d/dz = (1 - tanh²) / T.
+                grad_logits.mul_(tanh.square_().neg_().add_(1.0).div_(ctx.temperature))
 
             grad_logits = grad_logits.to(dtype=weight.dtype)  # [B, cs, V//TP]
+            del distributed_log_probs, softmax_output
 
             # Project chunk logit-grad back to hidden / weight grads.
             grad_hidden[:, chunk_start:chunk_end, :] = torch.matmul(grad_logits, weight)
-            grad_logits_2d = grad_logits.reshape(-1, partition_vocab_size)
-            h_2d = h_chunk.reshape(-1, hidden_size)
-            # Run the [V//TP, H] weight-grad matmul in the low-precision compute
-            # dtype (grad_logits.dtype == weight.dtype) so it hits Tensor Cores,
-            # then cast up to fp32 for the accumulator. This matches what
-            # ColumnParallelLinear's own backward does and is much faster / uses
-            # less memory than an fp32 matmul, while the cross-chunk accumulation
-            # still happens in fp32.
-            grad_weight.add_(torch.matmul(grad_logits_2d.t(), h_2d.to(dtype=grad_logits.dtype)).to(torch.float32))
+            if compute_weight_grad:
+                grad_logits_2d = grad_logits.reshape(-1, partition_vocab_size)
+                h_2d = h_chunk.reshape(-1, hidden_size)
+                # Run the [V//TP, H] weight-grad matmul in the low-precision compute
+                # dtype (grad_logits.dtype == weight.dtype) so it hits Tensor Cores,
+                # then cast up to fp32 for the accumulator. This matches what
+                # ColumnParallelLinear's own backward does and is much faster / uses
+                # less memory than an fp32 matmul, while the cross-chunk accumulation
+                # still happens in fp32.
+                grad_weight.add_(torch.matmul(grad_logits_2d.t(), h_2d.to(dtype=grad_logits.dtype)).to(torch.float32))
 
-        # forward args: hidden, weight, target, vocab_start, vocab_end, chunk_size, tp_group, inference_only
-        return grad_hidden, grad_weight.to(weight.dtype), None, None, None, None, None, None
+        # forward args: hidden, weight, target, vocab_start, vocab_end,
+        # chunk_size, tp_group, inference_only, compute_entropy, entropy_requires_grad,
+        # softcap, temperature
+        grad_weight_out = grad_weight.to(weight.dtype) if compute_weight_grad else None
+        grads = (grad_hidden, grad_weight_out, None, None, None, None, None, None, None, None, None, None)
+        return grads[: len(ctx.needs_input_grad)]
+
+
+def _fused_lm_head_logprob_apply(
+    backend: str,
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    vocab_start_index: int,
+    vocab_end_index: int,
+    chunk_size: int,
+    tp_group: torch.distributed.ProcessGroup,
+    inference_only: bool,
+    active_mask: Optional[torch.Tensor] = None,
+    active_spans: Optional[ActiveSpans] = None,
+    compute_entropy: bool = False,
+    entropy_requires_grad: bool = False,
+    softcap: Optional[float] = None,
+    temperature: float = 1.0,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Dispatch the fused LM-head token-logprob to the requested backend.
+
+    ``"torch"`` uses :class:`FusedLinearChunkedDistributedLogprob`; both Triton
+    backends require CUDA and Triton; import and execution errors propagate.
+    Both return TP-combined ``[B, S]``
+    log-probs and, when requested, entropy. ``entropy_requires_grad`` keeps the
+    entropy output in the fused backward graph for an RL entropy bonus. Only the
+    torch backend applies a final logit ``softcap`` (and then ``temperature``);
+    with a softcap, both Triton backends fall back to it.
+    """
+    if entropy_requires_grad and not compute_entropy:
+        raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
+    triton_backends = (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE)
+    if backend in triton_backends and softcap is not None:
+        warnings.warn(
+            f"fused_lm_head_logprob_backend={backend!r} has no final logit softcap; using the PyTorch backend.",
+            stacklevel=2,
+        )
+        backend = FusedLmHeadBackend.TORCH
+    if backend in triton_backends:
+        from skyrl.backends.skyrl_train.distributed.megatron.fused_linear_logprob_triton import (
+            FusedLinearLogprobTriton,
+        )
+
+        return FusedLinearLogprobTriton.apply(
+            hidden,
+            weight,
+            target,
+            vocab_start_index,
+            vocab_end_index,
+            chunk_size,
+            tp_group,
+            inference_only,
+            active_mask,
+            active_spans,
+            compute_entropy,
+            entropy_requires_grad,
+        )
+
+    result = FusedLinearChunkedDistributedLogprob.apply(
+        hidden,
+        weight,
+        target,
+        vocab_start_index,
+        vocab_end_index,
+        chunk_size,
+        tp_group,
+        inference_only,
+        compute_entropy,
+        entropy_requires_grad,
+        softcap,
+        temperature,
+    )
+    if compute_entropy:
+        logprobs, entropy = result
+    else:
+        logprobs = result
+    if active_mask is not None:
+        active_mask = active_mask.to(torch.bool)
+        logprobs = logprobs.masked_fill(~active_mask, 0.0)
+    if not compute_entropy:
+        return logprobs  # type: ignore[no-any-return]
+    if active_mask is not None:
+        entropy = entropy.masked_fill(~active_mask, 0.0)
+    return logprobs, entropy
 
 
 def from_parallel_logits_to_logprobs(
@@ -513,14 +678,20 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     chunk_size: Optional[int] = None,
     attention_mask: Optional[torch.Tensor] = None,
     sub_seq_lengths: Optional[list[list[int]]] = None,
+    targets_rolled: bool = False,
+    target_shift: int = 1,
 ) -> torch.Tensor:
     """Get log probabilities from TP sharded vocab logits for packed sequences.
+
+    Every tensor argument is already on the logits' device; Megatron uploads them with the
+    microbatch.
 
     Args:
         vocab_parallel_logits (torch.Tensor): Packed logits tensor with shape [1, T // CP, vocab_size//TP]
             where T is the total number of tokens across all packed sequences.
         target (torch.Tensor): Packed target token indices with shape [1, T].
-            NOTE: Must be the unmodified targets as this function will shift them internally.
+            NOTE: Must be the unmodified targets as this function will shift them internally,
+            unless ``targets_rolled``.
         cu_seqlens (torch.Tensor): Cumulative sequence lengths tensor with shape [batch_size + 1].
             cu_seqlens[i] indicates the start position of sequence i in the packed format.
         unpacked_seqlen (int): The length of the unpacked sequence tensor.
@@ -535,6 +706,12 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         sub_seq_lengths (list[list[int]], optional): Per-row sub-sequence lengths for controller-side sequence packing.
             When provided, ``cu_seqlens_padded`` is interpreted as one entry per sub-sequence, and output values are
             scattered back to the row offsets used by ``PackedDataCollator``.
+        targets_rolled (bool, optional): ``target`` is already this CP rank's ``[1, T // CP]`` next-token
+            targets, as built by :func:`packed_rolled_targets`.
+        target_shift (int, optional): Position ``t`` scores the token ``target_shift`` positions ahead within
+            its sequence. ``1`` is next-token log-probs; an MTP head at depth ``d`` (0-based) uses ``d + 2``.
+            The last ``target_shift`` positions of each sequence wrap around and must be masked by the caller.
+            Not used with ``targets_rolled``, whose targets are already shifted.
 
     Returns:
         torch.Tensor: Unpacked log probabilities tensor with shape [batch_size, unpacked_seqlen-1].
@@ -549,23 +726,16 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
     cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
     if attention_mask is not None:
-        attention_mask = attention_mask.to(device=target.device, dtype=torch.bool)
+        attention_mask = attention_mask.to(torch.bool)
 
-    cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
-        cu_seqlens_padded, target.shape[0], target.device
+    cu_seqlens_padded = cu_seqlens_padded.to(torch.long)
+    if targets_rolled and target_shift != 1:
+        raise ValueError("target_shift applies to unrolled targets; rolled targets are already shifted")
+    rolled_targets = (
+        target
+        if targets_rolled
+        else packed_rolled_targets(target, cu_seqlens_padded, cp_size, cp_rank, target_shift=target_shift)
     )
-
-    next_offsets = torch.remainder(seq_offsets + 1, seq_lens_padded[seq_indices])
-    rolled_targets_full = target[cu_seqlens_padded[seq_indices] + next_offsets]
-    if cp_size > 1:
-        cp_rank_for_token, local_indices = _packed_cp_rank_and_local_indices(
-            cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
-        )
-        rolled_targets = torch.empty(target.shape[0] // cp_size, dtype=target.dtype, device=target.device)
-        current_rank_mask = cp_rank_for_token == cp_rank
-        rolled_targets[local_indices[current_rank_mask]] = rolled_targets_full[current_rank_mask]
-    else:
-        rolled_targets = rolled_targets_full
 
     # Add batch dimension back for DistributedLogprob
     rolled_targets = rolled_targets.unsqueeze(0)
@@ -658,7 +828,13 @@ def from_parallel_hidden_to_logprobs(
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     chunk_size: Optional[int] = None,
     temperature: float = 1.0,
-) -> torch.Tensor:
+    fused_backend: str = "torch",
+    active_mask: Optional[torch.Tensor] = None,
+    active_spans: Optional[ActiveSpans] = None,
+    return_entropy: bool = False,
+    entropy_requires_grad: bool = False,
+    softcap: Optional[float] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fused-LM-head variant of :func:`from_parallel_logits_to_logprobs`.
 
     Takes the decoder ``hidden`` states [B, S//CP, H] and the output-layer
@@ -670,22 +846,41 @@ def from_parallel_hidden_to_logprobs(
     ``temperature`` scaling is applied by dividing the weight (``hidden @
     (W/T)ᵀ == logits/T``); autograd then chains the ``1/T`` factor onto both
     ``grad_hidden`` and ``grad_weight`` exactly, so the op itself stays
-    temperature-agnostic.
+    temperature-agnostic. With a final logit ``softcap`` (the output layer's
+    ``softcap * tanh(logits / softcap)``) the temperature has to follow the cap,
+    so the op applies both itself. ``return_entropy`` reuses the same projection
+    and returns entropy alongside the log-probs. Set ``entropy_requires_grad`` for
+    an RL entropy bonus; metric-only callers retain the cheaper no-grad backward.
     """
-    if temperature != 1.0:
+    if entropy_requires_grad and not return_entropy:
+        raise ValueError("entropy_requires_grad=True requires return_entropy=True")
+    if temperature != 1.0 and softcap is None:
         lm_head_weight = lm_head_weight / temperature
+    if active_mask is not None:
+        expected_shape = (target.shape[0], target.shape[1] - 1)
+        if active_mask.shape != expected_shape:
+            raise ValueError(f"Expected active_mask shape {expected_shape}, got {tuple(active_mask.shape)}")
+        active_mask = torch.nn.functional.pad(active_mask.to(torch.bool), (0, 1))
+
     target = target.roll(shifts=-1, dims=-1)
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
     pad_len = hidden.shape[1] * cp_size - target.shape[1]
+    if active_spans is not None and (pad_len != 0 or cp_size != 1):
+        raise ValueError("Unpacked active_spans require an unpadded sequence and CP size 1")
     if pad_len > 0:
         target = torch.nn.functional.pad(target, (0, pad_len), value=0)
 
     cp_rank = torch.distributed.get_rank(cp_group)
     target = _get_tokens_on_this_cp_rank(target, cp_rank, cp_size, seq_dim=1)
+    if active_mask is not None:
+        if pad_len > 0:
+            active_mask = torch.nn.functional.pad(active_mask, (0, pad_len), value=False)
+        active_mask = _get_tokens_on_this_cp_rank(active_mask, cp_rank, cp_size, seq_dim=1)
 
     seq_len_local = hidden.shape[1]
     eff_chunk = chunk_size if (chunk_size is not None and chunk_size < seq_len_local) else seq_len_local
-    logprobs: torch.Tensor = FusedLinearChunkedDistributedLogprob.apply(  # type: ignore
+    result = _fused_lm_head_logprob_apply(
+        fused_backend,
         hidden,
         lm_head_weight,
         target,
@@ -694,15 +889,74 @@ def from_parallel_hidden_to_logprobs(
         eff_chunk,
         tp_group,
         inference_only,
-    ).contiguous()
+        active_mask,
+        active_spans,
+        return_entropy,
+        entropy_requires_grad,
+        softcap=softcap,
+        temperature=temperature,
+    )
+    if return_entropy:
+        logprobs, entropy = result
+        entropy = entropy.contiguous()
+    else:
+        logprobs = result
+    logprobs = logprobs.contiguous()
 
     if cp_size > 1:
         logprobs = allgather_cp_sharded_tensor(logprobs, cp_group, seq_dim=1)
+        if return_entropy:
+            entropy = allgather_cp_sharded_tensor(entropy, cp_group, seq_dim=1)
 
     if pad_len > 0:
         logprobs = logprobs[:, :-pad_len]
+        if return_entropy:
+            entropy = entropy[:, :-pad_len]
 
-    return logprobs[:, :-1]
+    logprobs = logprobs[:, :-1]
+    if return_entropy:
+        return logprobs, entropy[:, :-1]
+    return logprobs
+
+
+def _unpack_prediction_values(
+    values: torch.Tensor,
+    cu_seqlens_padded: torch.Tensor,
+    unpacked_seqlen: int,
+    seq_indices: torch.Tensor,
+    seq_offsets: torch.Tensor,
+    seq_lens_padded: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    sub_seq_lengths: Optional[list[list[int]]],
+) -> torch.Tensor:
+    """Scatter packed prediction values into the original batch layout."""
+    batch_size = len(sub_seq_lengths) if sub_seq_lengths is not None else cu_seqlens_padded.shape[0] - 1
+    output = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=values.dtype, device=values.device)
+    if sub_seq_lengths is not None:
+        row_indices, row_offsets, seq_lens = _packed_subseq_row_indices_offsets_and_lens(
+            cu_seqlens_padded, sub_seq_lengths, values.device
+        )
+        valid_counts = torch.clamp(seq_lens - 1, min=0)
+        packed_mask = seq_offsets < valid_counts[seq_indices]
+        output_cols = row_offsets[seq_indices[packed_mask]] + seq_offsets[packed_mask]
+        output_rows = row_indices[seq_indices[packed_mask]]
+        output_in_bounds = output_cols < unpacked_seqlen - 1
+        output[output_rows[output_in_bounds], output_cols[output_in_bounds]] = values[packed_mask][output_in_bounds]
+        return output
+
+    if attention_mask is not None:
+        seq_lens = attention_mask.sum(dim=1, dtype=torch.long)
+        token_ordinals = attention_mask.to(torch.long).cumsum(dim=1)
+        output_mask = attention_mask[:, :-1] & (token_ordinals[:, :-1] < seq_lens.unsqueeze(1))
+        valid_counts = torch.clamp(seq_lens - 1, min=0)
+        packed_mask = seq_offsets < valid_counts[seq_indices]
+        output[output_mask] = values[packed_mask]
+        return output
+
+    valid_counts = torch.clamp(seq_lens_padded - 1, min=0)
+    packed_mask = (seq_offsets < valid_counts[seq_indices]) & (seq_offsets < unpacked_seqlen - 1)
+    output[seq_indices[packed_mask], seq_offsets[packed_mask]] = values[packed_mask]
+    return output
 
 
 def from_parallel_hidden_to_logprobs_packed_sequences(
@@ -720,50 +974,65 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     attention_mask: Optional[torch.Tensor] = None,
     sub_seq_lengths: Optional[list[list[int]]] = None,
     temperature: float = 1.0,
-) -> torch.Tensor:
+    fused_backend: str = "torch",
+    targets_rolled: bool = False,
+    active_mask: Optional[torch.Tensor] = None,
+    active_spans: Optional[ActiveSpans] = None,
+    return_entropy: bool = False,
+    entropy_requires_grad: bool = False,
+    softcap: Optional[float] = None,
+    target_shift: int = 1,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fused-LM-head variant of
-    :func:`from_parallel_logits_to_logprobs_packed_sequences`.
+    :func:`from_parallel_logits_to_logprobs_packed_sequences` (``target_shift`` as there).
 
     Identical packed-sequence / CP / scatter-back logic, but the output
     projection is fused into the chunked logprob op (``hidden`` [1, T//CP, H] +
     ``lm_head_weight`` [V//TP, H] instead of logits [1, T//CP, V//TP]).
-    ``temperature`` is applied by dividing the weight (see
-    ``from_parallel_hidden_to_logprobs``).
+    ``temperature`` and ``softcap`` are applied as in
+    ``from_parallel_hidden_to_logprobs``. Optional entropy uses the same packed
+    CP gather and scatter-back layout as log-probs. Set
+    ``entropy_requires_grad`` when entropy contributes to the RL loss.
     """
-    if temperature != 1.0:
+    if entropy_requires_grad and not return_entropy:
+        raise ValueError("entropy_requires_grad=True requires return_entropy=True")
+    if temperature != 1.0 and softcap is None:
         lm_head_weight = lm_head_weight / temperature
+    if active_mask is not None:
+        if active_mask.shape != target.shape:
+            raise ValueError(f"Expected packed active_mask shape {tuple(target.shape)}, got {tuple(active_mask.shape)}")
+        active_mask = active_mask.to(torch.bool).squeeze(0)
     hidden = hidden.squeeze(0)
     target = target.squeeze(0)
 
-    batch_size = len(sub_seq_lengths) if sub_seq_lengths is not None else cu_seqlens_padded.shape[0] - 1
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
     cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
     if attention_mask is not None:
-        attention_mask = attention_mask.to(device=target.device, dtype=torch.bool)
+        attention_mask = attention_mask.to(torch.bool)
 
-    cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
-        cu_seqlens_padded, target.shape[0], target.device
+    cu_seqlens_padded = cu_seqlens_padded.to(torch.long)
+    if targets_rolled and target_shift != 1:
+        raise ValueError("target_shift applies to unrolled targets; rolled targets are already shifted")
+    rolled_targets = (
+        target
+        if targets_rolled
+        else packed_rolled_targets(target, cu_seqlens_padded, cp_size, cp_rank, target_shift=target_shift)
     )
 
-    next_offsets = torch.remainder(seq_offsets + 1, seq_lens_padded[seq_indices])
-    rolled_targets_full = target[cu_seqlens_padded[seq_indices] + next_offsets]
-    if cp_size > 1:
-        cp_rank_for_token, local_indices = _packed_cp_rank_and_local_indices(
-            cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
-        )
-        rolled_targets = torch.empty(target.shape[0] // cp_size, dtype=target.dtype, device=target.device)
-        current_rank_mask = cp_rank_for_token == cp_rank
-        rolled_targets[local_indices[current_rank_mask]] = rolled_targets_full[current_rank_mask]
-    else:
-        rolled_targets = rolled_targets_full
+    if active_mask is not None:
+        if cp_size > 1 and not targets_rolled:
+            active_mask = packed_cp_local_values(active_mask, cu_seqlens_padded, cp_size, cp_rank)
+        active_mask = active_mask.unsqueeze(0)
 
-    # Add batch dimension back for the fused logprob op.
+    # Add batch dimension back for the fused logprob op after CP-local scatters,
+    # whose indices address the one-dimensional packed token layout.
     rolled_targets = rolled_targets.unsqueeze(0)
     hidden = hidden.unsqueeze(0)
 
     seq_len_local = hidden.shape[1]
     eff_chunk = chunk_size if (chunk_size is not None and chunk_size < seq_len_local) else seq_len_local
-    probs: torch.Tensor = FusedLinearChunkedDistributedLogprob.apply(  # type: ignore
+    result = _fused_lm_head_logprob_apply(
+        fused_backend,
         hidden,
         lm_head_weight,
         rolled_targets,
@@ -772,48 +1041,94 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
         eff_chunk,
         group,
         inference_only,
-    ).contiguous()
+        active_mask,
+        active_spans,
+        return_entropy,
+        entropy_requires_grad,
+        softcap=softcap,
+        temperature=temperature,
+    )
+    if return_entropy:
+        probs, entropy_probs = result
+        entropy_probs = entropy_probs.contiguous()
+    else:
+        probs = result
+    probs = probs.contiguous()
 
     probs = probs.squeeze(0)
     if probs.dim() != 1:
         raise ValueError(f"Expected probs to be 1D after squeezing, but got shape {probs.shape}.")
+    if return_entropy:
+        entropy_probs = entropy_probs.squeeze(0)
+        if entropy_probs.dim() != 1:
+            raise ValueError(f"Expected entropy to be 1D after squeezing, but got shape {entropy_probs.shape}.")
 
     if cp_size > 1:
         probs = allgather_cp_sharded_packed_tensor(probs, cu_seqlens_padded, cp_group)
+        if return_entropy:
+            entropy_probs = allgather_cp_sharded_packed_tensor(entropy_probs, cu_seqlens_padded, cp_group)
 
-    out_logprobs = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=probs.dtype, device=probs.device)
     _, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
         cu_seqlens_padded, probs.shape[0], probs.device
     )
 
-    if sub_seq_lengths is not None:
-        row_indices, row_offsets, seq_lens = _packed_subseq_row_indices_offsets_and_lens(
-            cu_seqlens_padded, sub_seq_lengths, probs.device
+    logprobs = _unpack_prediction_values(
+        probs,
+        cu_seqlens_padded,
+        unpacked_seqlen,
+        seq_indices,
+        seq_offsets,
+        seq_lens_padded,
+        attention_mask,
+        sub_seq_lengths,
+    )
+    if return_entropy:
+        entropy = _unpack_prediction_values(
+            entropy_probs,
+            cu_seqlens_padded,
+            unpacked_seqlen,
+            seq_indices,
+            seq_offsets,
+            seq_lens_padded,
+            attention_mask,
+            sub_seq_lengths,
         )
-        valid_counts = torch.clamp(seq_lens - 1, min=0)
-        packed_mask = seq_offsets < valid_counts[seq_indices]
-        output_cols = row_offsets[seq_indices[packed_mask]] + seq_offsets[packed_mask]
-        output_rows = row_indices[seq_indices[packed_mask]]
-        output_in_bounds = output_cols < unpacked_seqlen - 1
-        out_logprobs[output_rows[output_in_bounds], output_cols[output_in_bounds]] = probs[packed_mask][
-            output_in_bounds
-        ]
-        return out_logprobs
+        return logprobs, entropy
+    return logprobs
 
-    if attention_mask is not None:
-        seq_lens = attention_mask.sum(dim=1, dtype=torch.long)
-        token_ordinals = attention_mask.to(torch.long).cumsum(dim=1)
-        output_mask = attention_mask[:, :-1] & (token_ordinals[:, :-1] < seq_lens.unsqueeze(1))
-        valid_counts = torch.clamp(seq_lens - 1, min=0)
-        packed_mask = seq_offsets < valid_counts[seq_indices]
-        out_logprobs[output_mask] = probs[packed_mask]
-        return out_logprobs
 
-    valid_counts = torch.clamp(seq_lens_padded - 1, min=0)
-    packed_mask = (seq_offsets < valid_counts[seq_indices]) & (seq_offsets < unpacked_seqlen - 1)
-    out_logprobs[seq_indices[packed_mask], seq_offsets[packed_mask]] = probs[packed_mask]
+def packed_cp_local_values(
+    values: torch.Tensor, cu_seqlens_padded: torch.Tensor, cp_size: int, cp_rank: int
+) -> torch.Tensor:
+    """Select this CP rank's mirrored chunks from a full packed ``[T]`` tensor."""
+    if cp_size <= 1:
+        return values
+    cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
+        cu_seqlens_padded, values.shape[0], values.device
+    )
+    cp_rank_for_token, local_indices = _packed_cp_rank_and_local_indices(
+        cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
+    )
+    local = torch.empty(values.shape[0] // cp_size, dtype=values.dtype, device=values.device)
+    selected = cp_rank_for_token == cp_rank
+    local[local_indices[selected]] = values[selected]
+    return local
 
-    return out_logprobs
+
+def packed_rolled_targets(
+    target: torch.Tensor, cu_seqlens_padded: torch.Tensor, cp_size: int, cp_rank: int, target_shift: int = 1
+) -> torch.Tensor:
+    """Roll each packed segment ``target_shift`` tokens ahead into targets and select this CP rank's rows.
+    Offset ``o`` of a segment of padded length ``n`` gets the segment's token at ``(o + target_shift) % n``.
+    ``1`` gives next-token targets; an MTP head at depth ``d`` (0-based) uses ``d + 2``. Labels past a
+    segment's last real token are padding or wrap to its start; the caller masks them (for the MTP heads,
+    mtp_action_aligned drops columns >= seq - target_shift, and loss_mask is 0 on padded actions)."""
+    cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
+        cu_seqlens_padded, target.shape[0], target.device
+    )
+    next_offsets = torch.remainder(seq_offsets + target_shift, seq_lens_padded[seq_indices])
+    rolled = target[cu_seqlens_padded[seq_indices] + next_offsets]
+    return packed_cp_local_values(rolled, cu_seqlens_padded, cp_size, cp_rank)
 
 
 def _packed_subseq_row_indices_offsets_and_lens(
@@ -853,11 +1168,11 @@ def _packed_subseq_row_indices_offsets_and_lens(
 def _packed_sequence_indices(
     cu_seqlens_padded: torch.Tensor, total_tokens: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    cu_seqlens_padded = cu_seqlens_padded.to(device=device, dtype=torch.long)
+    cu_seqlens_padded = cu_seqlens_padded.to(torch.long)
     token_indices = torch.arange(total_tokens, device=device)
     seq_indices = torch.searchsorted(cu_seqlens_padded[1:], token_indices, right=True)
     seq_offsets = token_indices - cu_seqlens_padded[seq_indices]
-    seq_lens_padded = cu_seqlens_padded[1:] - cu_seqlens_padded[:-1]
+    seq_lens_padded = lengths_from_offsets(cu_seqlens_padded)
     return cu_seqlens_padded, token_indices, seq_indices, seq_offsets, seq_lens_padded
 
 
@@ -940,6 +1255,8 @@ def vocab_parallel_entropy_packed_sequences(
     loss_mask: Optional[torch.Tensor],
     cp_group: Optional[torch.distributed.ProcessGroup],
     sub_seq_lengths: Optional[list[list[int]]] = None,
+    chunk_size: Optional[int] = None,
+    chunk_memory_mb: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute action-token entropy directly on TP+CP sharded packed logits.
 
@@ -948,19 +1265,18 @@ def vocab_parallel_entropy_packed_sequences(
         local term is normalized by the global action-token count. Megatron's
         schedule already applies the CP loss scale for two-output loss funcs.
     """
-    entropy_tokens = vocab_parallel_entropy(vocab_parallel_logits).squeeze(0)
-    device = entropy_tokens.device
-    dtype = entropy_tokens.dtype
+    device = vocab_parallel_logits.device
+    dtype = torch.promote_types(vocab_parallel_logits.dtype, torch.float32)
 
-    attention_mask = attention_mask.to(device=device, dtype=torch.bool)
-    cu_seqlens_padded = cu_seqlens_padded.to(device=device, dtype=torch.long)
+    attention_mask = attention_mask.to(torch.bool)
+    cu_seqlens_padded = cu_seqlens_padded.to(torch.long)
     batch_size = attention_mask.shape[0]
 
     action_weights = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=dtype, device=device)
     if loss_mask is None:
         action_weights[:, -num_actions:] = 1.0
     else:
-        action_weights[:, -num_actions:] = loss_mask.to(device=device, dtype=dtype)
+        action_weights[:, -num_actions:] = loss_mask.to(dtype)
 
     packed_weights = torch.zeros((int(cu_seqlens_padded[-1].item()),), dtype=dtype, device=device)
     if sub_seq_lengths is not None:
@@ -994,134 +1310,18 @@ def vocab_parallel_entropy_packed_sequences(
         cp_rank_for_token, local_indices = _packed_cp_rank_and_local_indices(
             cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
         )
-        local_weights = torch.zeros_like(entropy_tokens)
+        local_weights = torch.zeros((int(vocab_parallel_logits.shape[-2]),), dtype=dtype, device=device)
         current_rank_mask = cp_rank_for_token == cp_rank
         local_weights[local_indices[current_rank_mask]] = packed_weights[current_rank_mask]
     else:
         local_weights = packed_weights
 
-    local_entropy_sum = (entropy_tokens * local_weights).sum()
-    local_count = local_weights.sum()
-    global_count = local_count.detach().clone()
-    global_entropy_sum = local_entropy_sum.detach().clone()
-    if cp_size > 1:
-        torch.distributed.all_reduce(global_count, group=cp_group)
-        torch.distributed.all_reduce(global_entropy_sum, group=cp_group)
-    global_count = global_count.clamp(min=1.0)
-
-    entropy = global_entropy_sum / global_count
-    entropy_for_loss = local_entropy_sum / global_count
-    return entropy, entropy_for_loss
-
-
-def _fused_vocab_parallel_entropy_from_hidden(
-    hidden: torch.Tensor,
-    lm_head_weight: torch.Tensor,
-    tp_group: torch.distributed.ProcessGroup,
-    chunk_size: Optional[int] = None,
-    temperature: float = 1.0,
-) -> torch.Tensor:
-    """Per-token entropy from decoder ``hidden`` [B, S, H] + LM-head weight
-    [V//TP, H], chunked over the sequence so the [B, S, V//TP] logits are never
-    materialized. Mirrors the math of :class:`_VocabParallelEntropy` with the
-    output projection fused in. Intended for the no-grad entropy *metric*
-    (``use_entropy_loss=False``); call it inside a ``no_grad``/grad-disabled
-    context (the chunk loop recomputes logits and would otherwise build a graph).
-    """
-    if temperature != 1.0:
-        lm_head_weight = lm_head_weight / temperature
-    B, S = int(hidden.shape[0]), int(hidden.shape[1])
-    out = torch.empty((B, S), dtype=torch.float32, device=hidden.device)
-    eff = chunk_size if (chunk_size is not None and chunk_size < S) else S
-    for c0 in range(0, S, eff):
-        c1 = min(S, c0 + eff)
-        logits = torch.matmul(hidden[:, c0:c1, :].to(lm_head_weight.dtype), lm_head_weight.t()).to(torch.float32)
-        logits_max = logits.max(dim=-1, keepdim=True).values
-        torch.distributed.all_reduce(logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
-        exp = (logits - logits_max).exp_()
-        sum_exp = exp.sum(dim=-1, keepdim=True)
-        torch.distributed.all_reduce(sum_exp, group=tp_group)
-        softmax = exp / sum_exp
-        sum_softmax_times_logits = (softmax * logits).sum(dim=-1, keepdim=True)
-        torch.distributed.all_reduce(sum_softmax_times_logits, group=tp_group)
-        out[:, c0:c1] = (logits_max + sum_exp.log() - sum_softmax_times_logits).squeeze(-1)
-    return out
-
-
-def from_parallel_hidden_to_entropy_packed_sequences(
-    hidden: torch.Tensor,
-    lm_head_weight: torch.Tensor,
-    cu_seqlens_padded: torch.Tensor,
-    unpacked_seqlen: int,
-    num_actions: int,
-    attention_mask: torch.Tensor,
-    loss_mask: Optional[torch.Tensor],
-    cp_group: Optional[torch.distributed.ProcessGroup],
-    tp_group: torch.distributed.ProcessGroup,
-    sub_seq_lengths: Optional[list[list[int]]] = None,
-    chunk_size: Optional[int] = None,
-    temperature: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused-LM-head variant of :func:`vocab_parallel_entropy_packed_sequences`.
-
-    Identical action-token weighting / CP logic, but per-token entropy is
-    computed from ``hidden`` + ``lm_head_weight`` chunk-by-chunk instead of from
-    a materialized [1, T, V//TP] logits tensor. No-grad (metric only).
-    """
-    entropy_tokens = _fused_vocab_parallel_entropy_from_hidden(
-        hidden, lm_head_weight, tp_group, chunk_size=chunk_size, temperature=temperature
-    ).squeeze(0)
-    device = entropy_tokens.device
-    dtype = entropy_tokens.dtype
-
-    attention_mask = attention_mask.to(device=device, dtype=torch.bool)
-    cu_seqlens_padded = cu_seqlens_padded.to(device=device, dtype=torch.long)
-    batch_size = attention_mask.shape[0]
-
-    action_weights = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=dtype, device=device)
-    if loss_mask is None:
-        action_weights[:, -num_actions:] = 1.0
-    else:
-        action_weights[:, -num_actions:] = loss_mask.to(device=device, dtype=dtype)
-
-    packed_weights = torch.zeros((int(cu_seqlens_padded[-1].item()),), dtype=dtype, device=device)
-    if sub_seq_lengths is not None:
-        _, _, seq_indices, seq_offsets, _ = _packed_sequence_indices(cu_seqlens_padded, packed_weights.shape[0], device)
-        row_indices, row_offsets, seq_lens = _packed_subseq_row_indices_offsets_and_lens(
-            cu_seqlens_padded, sub_seq_lengths, device
-        )
-        valid_counts = torch.clamp(seq_lens - 1, min=0)
-        packed_mask = seq_offsets < valid_counts[seq_indices]
-        output_cols = row_offsets[seq_indices[packed_mask]] + seq_offsets[packed_mask]
-        output_rows = row_indices[seq_indices[packed_mask]]
-        output_in_bounds = output_cols < action_weights.shape[1]
-        packed_weights[torch.arange(packed_weights.shape[0], device=device)[packed_mask][output_in_bounds]] = (
-            action_weights[output_rows[output_in_bounds], output_cols[output_in_bounds]]
-        )
-    else:
-        seq_lens = attention_mask.sum(dim=1, dtype=torch.long)
-        token_ordinals = attention_mask.to(torch.long).cumsum(dim=1)
-        output_mask = attention_mask[:, :-1] & (token_ordinals[:, :-1] < seq_lens.unsqueeze(1))
-        token_offsets = token_ordinals - 1
-        packed_indices = cu_seqlens_padded[:-1].unsqueeze(1) + token_offsets
-        packed_weights[packed_indices[:, :-1][output_mask]] = action_weights[output_mask]
-
-    cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
-    if cp_size > 1:
-        cp_rank = torch.distributed.get_rank(cp_group)
-        _, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
-            cu_seqlens_padded, packed_weights.shape[0], device
-        )
-        cp_rank_for_token, local_indices = _packed_cp_rank_and_local_indices(
-            cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
-        )
-        local_weights = torch.zeros_like(entropy_tokens)
-        current_rank_mask = cp_rank_for_token == cp_rank
-        local_weights[local_indices[current_rank_mask]] = packed_weights[current_rank_mask]
-    else:
-        local_weights = packed_weights
-
-    local_entropy_sum = (entropy_tokens * local_weights).sum()
+    local_entropy_sum = vocab_parallel_entropy_weighted_sum(
+        vocab_parallel_logits,
+        local_weights,
+        chunk_size=chunk_size,
+        chunk_memory_mb=chunk_memory_mb,
+    )
     local_count = local_weights.sum()
     global_count = local_count.detach().clone()
     global_entropy_sum = local_entropy_sum.detach().clone()
@@ -1239,40 +1439,120 @@ class AllGatherCPTensor(torch.autograd.Function):
         return grad_input, None, None  # , None
 
 
-# Below ported from https://github.com/volcengine/verl/blob/main/verl/utils/megatron/tensor_parallel.py#L109
+def _entropy_shift(logits: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
+    """``logits - max`` in ``maximum``'s dtype; -inf logits become a finite value with no mass."""
+    return (logits.to(maximum.dtype) - maximum).clamp_(min=torch.finfo(maximum.dtype).min)
+
+
+def _entropy_row_stats(logits: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
+    """Per-row fp64 ``[tail, count, weighted]`` for ``s = logits - max``: ``tail = sum_{s<0} e^s``,
+    ``count = #{s = 0}``, ``weighted = sum e^s * -s``. All terms are non-negative; fp64 accumulation keeps
+    the row sums, and so the gradient's shared ``E_p[-s]`` offset, at elementwise precision."""
+    shifted = _entropy_shift(logits, maximum)
+    exp = shifted.exp()
+    leading = shifted == 0
+    tail = exp.masked_fill(leading, 0.0).sum(dim=-1, dtype=torch.float64)
+    count = leading.sum(dim=-1, dtype=torch.float64)
+    weighted = exp.mul_(shifted).sum(dim=-1, dtype=torch.float64).neg_()
+    return torch.stack((tail, count, weighted), dim=-1)
+
+
+def _entropy_grad(
+    logits: torch.Tensor, maximum: torch.Tensor, mean_gap: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """``scale * e^s * (s + mean_gap)`` in ``logits``' dtype; exact zero offset at the maximum."""
+    shifted = _entropy_shift(logits, maximum)
+    exp = shifted.exp()
+    return shifted.add_(mean_gap).mul_(exp).mul_(scale).to(logits.dtype)
+
+
+@cache
+def _compiled(fn):
+    return torch.compile(fn, dynamic=True)
+
+
+def _fused(fn, logits: torch.Tensor):
+    """On GPU, fuse ``fn`` so it materializes no vocabulary-sized temporaries."""
+    return _compiled(fn) if logits.is_cuda else fn
+
+
 class _VocabParallelEntropy(torch.autograd.Function):
+    """Entropy of the softmax over tensor-parallel vocabulary shards, without cancellation.
+
+    With ``s = z - max`` and ``Z = count + tail`` (the max-tied ``e^0`` terms kept out of the tail),
+    ``H = log Z + E_p[-s]`` and ``dH/dz = -p * (s + E_p[-s])``: the entropy sums non-negative terms and
+    the gradient at the maximum is ``-p * E_p[-s]``, so near-certain rows keep their relative accuracy.
+    Computes in fp32 (fp64 for fp64 logits) with fp64 row sums; saves only the logits and per-row statistics.
+    """
+
     @staticmethod
     def forward(ctx, vocab_parallel_logits: torch.Tensor) -> torch.Tensor:
-        @torch.compile(dynamic=True)
-        def mul_reduce(a, b):
-            return (a * b).sum(dim=-1, keepdim=True)
-
-        logits_max = vocab_parallel_logits.max(dim=-1, keepdim=True).values
-        dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=mpu.get_tensor_model_parallel_group())
-        normalized_vocab_parallel_logits = vocab_parallel_logits - logits_max
-        normalized_exp_logits = normalized_vocab_parallel_logits.exp_()
-        normalized_sum_exp_logits = normalized_exp_logits.sum(dim=-1, keepdim=True)
-        dist.all_reduce(normalized_sum_exp_logits, group=mpu.get_tensor_model_parallel_group())
-        softmax_logits = normalized_exp_logits.div_(normalized_sum_exp_logits)
-        sum_softmax_times_logits = mul_reduce(softmax_logits, vocab_parallel_logits)
-        dist.all_reduce(sum_softmax_times_logits, group=mpu.get_tensor_model_parallel_group())
-        entropy = logits_max + normalized_sum_exp_logits.log() - sum_softmax_times_logits
-        ctx.save_for_backward(vocab_parallel_logits, softmax_logits, sum_softmax_times_logits)
-        return entropy.squeeze(dim=-1)
+        group = mpu.get_tensor_model_parallel_group()
+        dtype = torch.promote_types(vocab_parallel_logits.dtype, torch.float32)
+        maximum = vocab_parallel_logits.amax(dim=-1, keepdim=True).to(dtype)
+        dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=group)
+        stats = _fused(_entropy_row_stats, vocab_parallel_logits)(vocab_parallel_logits, maximum)
+        dist.all_reduce(stats, group=group)
+        tail, count, weighted = stats.unbind(dim=-1)
+        normalizer = count + tail
+        mean_gap = weighted / normalizer
+        entropy = count.log() + torch.log1p(tail / count) + mean_gap
+        ctx.save_for_backward(vocab_parallel_logits, maximum, mean_gap.to(dtype), normalizer)
+        return entropy.to(dtype)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        vocab_parallel_logits, softmax_logits, sum_softmax_times_logits = ctx.saved_tensors
-        # grad = softmax * (sum_softmax_times_logits - vocab_parallel_logits) * grad_output
-        # NOTE: do NOT mutate vocab_parallel_logits in-place. The same logits tensor may also
-        # be saved for backward by ChunkedDistributedLogprob; even the "sub_ then add_" restore
-        # pattern bumps the storage version counter and trips that Function's version check.
-        softmax_logits.mul_(sum_softmax_times_logits - vocab_parallel_logits)
-        softmax_logits.mul_(grad_output.unsqueeze(dim=-1))
-        return softmax_logits
+        # Reads the logits without mutating them: ChunkedDistributedLogprob may save the same tensor.
+        logits, maximum, mean_gap, normalizer = ctx.saved_tensors
+        scale = (grad_output / normalizer).neg_().to(maximum.dtype).unsqueeze(-1)
+        return _fused(_entropy_grad, logits)(logits, maximum, mean_gap.unsqueeze(-1), scale)
 
 
-def vocab_parallel_entropy(vocab_parallel_logits: torch.Tensor) -> torch.Tensor:
+def _floor_power_of_two(value: int) -> int:
+    return 1 << (value.bit_length() - 1)
+
+
+def _resolve_vocab_entropy_chunk_size(
+    vocab_parallel_logits: torch.Tensor,
+    chunk_size: Optional[int],
+    chunk_memory_mb: int,
+    peak_factor: int = 4,
+) -> Optional[int]:
+    """Resolve the sequence chunk size for vocab entropy.
+
+    ``None`` disables chunking. ``0`` uses the runtime vocab shard and dtype to
+    choose a size. Positive values specify the number of tokens per chunk.
+    """
+    if chunk_size is None:
+        return None
+    if chunk_size < 0:
+        raise ValueError(f"chunk_size must be non-negative or None, got {chunk_size}")
+    if chunk_memory_mb <= 0:
+        raise ValueError(f"chunk_memory_mb must be positive, got {chunk_memory_mb}")
+    seq_len = int(vocab_parallel_logits.shape[-2])
+    if seq_len <= 0:
+        return None
+    if chunk_size > 0:
+        return chunk_size if chunk_size < seq_len else None
+
+    budget_bytes = int(chunk_memory_mb) * 1024 * 1024
+    leading_elements = prod(vocab_parallel_logits.shape[:-2])
+    bytes_per_token = (
+        leading_elements * int(vocab_parallel_logits.shape[-1]) * vocab_parallel_logits.element_size() * peak_factor
+    )
+    if bytes_per_token <= 0:
+        return None
+
+    auto_chunk = max(1, min(seq_len, budget_bytes // bytes_per_token))
+    auto_chunk = _floor_power_of_two(auto_chunk)
+    return auto_chunk if auto_chunk < seq_len else None
+
+
+def vocab_parallel_entropy(
+    vocab_parallel_logits: torch.Tensor,
+    chunk_size: Optional[int] = None,
+    chunk_memory_mb: int = 512,
+) -> torch.Tensor:
     """Compute entropy when the logits are sharded in tp ranks
 
     Args:
@@ -1281,4 +1561,38 @@ def vocab_parallel_entropy(vocab_parallel_logits: torch.Tensor) -> torch.Tensor:
     Returns: (total_nnz,)
 
     """
-    return _VocabParallelEntropy.apply(vocab_parallel_logits)
+    resolved_chunk_size = _resolve_vocab_entropy_chunk_size(vocab_parallel_logits, chunk_size, chunk_memory_mb)
+    if resolved_chunk_size is None:
+        return _VocabParallelEntropy.apply(vocab_parallel_logits)
+
+    entropy_chunks = []
+    seq_len = int(vocab_parallel_logits.shape[-2])
+    for start in range(0, seq_len, resolved_chunk_size):
+        end = min(start + resolved_chunk_size, seq_len)
+        entropy_chunks.append(_VocabParallelEntropy.apply(vocab_parallel_logits[..., start:end, :]))
+    return torch.cat(entropy_chunks, dim=-1)
+
+
+def vocab_parallel_entropy_weighted_sum(
+    vocab_parallel_logits: torch.Tensor,
+    weights: torch.Tensor,
+    chunk_size: Optional[int] = None,
+    chunk_memory_mb: int = 512,
+) -> torch.Tensor:
+    """Compute ``sum(entropy * weights)`` with bounded temporary memory."""
+    resolved_chunk_size = _resolve_vocab_entropy_chunk_size(vocab_parallel_logits, chunk_size, chunk_memory_mb)
+    if resolved_chunk_size is None:
+        entropy_tokens = _VocabParallelEntropy.apply(vocab_parallel_logits)
+        return (entropy_tokens * weights).sum()
+
+    # Keep an autograd edge even when every chunk is masked out.
+    local_entropy_sum = vocab_parallel_logits[..., :0, :].sum()
+    seq_len = int(vocab_parallel_logits.shape[-2])
+    for start in range(0, seq_len, resolved_chunk_size):
+        end = min(start + resolved_chunk_size, seq_len)
+        weight_chunk = weights[start:end]
+        if torch.count_nonzero(weight_chunk).item() == 0:
+            continue
+        entropy_chunk = _VocabParallelEntropy.apply(vocab_parallel_logits[..., start:end, :])
+        local_entropy_sum = local_entropy_sum + (entropy_chunk * weight_chunk).sum()
+    return local_entropy_sum

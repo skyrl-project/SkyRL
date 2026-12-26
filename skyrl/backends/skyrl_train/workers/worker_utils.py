@@ -1,15 +1,27 @@
 import math
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import torch
 import torch.distributed as dist
 
 from skyrl.backends.skyrl_train.distributed.strategy import DistributedStrategy
-from skyrl.backends.skyrl_train.training_batch import TensorBatch, TrainingInputBatch
+from skyrl.backends.skyrl_train.training_batch import (
+    PACKED_FIELD_PADDING,
+    REAL_SAMPLE_MASK,
+    TensorBatch,
+    TrainingInputBatch,
+    make_packed_field_padding,
+    packed_dummy_row_segments,
+)
+from skyrl.backends.skyrl_train.utils.device import device_module
+from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.train.dataset.bin_packing import make_seq_packer
 from skyrl.train.dataset.replay_buffer import Experience
 
+# Loss metrics are contributions normalized over the whole optimizer step, so they sum. KL and
+# entropy are too, though their names do not end in `_loss`.
+MINIBATCH_SUM_METRICS = frozenset({"policy_kl", "policy_entropy"})
 # Per-micro-batch abs diff between train-step and rollout logprobs. The moments (`_mean`,
 # `_sq_mean`) and `_max`/`_min` reduce correctly across micro-batches, DP ranks, and
 # mini-batches; the std is reconstructed from the moments downstream.
@@ -19,6 +31,16 @@ MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_P
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_max"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_min"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_std"
+
+
+def get_inference_weight_prefix(is_multimodal_lm_only: bool) -> str:
+    """Return the enclosing inference-model prefix omitted by language-only loading.
+
+    Shared by full-weight and LoRA exports. This preserves the existing assumption
+    that the inference VLM exposes its text model under ``language_model``; it is
+    not a universal naming convention for all VLM architectures.
+    """
+    return "language_model." if is_multimodal_lm_only else ""
 
 
 @torch.no_grad()
@@ -49,19 +71,26 @@ def compute_minibatch_rollout_logprob_diff_metrics(
     }
 
 
+def _is_summed_metric(key: str) -> bool:
+    """Minibatch-normalized contributions that ``sum_loss_metrics`` sums instead of averaging."""
+    return key == "loss" or key.endswith("_loss") or key in MINIBATCH_SUM_METRICS
+
+
 def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = False) -> Dict[str, float]:
     """Reduce scalar metrics from a list of entries per key with the appropriate reduction.
 
     Default reduction is mean. Metrics ending in `_min` or `_max` use min/max respectively.
 
-    If sum_loss_metrics is True, metrics ending in `_loss` are summed instead of averaged.
+    If sum_loss_metrics is True, metrics named 'loss', ending in `_loss` or in
+    `MINIBATCH_SUM_METRICS` are summed instead of averaged.
     This should be used if the scaling is already done at the advantage level.
     See `apply_loss_reduction_to_advantages_minibatch` for more details.
 
     Args:
         metrics: Dictionary of metrics with keys as metric names and values as lists of metric values.
             The list of values corresponds to micro-batches within a single mini-batch.
-        sum_loss_metrics: If True, metrics ending in `_loss` are summed (for pre-scaled policy losses).
+        sum_loss_metrics: If True, metrics named ``loss`` or ending in ``_loss`` are summed
+            (for pre-scaled policy losses).
     """
     reduced_metrics = dict()
     for k, v in metrics.items():
@@ -73,7 +102,7 @@ def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = Fal
             reduced_metrics[k] = max(v)
         elif k.endswith("_min"):
             reduced_metrics[k] = min(v)
-        elif sum_loss_metrics and k.endswith("_loss"):
+        elif sum_loss_metrics and _is_summed_metric(k):
             reduced_metrics[k] = sum(v)
         else:
             reduced_metrics[k] = sum(v) / len(v)
@@ -89,17 +118,18 @@ def all_reduce_metrics(
     """All reduce metrics across all processes.
 
     Default reduction is mean. Metrics ending in `_min` or `_max` use min/max respectively.
-    If sum_loss_metrics is True, metrics ending in `_loss` are summed instead of averaged.
+    If sum_loss_metrics is True, loss metrics and RL regularizer contributions are
+    summed instead of averaged.
 
     Args:
         metrics: Dictionary of metric name to scalar value.
         strategy: Distributed strategy for all-reduce.
         group: Process group for all-reduce.
-        sum_loss_metrics: If True, metrics ending in `_loss` are summed (for pre-scaled policy losses).
+        sum_loss_metrics: Sum contributions normalized over the whole minibatch.
     """
     min_metrics = {k: v for k, v in metrics.items() if k.endswith("_min")}
     max_metrics = {k: v for k, v in metrics.items() if k.endswith("_max")}
-    sum_metrics = {k: v for k, v in metrics.items() if sum_loss_metrics and k.endswith("_loss")}
+    sum_metrics = {k: v for k, v in metrics.items() if sum_loss_metrics and _is_summed_metric(k)}
     mean_metrics = {
         k: v for k, v in metrics.items() if k not in min_metrics and k not in max_metrics and k not in sum_metrics
     }
@@ -125,9 +155,20 @@ class BaseBatchIterator:
     def __iter__(self) -> Iterator[TrainingInputBatch]:
         raise NotImplementedError
 
+    @property
+    def num_padding_microbatches(self) -> int:
+        return 0
+
     def reorder_and_combine_batches(self, batches: List[TensorBatch]) -> TensorBatch:
         """Reorder and combine output batches to form a single output."""
         raise NotImplementedError
+
+    def reorder_and_combine_items(self, outputs: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Flatten per-sample outputs, one per input row (callers trim their own padding)."""
+        flat = [item for batch in outputs for item in batch]
+        if flat and len(flat) != self.data.batch_size:
+            raise ValueError("Per-sample output count does not match the input batch")
+        return flat
 
     @staticmethod
     def batch_to_experience(batch: TrainingInputBatch):
@@ -142,10 +183,12 @@ class BaseBatchIterator:
             advantages=batch.get("advantages"),
             attention_mask=batch.get("attention_mask"),
             loss_mask=batch.get("loss_mask"),
-            action_mask=batch.get("response_mask"),
+            response_mask=batch.get("response_mask"),
             num_actions=batch.metadata["response_length"],  # int
             rollout_logprobs=batch.get("rollout_logprobs"),
             rollout_expert_indices=batch.get("rollout_expert_indices"),
+            router_padding_mask=batch.get("router_padding_mask"),
+            rollout_sample_support=batch.get(SAMPLE_SUPPORT_FIELD),
             # additional info
             # can be used to log metrics etc for micro-batches in the worker
             info={},
@@ -157,6 +200,7 @@ class BaseBatchIterator:
             # Per-row sub-sequence lengths for sequence packing (None otherwise);
             # chunked per micro-batch by ``TensorBatch.chunk`` like any other field.
             sub_seq_lengths=batch.get("sub_seq_lengths"),
+            real_sample_mask=batch.real_sample_mask,
         )
         return exp
 
@@ -301,17 +345,23 @@ class TokenBasedBatchIterator(BaseBatchIterator):
                 # Loss mask is all zeros so padding samples don't contribute to the loss.
                 "loss_mask": torch.zeros((batch_size, num_actions), dtype=int, device=device),
                 "response_mask": torch.ones((batch_size, num_actions), dtype=int, device=device),
+                REAL_SAMPLE_MASK: torch.zeros(batch_size, dtype=torch.bool, device=device),
             }
         )
-        # Add optional fields such as `rollout_logprobs` and `rollout_expert_indices` to padding batch
+        # Add optional fields to the padding batch.
         if self.data.get("rollout_logprobs") is not None:
             ref_tensor = self.data["rollout_logprobs"]
             data["rollout_logprobs"] = torch.zeros((batch_size, num_actions), dtype=ref_tensor.dtype, device=device)
-        if self.data.get("rollout_expert_indices") is not None:
-            ref_tensor = self.data["rollout_expert_indices"]
-            data["rollout_expert_indices"] = torch.zeros(
-                (batch_size, *ref_tensor.shape[1:]), dtype=ref_tensor.dtype, device=device
-            )
+        for key in PACKED_FIELD_PADDING:
+            # Per-token fields cover the dummy attended token; response fields do not.
+            if self.data.get(key) is not None:
+                data[key] = make_packed_field_padding(
+                    key,
+                    self.data[key],
+                    segment_lengths=packed_dummy_row_segments(key, batch_size),
+                )
+        if self.data.get("router_padding_mask") is not None:
+            data["router_padding_mask"] = torch.ones((batch_size, seq_len), dtype=torch.bool, device=device)
         data.metadata = {}
         if self.data.metadata:
             data.metadata.update(self.data.metadata)
@@ -326,8 +376,8 @@ class TokenBasedBatchIterator(BaseBatchIterator):
             return local_num_microbatches
 
         # Get the maximum number of batches across all DP workers
-        if torch.cuda.is_available():
-            device = torch.cuda.current_device()
+        if device_module().is_available():
+            device = device_module().current_device()
         else:
             device = torch.device("cpu")
         num_microbatches_tensor = torch.tensor(local_num_microbatches, dtype=torch.long, device=device)
@@ -401,6 +451,22 @@ class TokenBasedBatchIterator(BaseBatchIterator):
         reordered_batch = type(ref_microbatch)(reordered_data)
         reordered_batch.metadata = ref_microbatch.metadata
         return reordered_batch
+
+    def reorder_and_combine_items(self, batches: List[List[dict]]) -> List[dict]:
+        """Restore per-sample microbatch outputs to input order, one per input row."""
+        if not any(batches):
+            return []
+        if len(batches) != len(self):
+            raise ValueError("Output microbatch count does not match the iterator")
+        ordered = [None] * self.data.batch_size
+        for original_indices, items in zip(self._microbatches, batches):
+            if len(items) < len(original_indices):
+                raise ValueError("Microbatch output has fewer items than input samples")
+            for original_idx, item in zip(original_indices, items):
+                ordered[original_idx] = item
+        if any(item is None for item in ordered):
+            raise ValueError("Microbatch outputs do not cover every input sample")
+        return ordered
 
 
 def get_microbatch_iterator(

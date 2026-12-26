@@ -1,17 +1,18 @@
+import asyncio
 import math
 import os
 import shutil
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-import ray
 import torch
 from jaxtyping import Float
 from loguru import logger
-from ray.util.placement_group import placement_group
+from ray.util.placement_group import placement_group, remove_placement_group
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
@@ -20,19 +21,21 @@ from skyrl.backends.skyrl_train.distributed.dispatch import (
     MeshRank,
     loss_fn_outputs_to_tensor,
 )
-from skyrl.backends.skyrl_train.inference_engines.inference_engine_client import (
-    InferenceEngineClient,
+from skyrl.backends.skyrl_train.inference_servers.base import (
+    InferenceEngineInterface,
 )
-from skyrl.backends.skyrl_train.inference_engines.utils import (
+from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     get_sampling_params_for_backend,
 )
 from skyrl.backends.skyrl_train.training_batch import (
-    TensorList,
     TrainingInputBatch,
     pad_training_input_batch,
 )
 from skyrl.backends.skyrl_train.utils import ppo_utils
 from skyrl.backends.skyrl_train.utils.io import io
+from skyrl.backends.skyrl_train.utils.loss_normalization import (
+    MinibatchLossNormalization,
+)
 from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     off_policy_correction_enabled,
 )
@@ -40,10 +43,12 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     LOSSES_WITHOUT_OLD_LOGPROBS,
     AdaptiveKLController,
     FixedKLController,
+    PolicyLossType,
     apply_loss_reduction_to_advantages_minibatch,
     compute_approx_kl,
     get_kl_controller,
 )
+from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.backends.skyrl_train.workers.worker import PPORayActorGroup
 from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
@@ -52,11 +57,13 @@ from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.dataset import PromptDataset
 from skyrl.train.dataset.preprocess import (
+    RowCollation,
     compute_prompt_boundaries,
     compute_prompt_mini_batch_boundaries,
-    convert_prompts_responses_to_batch_tensors,
+    rows_to_training_input,
 )
-from skyrl.train.evaluate import evaluate, evaluate_step_wise
+from skyrl.train.evaluate import evaluate
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.generators.base import (
     GeneratorInput,
     GeneratorInterface,
@@ -69,16 +76,18 @@ from skyrl.train.generators.utils import (
 )
 from skyrl.train.utils import (
     Timer,
+    deadline,
     get_ray_pg_ready_with_timeout,
     trainer_utils,
 )
 from skyrl.train.utils.callbacks import (
     CallbackHandler,
     CallbackInput,
+    ReleaseOptimizerStateFilesCallback,
     TrainingCallback,
     TrainingControl,
 )
-from skyrl.train.utils.logging_utils import log_example
+from skyrl.train.utils.mfu import MFUTracker, mfu_support
 from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trainer_utils import (
@@ -94,8 +103,203 @@ from skyrl.train.utils.trainer_utils import (
     validate_generator_output,
     zero_variance_filter,
 )
+from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_example
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
+
+
+def start_model_groups(
+    cfg, colocate_pg, pad_token_id, total_training_steps, PolicyWorker, CriticWorker, RefWorker, startup
+):
+    """Initialize training actors independently of the sampler and its router."""
+
+    def new_group(*args, **kwargs):
+        group = PPORayActorGroup(*args, **kwargs)
+        startup.callback(group.shutdown)
+        return group
+
+    pg = None
+
+    use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
+
+    if cfg.trainer.placement.colocate_all:
+        num_policy_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
+        num_critic_gpus = cfg.trainer.placement.critic_num_gpus_per_node * cfg.trainer.placement.critic_num_nodes
+        num_ref_gpus = cfg.trainer.placement.ref_num_gpus_per_node * cfg.trainer.placement.ref_num_nodes
+        ie_cfg = cfg.generator.inference_engine
+        num_rollout_gpus = (
+            ie_cfg.num_engines * ie_cfg.tensor_parallel_size * ie_cfg.pipeline_parallel_size * ie_cfg.data_parallel_size
+        )
+        assert (
+            num_policy_gpus == num_rollout_gpus
+        ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
+        pg = colocate_pg
+
+        policy_model = new_group(
+            cfg.trainer,
+            cfg.trainer.placement.policy_num_nodes,
+            cfg.trainer.placement.policy_num_gpus_per_node,
+            PolicyWorker,
+            pg=pg,
+            num_gpus_per_actor=0.2 if pg else 1,
+            colocate_all=True,
+            sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+            record_memory=cfg.trainer.policy.record_memory,
+        )
+        if use_ref_model:
+            assert (
+                num_policy_gpus == num_ref_gpus
+            ), "num_policy_gpus and num_ref_gpus must be the same when colocating policy and ref model"
+            ref_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.ref_num_nodes,
+                cfg.trainer.placement.ref_num_gpus_per_node,
+                RefWorker,
+                pg=pg,
+                num_gpus_per_actor=0.2 if pg else 1,
+                colocate_all=True,
+                sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+            )
+        else:
+            ref_model = None
+
+        if cfg.trainer.critic.model.path:
+            assert (
+                num_policy_gpus == num_critic_gpus
+            ), "num_policy_gpus and num_critic_gpus must be the same when colocating policy and critic model"
+            critic_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.critic_num_nodes,
+                cfg.trainer.placement.critic_num_gpus_per_node,
+                CriticWorker,
+                pg=pg,
+                num_gpus_per_actor=0.2,
+                colocate_all=True,
+                sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
+            )
+        else:
+            critic_model = None
+
+    else:
+        if cfg.trainer.placement.colocate_policy_ref and use_ref_model:
+            assert (
+                cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
+                and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
+            ), "num_nodes and num_gpus_per_node must be the same when colocate policy and ref model."
+
+            bundles = [
+                {
+                    "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                    "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                }
+                for _ in range(cfg.trainer.placement.policy_num_nodes)
+            ]
+            raw_pg = placement_group(bundles, strategy="PACK")
+            get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
+            startup.callback(remove_placement_group, raw_pg)
+            pg = ResolvedPlacementGroup(raw_pg)
+
+        policy_model = new_group(
+            cfg.trainer,
+            cfg.trainer.placement.policy_num_nodes,
+            cfg.trainer.placement.policy_num_gpus_per_node,
+            PolicyWorker,
+            pg=pg,
+            num_gpus_per_actor=0.75 if pg else 1,
+            colocate_all=False,
+            sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+        )
+        if use_ref_model:
+            ref_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.ref_num_nodes,
+                cfg.trainer.placement.ref_num_gpus_per_node,
+                RefWorker,
+                pg=pg,
+                num_gpus_per_actor=0.25 if pg else 1,
+                colocate_all=False,
+                sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+            )
+            if pg is not None:
+                # The shared policy/ref placement group `pg` is set only when colocate_policy_ref is enabled
+                logger.info(
+                    "Colocating policy and ref on the same GPUs across "
+                    f"{cfg.trainer.placement.policy_num_nodes} node(s)."
+                )
+        else:
+            ref_model = None
+
+        if cfg.trainer.critic.model.path:
+            critic_model = new_group(
+                cfg.trainer,
+                cfg.trainer.placement.critic_num_nodes,
+                cfg.trainer.placement.critic_num_gpus_per_node,
+                CriticWorker,
+                num_gpus_per_actor=1,
+                colocate_all=False,
+                sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
+            )
+        else:
+            critic_model = None
+
+    policy_steps_per_train_batch = (
+        cfg.trainer.train_batch_size // cfg.trainer.policy_mini_batch_size * cfg.trainer.update_epochs_per_batch
+    )
+    critic_steps_per_train_batch = 0
+    if cfg.trainer.critic.model.path:
+        critic_steps_per_train_batch = (
+            cfg.trainer.train_batch_size // cfg.trainer.critic_mini_batch_size * cfg.trainer.update_epochs_per_batch
+        )
+    policy_num_training_steps = (
+        total_training_steps * policy_steps_per_train_batch if total_training_steps is not None else None
+    )
+    critic_num_training_steps = (
+        total_training_steps * critic_steps_per_train_batch if total_training_steps is not None else None
+    )
+    refs = []
+    if not cfg.trainer.placement.colocate_all:
+        if ref_model is not None:
+            refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
+        refs.extend(
+            policy_model.async_init_model(
+                cfg.trainer.policy.model.path,
+                num_training_steps=policy_num_training_steps,
+            )
+        )
+        if cfg.trainer.critic.model.path:
+            refs.extend(
+                critic_model.async_init_model(
+                    cfg.trainer.critic.model.path,
+                    num_training_steps=critic_num_training_steps,
+                )
+            )
+    else:
+        if ref_model is not None:
+            deadline.ray_get(ref_model.async_init_model(cfg.trainer.ref.model.path), "init_ref_model")
+            ref_model.offload_to_cpu()
+        deadline.ray_get(
+            policy_model.async_init_model(
+                cfg.trainer.policy.model.path,
+                num_training_steps=policy_num_training_steps,
+            ),
+            "init_policy_model",
+        )
+        deadline.ray_get(
+            policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", pad_token_id),
+            "set_pad_token_id",
+        )
+        policy_model.offload_to_cpu()
+        if cfg.trainer.critic.model.path:
+            deadline.ray_get(
+                critic_model.async_init_model(
+                    cfg.trainer.critic.model.path,
+                    num_training_steps=critic_num_training_steps,
+                ),
+                "init_critic_model",
+            )
+            critic_model.offload_to_cpu()
+
+    return policy_model, critic_model, ref_model, refs
 
 
 class RayPPOTrainer:
@@ -105,7 +309,7 @@ class RayPPOTrainer:
         tracker: Tracking,
         tokenizer: AutoTokenizer,
         train_dataset: Optional[PromptDataset],
-        inference_engine_client: InferenceEngineClient,
+        inference_engine_client: InferenceEngineInterface,
         generator: GeneratorInterface,
         colocate_pg: Optional[ResolvedPlacementGroup] = None,
         eval_dataset: Optional[PromptDataset] = None,
@@ -138,7 +342,13 @@ class RayPPOTrainer:
             VLLMMetricsScraper() if cfg.generator.inference_engine.enable_ray_prometheus_stats else None
         )
 
+        self._metrics_finalized = False
+        self._resumed_from_checkpoint = False
+
         self._ray_gpu_monitor = RayGpuMonitor() if cfg.trainer.enable_ray_gpu_monitor else None
+
+        # trajectory logger is installed after construction if needed
+        self.trajectory_logger: TrajectoryLogger = None
 
         # initialized in `build_models`
         self.policy_model: PPORayActorGroup = None
@@ -146,6 +356,9 @@ class RayPPOTrainer:
         self.ref_model: Optional[PPORayActorGroup] = None
         # used for checkpoint cleanup
         self._node_ids: Optional[List[str]] = None
+        # Step whose async checkpoint write is still in flight: its `latest` marker is
+        # written only once the write is finalized (see `_commit_pending_checkpoint`).
+        self._pending_ckpt_step: Optional[int] = None
 
         self.dynamic_sampling_state: Optional[DynamicSamplingState] = None
 
@@ -154,6 +367,8 @@ class RayPPOTrainer:
 
         self._callback_handler = CallbackHandler(callbacks)
         self._training_control = TrainingControl()
+        if cfg.trainer.policy.megatron_config.optimizer_offload_to_disk.dir is not None:
+            self.add_callback(ReleaseOptimizerStateFilesCallback())
         self._current_epoch: int = 0
 
         configure_ray_worker_logging()
@@ -161,6 +376,48 @@ class RayPPOTrainer:
         self._num_training_gpus = (
             cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
         )
+        self._mfu_tracker: Optional[MFUTracker] = None
+        if cfg.trainer.log_mfu:
+            self._mfu_tracker = MFUTracker(
+                mfu_support(
+                    cfg.trainer.strategy, cfg.trainer.policy.megatron_config, cfg.trainer.policy.model.lora.rank
+                ),
+                num_gpus=self._num_training_gpus,
+                prefix="trainer",
+            )
+
+    def policy_mfu_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """Returns FLOPs/MFU metrics for the policy training of the step just run.
+
+        Covers forward + backward over every mini-batch and ``update_epochs_per_batch`` epochs.
+        ``mfu`` divides by the policy workers' time in ``forward_backward`` and ``optim_step``, and
+        ``mfu_e2e`` by the driver's ``policy_train`` timing; critic training, the logprob/ref
+        forwards and generation are excluded from both.
+        """
+        if self._mfu_tracker is None:
+            return {}
+        return self._mfu_tracker.step_metrics(
+            self.dispatch,
+            training_input,
+            self.all_timings.get("policy_train", 0.0),
+            passes=self.cfg.trainer.update_epochs_per_batch,
+        )
+
+    def training_throughput_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """Returns the throughput and MFU metrics for the critic and policy training of the step just run.
+
+        ``trainer/tokens_per_second_per_gpu`` divides the batch's tokens (its ``attention_mask``: prompt and
+        response tokens of every row, including rows padded in to balance data-parallel ranks) by the driver's
+        ``train_critic_and_policy`` timing and the policy's GPU count. The MFU metrics are
+        :meth:`policy_mfu_metrics`.
+        """
+        metrics: Dict[str, float] = {}
+        train_time = self.all_timings.get("train_critic_and_policy", 0.0)
+        if train_time > 0 and training_input.get("attention_mask") is not None:
+            total_tokens = int(training_input["attention_mask"].sum().item())
+            metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (train_time * self._num_training_gpus)
+        metrics.update(self.policy_mfu_metrics(training_input))
+        return metrics
 
     def add_callback(self, callback: TrainingCallback) -> None:
         """Register a callback. Events fired after this call reach the new callback."""
@@ -188,6 +445,26 @@ class RayPPOTrainer:
         """Check if critic model is configured."""
         return bool(self.cfg.trainer.critic.model.path)
 
+    @property
+    def _torch_profiler_enabled(self) -> bool:
+        """Whether to dispatch policy profiler RPCs."""
+        return self.cfg.trainer.policy.torch_profiler_config.enable
+
+    def _profiler_start(self) -> None:
+        """Start policy profiling when enabled."""
+        if self._torch_profiler_enabled:
+            self.dispatch.start_profile("policy")
+
+    def _profiler_step(self) -> None:
+        """Advance policy profiling by one global step."""
+        if self._torch_profiler_enabled:
+            self.dispatch.profile_step("policy")
+
+    def _profiler_stop(self) -> None:
+        """Stop policy profiling when enabled."""
+        if self._torch_profiler_enabled:
+            self.dispatch.stop_profile("policy")
+
     def _build_train_dataloader_and_compute_training_steps(self):
         """
         Hook for constructing the training dataloader. Subclasses can override
@@ -202,6 +479,24 @@ class RayPPOTrainer:
             self.total_training_steps = len(self.train_dataloader) * self.cfg.trainer.epochs
             if self.cfg.trainer.max_training_steps is not None:
                 self.total_training_steps = min(self.total_training_steps, self.cfg.trainer.max_training_steps)
+
+    async def finalize_metrics(self, status: str) -> None:
+        """Finalize observations before the tracker closes, including failed runs."""
+        if self._metrics_finalized:
+            return
+        self._metrics_finalized = True
+        self.tracker.run_status = status
+        try:
+            if self._vllm_metrics_scraper is not None:
+                summary = await asyncio.wait_for(self._vllm_metrics_scraper.finalize(), timeout=10)
+                if not self._resumed_from_checkpoint and (
+                    not self.cfg.generator.inference_engine.enable_pd or self._vllm_metrics_scraper.has_worker_roles
+                ):
+                    self.tracker.update_summary(summary)
+        except Exception as e:
+            logger.warning(f"Could not finalize vLLM metrics: {e}")
+        finally:
+            self.tracker.update_summary({"run_status": status})
 
     @torch.no_grad()
     async def eval(self, vllm_metrics_scraper: Optional[VLLMMetricsScraper] = None) -> Dict[str, float]:
@@ -219,25 +514,16 @@ class RayPPOTrainer:
         Returns:
             A dictionary of evaluation metrics.
         """
-        if self.cfg.generator.step_wise_trajectories:
-            eval_metrics = await evaluate_step_wise(
-                eval_dataloader=self.eval_dataloader,
-                generator=self.generator,
-                cfg=self.cfg,
-                global_step=self.global_step,
-                tokenizer=self.tokenizer,
-                vllm_metrics_scraper=vllm_metrics_scraper,
-            )
-        else:
-            eval_metrics = await evaluate(
-                eval_dataloader=self.eval_dataloader,
-                generator=self.generator,
-                cfg=self.cfg,
-                global_step=self.global_step,
-                tokenizer=self.tokenizer,
-                vllm_metrics_scraper=vllm_metrics_scraper,
-            )
-        return eval_metrics
+        return await evaluate(
+            eval_dataloader=self.eval_dataloader,
+            generator=self.generator,
+            cfg=self.cfg,
+            global_step=self.global_step,
+            tokenizer=self.tokenizer,
+            trajectory_logger=self.trajectory_logger,
+            tracker=self.tracker,
+            vllm_metrics_scraper=vllm_metrics_scraper,
+        )
 
     async def train(self):
         """
@@ -247,7 +533,7 @@ class RayPPOTrainer:
             self._ray_gpu_monitor.start()
 
         # Initialize weight sync state between policy model and inference engines.
-        with Timer("init_weight_sync_state"):
+        async with self._weight_sync_deadline(), Timer("init_weight_sync_state"):
             self.init_weight_sync_state()
 
         # Load checkpoint state if resumption is enabled.
@@ -256,7 +542,7 @@ class RayPPOTrainer:
                 self.global_step, _ = self.load_checkpoints()
 
         # Prepare weights for sampling
-        with Timer("sync_weights"):
+        async with self._weight_sync_deadline(), Timer("sync_weights"):
             await self.dispatch.save_weights_for_sampler()
 
         # Compute start_epoch up-front so callback metadata is ready before
@@ -290,224 +576,271 @@ class RayPPOTrainer:
         # as well as hf model at step end
         will_save_ckpts = False
         hf_model_save = False
-        for epoch in range(start_epoch, self.cfg.trainer.epochs):
-            self._current_epoch = epoch
-            self._fire("on_epoch_start")
-            # ``step_started`` tracks the on_step_start/on_step_end pairing taking
-            # dynamic-sampling into account (which span multiple inner iterations
-            # before completing a logical step).
-            step_started = False
-            for _, rand_prompts in enumerate(self.train_dataloader):
-                if not step_started:
-                    self._fire("on_step_start")
-                    step_started = True
-                    # Open the train-rollout metrics window once per logical
-                    # step; paused so only the generation spans count toward the
-                    # throughput denominator (dynamic sampling may generate more
-                    # than once before the step completes).
-                    if self._vllm_metrics_scraper is not None:
-                        await self._vllm_metrics_scraper.start("vllm/train")
-                        self._vllm_metrics_scraper.pause()
-                with Timer("step", self.all_timings):
-                    # for colocate_all=true, inference engine is always on GPU when starting the training step
+        self._profiler_start()
+        try:
+            for epoch in range(start_epoch, self.cfg.trainer.epochs):
+                self._current_epoch = epoch
+                self._fire("on_epoch_start")
+                # ``step_started`` tracks the on_step_start/on_step_end pairing taking
+                # dynamic-sampling into account (which span multiple inner iterations
+                # before completing a logical step).
+                step_started = False
+                for _, rand_prompts in enumerate(self.train_dataloader):
+                    if not step_started:
+                        self._fire("on_step_start")
+                        step_started = True
+                        # Open the train-rollout metrics window once per logical
+                        # step; paused so only the generation spans count toward the
+                        # throughput denominator (dynamic sampling may generate more
+                        # than once before the step completes).
+                        if self._vllm_metrics_scraper is not None:
+                            await self._vllm_metrics_scraper.start("vllm/train")
+                            self._vllm_metrics_scraper.pause()
+                    async with self._step_deadline(), Timer("step", self.all_timings):
+                        # for colocate_all=true, inference engine is always on GPU when starting the training step
 
-                    # 0. truncate data to have even shards
-                    rand_prompts = self._remove_tail_data(rand_prompts)
-                    generator_input, uids = prepare_generator_input(
-                        rand_prompts,
-                        self.cfg.generator.n_samples_per_prompt,
-                        get_sampling_params_for_backend(
-                            self.cfg.generator.inference_engine.backend, self.cfg.generator.sampling_params
-                        ),
-                        self.cfg.environment.env_class,
-                        "train",
-                        self.global_step,
-                    )
-
-                    # 1.1. generation phase
-                    if self._vllm_metrics_scraper is not None:
-                        self._vllm_metrics_scraper.resume()
-                    with Timer("generate", self.all_timings):
-                        generator_output: GeneratorOutput = await self.generate(generator_input)
-                    if self._vllm_metrics_scraper is not None:
-                        self._vllm_metrics_scraper.pause()
-
-                    if self.cfg.generator.step_wise_trajectories:
-                        # NOTE: We use instance_ids from `trajectory_ids` here instead of re-using `uids`
-                        # this is because in step-wise training, len(uids) != len(generator_output["response_ids"])
-                        uids = [trajectory_id.instance_id for trajectory_id in generator_output["trajectory_ids"]]
-
-                    # dynamic sampling
-                    if self.cfg.trainer.algorithm.dynamic_sampling.type is not None:
-                        generator_output, uids, keep_sampling = self.handle_dynamic_sampling(generator_output, uids)
-                        if keep_sampling:  # continue sampling
-                            # update progress bar for current batch (but not global step)
-                            pbar.update(1)
-                            continue
-
-                    if self.colocate_all:
-                        # if we are not continuing sampling, we sleep the inference engine
-                        await self.inference_engine_client.sleep()
-
-                    # The train rollout for this step is done generating; close
-                    # its metrics window. ``vllm/eval/*`` is collected separately
-                    # around eval below.
-                    vllm_metrics: Dict[str, float] = {}
-                    if self._vllm_metrics_scraper is not None:
-                        vllm_metrics = await self._vllm_metrics_scraper.stop()
-
-                    # 1.2 postprocess rewards (and merge step-wise turns if enabled)
-                    with Timer("postprocess_generator_output", self.all_timings):
-                        generator_output, uids = self.postprocess_generator_output(generator_output, uids)
-
-                    # 2. print example just for debugging
-                    log_interval = self.cfg.trainer.log_example_interval
-                    if log_interval > 0 and self.global_step % log_interval == 0:
-                        vis = self.tokenizer.decode(generator_output["response_ids"][0])
-                        log_example(
-                            logger,
-                            prompt=generator_input["prompts"][0],
-                            response=vis,
-                            reward=generator_output["rewards"][0],
+                        # 0. truncate data to have even shards
+                        rand_prompts = self._remove_tail_data(rand_prompts)
+                        generator_input, uids = prepare_generator_input(
+                            rand_prompts,
+                            self.cfg.generator.n_samples_per_prompt,
+                            get_sampling_params_for_backend(
+                                self.cfg.generator.inference_engine.backend, self.cfg.generator.sampling_params
+                            ),
+                            self.cfg.environment.env_class,
+                            "train",
+                            self.global_step,
                         )
 
-                    # 3. Convert GeneratorOutput to TrainingInputBatch
-                    with Timer("convert_to_training_input", self.all_timings):
-                        training_input: TrainingInputBatch = self.convert_to_training_input(generator_output, uids)
+                        # 1.1. generation phase
+                        if self._vllm_metrics_scraper is not None:
+                            self._vllm_metrics_scraper.resume()
+                        with Timer("generate", self.all_timings), deadline.operation("generate"):
+                            generator_output: GeneratorOutput = await self.generate(generator_input)
+                        if self._vllm_metrics_scraper is not None:
+                            self._vllm_metrics_scraper.pause()
 
-                    # 4. Inference and calculate values, log probs, rewards, kl divergence
-                    with Timer("fwd_logprobs_values_reward", self.all_timings):
-                        training_input = self.fwd_logprobs_values_reward(training_input)
+                        if self.cfg.generator.step_wise_trajectories:
+                            # NOTE: We use instance_ids from `trajectory_ids` here instead of re-using `uids`
+                            # this is because in step-wise training, len(uids) != len(generator_output["response_ids"])
+                            uids = [trajectory_id.instance_id for trajectory_id in generator_output["trajectory_ids"]]
 
-                    # 5. apply kl divergence penalty to rewards
-                    if self.cfg.trainer.algorithm.use_kl_in_reward:
-                        with Timer("apply_reward_kl_penalty", self.all_timings):
-                            training_input = self.apply_reward_kl_penalty(training_input)
+                        # dynamic sampling
+                        if self.cfg.trainer.algorithm.dynamic_sampling.type is not None:
+                            generator_output, uids, keep_sampling = self.handle_dynamic_sampling(generator_output, uids)
+                            if keep_sampling:  # continue sampling
+                                # update progress bar for current batch (but not global step)
+                                pbar.update(1)
+                                continue
 
-                    # 6. calculate advantages and returns
-                    with Timer("compute_advantages_and_returns", self.all_timings):
-                        training_input = self.compute_advantages_and_returns(training_input)
-                        # remove some unwanted keys
-                        for key in ["rewards"]:
-                            training_input.pop(key)
-                        training_input.metadata.pop("uids")
-                        training_input.metadata.pop("is_last_step", None)
+                        if self.colocate_all:
+                            # if we are not continuing sampling, we sleep the inference engine
+                            await self.inference_engine_client.sleep()
 
-                    if self.cfg.trainer.dump_data_batch:
-                        # dump data to file
-                        with Timer("dump_data_batch"):
-                            self.dump_data(training_input, file_name=f"global_step_{self.global_step}_training_input")
+                        # The train rollout for this step is done generating; close
+                        # its metrics window. ``vllm/eval/*`` is collected separately
+                        # around eval below.
+                        vllm_metrics: Dict[str, float] = {}
+                        if self._vllm_metrics_scraper is not None:
+                            vllm_metrics = await self._vllm_metrics_scraper.stop()
 
-                    # 7. train policy/critic model
-                    # Policy model is backloaded to GPU during training
-                    with Timer("train_critic_and_policy", self.all_timings):
-                        status = self.train_critic_and_policy(training_input)
+                        # 1.2 postprocess rewards (and merge step-wise turns if enabled)
+                        with Timer("postprocess_generator_output", self.all_timings):
+                            generator_output, uids = self.postprocess_generator_output(generator_output, uids)
 
-                    self._fire("on_step_end", batch=training_input, metrics=status)
+                        # 2.1 print example just for debugging
+                        print_interval = self.cfg.trainer.print_example_interval
+                        if print_interval > 0 and self.global_step % print_interval == 0:
+                            vis = self.tokenizer.decode(generator_output["response_ids"][0])
+                            pretty_print_example(
+                                logger,
+                                prompt=generator_input["prompts"][0],
+                                response=vis,
+                                reward=generator_output["rewards"][0],
+                            )
+
+                        # 2.2 Optionally upload up to `num_logger_train_samples` samples to tracker
+                        if self.trajectory_logger is not None:
+                            with Timer("log_train_results"):
+                                self.trajectory_logger.log(
+                                    tracker=self.tracker,
+                                    num_samples=self.cfg.trainer.num_logger_train_samples,
+                                    prompts=generator_input["prompts"],
+                                    generator_output=generator_output,
+                                    tokenizer=self.tokenizer,
+                                    global_step=self.global_step,
+                                    wandb_key="trajectories/train",
+                                    include_idx=False,
+                                )
+
+                        # 3. Convert GeneratorOutput to TrainingInputBatch
+                        with Timer("convert_to_training_input", self.all_timings):
+                            training_input: TrainingInputBatch = self.convert_to_training_input(generator_output, uids)
+
+                        # 4. Inference and calculate values, log probs, rewards, kl divergence
+                        with Timer("fwd_logprobs_values_reward", self.all_timings):
+                            training_input = self.fwd_logprobs_values_reward(training_input)
+
+                        # 5. apply kl divergence penalty to rewards
+                        if self.cfg.trainer.algorithm.use_kl_in_reward:
+                            with Timer("apply_reward_kl_penalty", self.all_timings):
+                                training_input = self.apply_reward_kl_penalty(training_input)
+
+                        # 6. calculate advantages and returns
+                        with Timer("compute_advantages_and_returns", self.all_timings):
+                            training_input = self.compute_advantages_and_returns(training_input)
+                            # remove some unwanted keys
+                            for key in ["rewards"]:
+                                training_input.pop(key)
+                            training_input.metadata.pop("uids")
+                            training_input.metadata.pop("is_last_step", None)
+
+                        if self.cfg.trainer.dump_data_batch:
+                            # dump data to file
+                            with Timer("dump_data_batch"):
+                                self.dump_data(
+                                    training_input, file_name=f"global_step_{self.global_step}_training_input"
+                                )
+
+                        # 7. train policy/critic model
+                        # Policy model is backloaded to GPU during training
+                        with Timer("train_critic_and_policy", self.all_timings):
+                            status = self.train_critic_and_policy(training_input)
+
+                            # One profiler step per RL global step.
+                            self._profiler_step()
+
+                        self._fire(
+                            "on_step_end",
+                            batch=training_input,
+                            metrics=status,
+                            trajectory_ids=generator_output.get("trajectory_ids"),
+                        )
+                        step_started = False
+
+                        # Capture callback-driven triggers, then reset.
+                        force_save = self._training_control.should_save
+                        force_eval = self._training_control.should_evaluate
+                        self._training_control.should_save = False
+                        self._training_control.should_evaluate = False
+
+                        # 8. conditionally save checkpoints and hf model
+                        is_epoch_end = self.global_step % len(self.train_dataloader) == 0
+                        hf_model_save = self.cfg.trainer.hf_save_interval > 0 and (
+                            is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0
+                        )
+                        ckpt_interval_save = self.cfg.trainer.ckpt_interval > 0 and (
+                            is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0
+                        )
+                        will_save_ckpts = force_save or ckpt_interval_save
+                        if will_save_ckpts:
+                            with Timer("save_checkpoints", self.all_timings):
+                                ckpt_path = self.save_checkpoints()
+                            self._fire("on_save", ckpt_path=ckpt_path)
+                        if hf_model_save:
+                            with Timer("save_hf_model", self.all_timings):
+                                self.save_models()
+
+                        # 9. conditionally sync policy and ref at the end of the epoch
+                        if (
+                            self.cfg.trainer.update_ref_every_epoch
+                            and self.ref_model is not None
+                            and is_epoch_end
+                            and epoch != self.cfg.trainer.epochs - 1  # skip updating ref at the end of the last epoch
+                        ):
+                            with Timer("update_ref_with_policy", self.all_timings):
+                                self.update_ref_with_policy()
+
+                        # 10. Prepare weights for sampling
+                        async with self._weight_sync_deadline(), Timer("sync_weights", self.all_timings):
+                            await self.dispatch.save_weights_for_sampler()
+                        # `sync_weights` above is the full bracket: it also pauses and
+                        # resumes generation, which under vLLM DP costs seconds of
+                        # coordinator quiesce that is not weight-sync work. The
+                        # dispatch reports the transfer on its own alongside it.
+                        self.all_timings.update(self.dispatch.get_timing_metrics())
+
+                    # 11. set logs
+                    logger.info(status)
+                    self.all_metrics.update(self.training_throughput_metrics(training_input))
+                    # log epoch info
+                    self.all_metrics.update(
+                        {
+                            "trainer/epoch": epoch,
+                            "trainer/global_step": self.global_step,
+                            "trainer/total_training_steps": self.total_training_steps,
+                        }
+                    )
+                    interval_eval = self.cfg.trainer.eval_interval > 0 and (
+                        self.global_step % self.cfg.trainer.eval_interval == 0
+                        or self.global_step == self.total_training_steps
+                    )
+                    if force_eval or interval_eval:
+                        # Open the eval-rollout window; the scraper itself measures
+                        # the generation spans via resume()/pause() inside eval().
+                        if self._vllm_metrics_scraper is not None:
+                            await self._vllm_metrics_scraper.start("vllm/eval")
+                            self._vllm_metrics_scraper.pause()
+                        self._fire("on_eval_start")
+                        with Timer("eval", self.all_timings):
+                            eval_metrics = await self.eval(vllm_metrics_scraper=self._vllm_metrics_scraper)
+                            self.all_metrics.update(eval_metrics)
+                        self._fire("on_eval_end", metrics=eval_metrics)
+                        if self._vllm_metrics_scraper is not None:
+                            vllm_metrics.update(await self._vllm_metrics_scraper.stop())
+
+                    log_payload = {
+                        **self.all_metrics,
+                        **{f"timing/{k}": v for k, v in self.all_timings.items()},
+                        # vllm/train/* = train rollout, vllm/eval/* = eval rollout,
+                        # each over its own generation time (owned by the scraper).
+                        **vllm_metrics,
+                    }
+
+                    if self._ray_gpu_monitor is not None:
+                        log_payload.update(self._ray_gpu_monitor.flush())
+
+                    self._fire("on_log", logs=log_payload)
+
+                    self.tracker.log(log_payload, step=self.global_step, commit=True)
+                    self.all_metrics = {}
+                    self.all_timings = {}
+
+                    # update progress bar after logging
+                    pbar.update(1)
+
+                    self.global_step += 1
+
+                    if (
+                        self.cfg.trainer.max_training_steps is not None
+                        and self.global_step > self.cfg.trainer.max_training_steps
+                    ):
+                        logger.info(
+                            f"Reached max_training_steps={self.cfg.trainer.max_training_steps}, stopping early."
+                        )
+                        stop_training = True
+                        break
+
+                    del training_input, generator_output
+
+                # If dynamic sampling was still accumulating when the dataloader ran out, the step
+                # is left in flight with its `vllm/train` window open. Close it and drop the partial
+                # batch so the next epoch starts clean; otherwise `start('vllm/train')` raises
+                # "called while window 'vllm/train' is still open".
+                if step_started:
+                    if self._vllm_metrics_scraper is not None:
+                        await self._vllm_metrics_scraper.stop()
+                    self.dynamic_sampling_state = None
+                    self.all_metrics = {}
+                    self.all_timings = {}
                     step_started = False
 
-                    # Capture callback-driven triggers, then reset.
-                    force_save = self._training_control.should_save
-                    force_eval = self._training_control.should_evaluate
-                    self._training_control.should_save = False
-                    self._training_control.should_evaluate = False
+                self._fire("on_epoch_end")
 
-                    # 8. conditionally save checkpoints and hf model
-                    is_epoch_end = self.global_step % len(self.train_dataloader) == 0
-                    hf_model_save = self.cfg.trainer.hf_save_interval > 0 and (
-                        is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0
-                    )
-                    ckpt_interval_save = self.cfg.trainer.ckpt_interval > 0 and (
-                        is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0
-                    )
-                    will_save_ckpts = force_save or ckpt_interval_save
-                    if will_save_ckpts:
-                        with Timer("save_checkpoints", self.all_timings):
-                            ckpt_path = self.save_checkpoints()
-                        self._fire("on_save", ckpt_path=ckpt_path)
-                    if hf_model_save:
-                        with Timer("save_hf_model", self.all_timings):
-                            self.save_models()
-
-                    # 9. conditionally sync policy and ref at the end of the epoch
-                    if (
-                        self.cfg.trainer.update_ref_every_epoch
-                        and self.ref_model is not None
-                        and is_epoch_end
-                        and epoch != self.cfg.trainer.epochs - 1  # skip updating ref at the end of the last epoch
-                    ):
-                        with Timer("update_ref_with_policy", self.all_timings):
-                            self.update_ref_with_policy()
-
-                    # 10. Prepare weights for sampling
-                    with Timer("sync_weights", self.all_timings):
-                        await self.dispatch.save_weights_for_sampler()
-
-                # 11. set logs
-                logger.info(status)
-                # Throughput metrics
-                train_time = self.all_timings.get("train_critic_and_policy", 0.0)
-                if train_time > 0 and training_input.get("attention_mask") is not None:
-                    total_tokens = int(training_input["attention_mask"].sum().item())
-                    self.all_metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (
-                        train_time * self._num_training_gpus
-                    )
-                # log epoch info
-                self.all_metrics.update({"trainer/epoch": epoch, "trainer/global_step": self.global_step})
-                interval_eval = self.cfg.trainer.eval_interval > 0 and (
-                    self.global_step % self.cfg.trainer.eval_interval == 0
-                    or self.global_step == self.total_training_steps
-                )
-                if force_eval or interval_eval:
-                    # Open the eval-rollout window; the scraper itself measures
-                    # the generation spans via resume()/pause() inside eval().
-                    if self._vllm_metrics_scraper is not None:
-                        await self._vllm_metrics_scraper.start("vllm/eval")
-                        self._vllm_metrics_scraper.pause()
-                    self._fire("on_eval_start")
-                    with Timer("eval", self.all_timings):
-                        eval_metrics = await self.eval(vllm_metrics_scraper=self._vllm_metrics_scraper)
-                        self.all_metrics.update(eval_metrics)
-                    self._fire("on_eval_end", metrics=eval_metrics)
-                    if self._vllm_metrics_scraper is not None:
-                        vllm_metrics.update(await self._vllm_metrics_scraper.stop())
-
-                log_payload = {
-                    **self.all_metrics,
-                    **{f"timing/{k}": v for k, v in self.all_timings.items()},
-                    # vllm/train/* = train rollout, vllm/eval/* = eval rollout,
-                    # each over its own generation time (owned by the scraper).
-                    **vllm_metrics,
-                }
-
-                if self._ray_gpu_monitor is not None:
-                    log_payload.update(self._ray_gpu_monitor.flush())
-
-                self._fire("on_log", logs=log_payload)
-
-                self.tracker.log(log_payload, step=self.global_step, commit=True)
-                self.all_metrics = {}
-                self.all_timings = {}
-
-                # update progress bar after logging
-                pbar.update(1)
-
-                self.global_step += 1
-
-                if (
-                    self.cfg.trainer.max_training_steps is not None
-                    and self.global_step > self.cfg.trainer.max_training_steps
-                ):
-                    logger.info(f"Reached max_training_steps={self.cfg.trainer.max_training_steps}, stopping early.")
-                    stop_training = True
+                if stop_training:
                     break
-
-                del training_input, generator_output
-
-            self._fire("on_epoch_end")
-
-            if stop_training:
-                break
+        finally:
+            self._profiler_stop()
 
         pbar.close()
         if self.colocate_all:
@@ -521,17 +854,20 @@ class RayPPOTrainer:
         # Safety net: always save final checkpoint at end of training.
         # Skip if we already saved at the last step
         if self.cfg.trainer.ckpt_interval > 0 and not will_save_ckpts:
-            with Timer("save_checkpoints", self.all_timings):
+            async with self._step_deadline(), Timer("save_checkpoints", self.all_timings):
                 ckpt_path = self.save_checkpoints()
                 logger.info("Saved final checkpoint.")
             self._fire("on_save", ckpt_path=ckpt_path)
         if self.cfg.trainer.hf_save_interval > 0 and not hf_model_save:
-            with Timer("save_hf_model", self.all_timings):
+            async with self._step_deadline(), Timer("save_hf_model", self.all_timings):
                 self.save_models()
                 logger.info("Saved final model.")
-        if self._vllm_metrics_scraper is not None:
-            await self._vllm_metrics_scraper.aclose()
 
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
+
+        await self.finalize_metrics("success")
         if self._ray_gpu_monitor is not None:
             self._ray_gpu_monitor.stop()
 
@@ -558,6 +894,16 @@ class RayPPOTrainer:
         self.all_metrics = {}
         self.all_timings = {}
 
+    def _step_deadline(self):
+        """Budget for one training step, or one save made outside a step (``trainer.step_timeout_s``)."""
+        return deadline.step_deadline(self.global_step, self.cfg.trainer.step_timeout_s)
+
+    def _weight_sync_deadline(self):
+        """Budget for one weight sync (``trainer.weight_sync_timeout_s``), nested within the step's."""
+        return deadline.step_deadline(
+            self.global_step, self.cfg.trainer.weight_sync_timeout_s, deadline.WeightSyncTimeoutError
+        )
+
     def _remove_tail_data(self, entries: List[Any]) -> List[Any]:
         """Remove tail data to have even shards in terms of *effective* samples.
 
@@ -583,193 +929,32 @@ class RayPPOTrainer:
         return entries[:kept_prompts]
 
     def build_models(self, PolicyWorker, CriticWorker, RefWorker):
-        """
-        Initialize the actors for training, and handle colocation logic
-        """
-        cfg = self.cfg
-        pg = None
-
-        use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
-
-        if cfg.trainer.placement.colocate_all:
-            num_policy_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
-            num_critic_gpus = cfg.trainer.placement.critic_num_gpus_per_node * cfg.trainer.placement.critic_num_nodes
-            num_ref_gpus = cfg.trainer.placement.ref_num_gpus_per_node * cfg.trainer.placement.ref_num_nodes
-            ie_cfg = cfg.generator.inference_engine
-            num_rollout_gpus = (
-                ie_cfg.num_engines
-                * ie_cfg.tensor_parallel_size
-                * ie_cfg.pipeline_parallel_size
-                * ie_cfg.data_parallel_size
-            )
-            assert (
-                num_policy_gpus == num_rollout_gpus
-            ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
-            pg = self.colocate_pg
-
-            policy_model = PPORayActorGroup(
-                cfg.trainer,
-                cfg.trainer.placement.policy_num_nodes,
-                cfg.trainer.placement.policy_num_gpus_per_node,
+        """Initialize the training actors and connect them to inference."""
+        with ExitStack() as startup:
+            groups = start_model_groups(
+                self.cfg,
+                self.colocate_pg,
+                self.tokenizer.pad_token_id,
+                self.total_training_steps,
                 PolicyWorker,
-                pg=pg,
-                num_gpus_per_actor=0.2 if pg else 1,
-                colocate_all=True,
-                sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
-                record_memory=cfg.trainer.policy.record_memory,
+                CriticWorker,
+                RefWorker,
+                startup,
             )
-            if use_ref_model:
-                assert (
-                    num_policy_gpus == num_ref_gpus
-                ), "num_policy_gpus and num_ref_gpus must be the same when colocating policy and ref model"
-                ref_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.ref_num_nodes,
-                    cfg.trainer.placement.ref_num_gpus_per_node,
-                    RefWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.2 if pg else 1,
-                    colocate_all=True,
-                    sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
-                )
-            else:
-                ref_model = None
+            self._attach_model_groups(*groups)
+            startup.pop_all()
 
-            if cfg.trainer.critic.model.path:
-                assert (
-                    num_policy_gpus == num_critic_gpus
-                ), "num_policy_gpus and num_critic_gpus must be the same when colocating policy and critic model"
-                critic_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.critic_num_nodes,
-                    cfg.trainer.placement.critic_num_gpus_per_node,
-                    CriticWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.2,
-                    colocate_all=True,
-                    sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
-                )
-            else:
-                critic_model = None
-
-        else:
-            if cfg.trainer.placement.colocate_policy_ref and use_ref_model:
-                assert (
-                    cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
-                    and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
-                ), "num_nodes and num_gpus_per_node must be the same when colocate policy and ref model."
-
-                bundles = [
-                    {
-                        "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
-                        "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
-                    }
-                    for _ in range(cfg.trainer.placement.policy_num_nodes)
-                ]
-                raw_pg = placement_group(bundles, strategy="PACK")
-                get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
-                pg = ResolvedPlacementGroup(raw_pg)
-
-            policy_model = PPORayActorGroup(
-                cfg.trainer,
-                cfg.trainer.placement.policy_num_nodes,
-                cfg.trainer.placement.policy_num_gpus_per_node,
-                PolicyWorker,
-                pg=pg,
-                num_gpus_per_actor=0.75 if pg else 1,
-                colocate_all=False,
-                sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
+    def _attach_model_groups(self, policy_model, critic_model, ref_model, init_refs):
+        if not self.colocate_all:  # colocated startup waits for each model and sets the pad token itself
+            deadline.ray_get(init_refs, "init_models")
+            deadline.ray_get(
+                policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id),
+                "set_pad_token_id",
             )
-            if use_ref_model:
-                ref_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.ref_num_nodes,
-                    cfg.trainer.placement.ref_num_gpus_per_node,
-                    RefWorker,
-                    pg=pg,
-                    num_gpus_per_actor=0.25 if pg else 1,
-                    colocate_all=False,
-                    sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
-                )
-                if pg is not None:
-                    # The shared policy/ref placement group `pg` is set only when colocate_policy_ref is enabled
-                    logger.info(
-                        "Colocating policy and ref on the same GPUs across "
-                        f"{cfg.trainer.placement.policy_num_nodes} node(s)."
-                    )
-            else:
-                ref_model = None
 
-            if cfg.trainer.critic.model.path:
-                critic_model = PPORayActorGroup(
-                    cfg.trainer,
-                    cfg.trainer.placement.critic_num_nodes,
-                    cfg.trainer.placement.critic_num_gpus_per_node,
-                    CriticWorker,
-                    num_gpus_per_actor=1,
-                    colocate_all=False,
-                    sequence_parallel_size=cfg.trainer.critic.sequence_parallel_size,
-                )
-            else:
-                critic_model = None
-
-        policy_steps_per_train_batch = (
-            cfg.trainer.train_batch_size // cfg.trainer.policy_mini_batch_size * cfg.trainer.update_epochs_per_batch
-        )
-        critic_steps_per_train_batch = 0
-        if cfg.trainer.critic.model.path:
-            critic_steps_per_train_batch = (
-                cfg.trainer.train_batch_size // cfg.trainer.critic_mini_batch_size * cfg.trainer.update_epochs_per_batch
-            )
-        policy_num_training_steps = (
-            self.total_training_steps * policy_steps_per_train_batch if self.total_training_steps is not None else None
-        )
-        critic_num_training_steps = (
-            self.total_training_steps * critic_steps_per_train_batch if self.total_training_steps is not None else None
-        )
-        if not cfg.trainer.placement.colocate_all:
-            refs = []
-            if ref_model is not None:
-                refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
-            refs.extend(
-                policy_model.async_init_model(
-                    cfg.trainer.policy.model.path,
-                    num_training_steps=policy_num_training_steps,
-                )
-            )
-            if cfg.trainer.critic.model.path:
-                refs.extend(
-                    critic_model.async_init_model(
-                        cfg.trainer.critic.model.path,
-                        num_training_steps=critic_num_training_steps,
-                    )
-                )
-            ray.get(refs)
-            ray.get(policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id))
-        else:
-            if ref_model is not None:
-                ray.get(ref_model.async_init_model(cfg.trainer.ref.model.path))
-                ref_model.offload_to_cpu()
-            ray.get(
-                policy_model.async_init_model(
-                    cfg.trainer.policy.model.path,
-                    num_training_steps=policy_num_training_steps,
-                )
-            )
-            ray.get(policy_model.async_run_ray_method("pass_through", "_set_pad_token_id", self.tokenizer.pad_token_id))
-            policy_model.offload_to_cpu()
-            if cfg.trainer.critic.model.path:
-                ray.get(
-                    critic_model.async_init_model(
-                        cfg.trainer.critic.model.path,
-                        num_training_steps=critic_num_training_steps,
-                    )
-                )
-                critic_model.offload_to_cpu()
-
-        self.policy_model: PPORayActorGroup = policy_model
-        self.critic_model: Optional[PPORayActorGroup] = critic_model
-        self.ref_model: Optional[PPORayActorGroup] = ref_model
+        self.policy_model = policy_model
+        self.critic_model = critic_model
+        self.ref_model = ref_model
 
         # Create unified dispatch that manages all actor groups
         self.dispatch = WorkerDispatch(
@@ -793,6 +978,17 @@ class RayPPOTrainer:
         self.dispatch.init_weight_sync_state(self.inference_engine_client)
         logger.info("Initialized weight sync state for policy model and inference engines.")
 
+    def _row_collation(self) -> RowCollation:
+        """How generated rows become a padded training batch."""
+        algorithm = self.cfg.trainer.algorithm
+        off_policy_correction = algorithm.off_policy_correction
+        return RowCollation(
+            pad_token_id=self.tokenizer.pad_token_id,
+            max_seq_len=algorithm.max_seq_len,
+            require_rollout_logprobs=off_policy_correction.tis_ratio_type is not None
+            or off_policy_correction.sequence_mask_metric is not None,
+        )
+
     def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
         """Converts lists to a padded batch of tensors for training
 
@@ -804,74 +1000,9 @@ class RayPPOTrainer:
             training_input (TrainingInputBatch): Padded batch of tensors for training. It preserves the
                 order of `generator_output` and hence `uids`.
         """
-        # 1. Extract generator output fields.
-        prompt_ids: List[List[int]] = generator_output["prompt_token_ids"]
-        response_ids: List[List[int]] = generator_output["response_ids"]
-        rewards: List[List[float]] = generator_output["rewards"]
-        loss_masks: List[List[int]] = generator_output["loss_masks"]
-
-        logprobs: Optional[List[List[float]]] = generator_output.get("rollout_logprobs", None)
-        rollout_expert_indices: Optional[List[List[List[List[int]]]]] = generator_output.get(
-            "rollout_expert_indices", None
-        )
-
-        pixel_values = generator_output.get("pixel_values", None)
-        image_grid_thw = generator_output.get("image_grid_thw", None)
-        if pixel_values is not None:
-            assert (
-                pixel_values is not None and image_grid_thw is not None
-            ), "Both pixel_values and image_grid_thw must exist for multi-modal inputs"
-            assert len(pixel_values) == len(
-                image_grid_thw
-            ), "Number of pixel values should match number of image grid thw"
-            pixel_values = TensorList(pixel_values)
-            image_grid_thw = TensorList(image_grid_thw)
-
-        # 2. Convert to tensors.
-        (
-            sequences_tensor,
-            attention_masks_tensor,
-            response_masks_tensor,
-            rewards_tensor,
-            loss_masks_tensor,
-            rollout_logprobs_tensor,
-            rollout_expert_indices_tensor,
-        ) = convert_prompts_responses_to_batch_tensors(
-            self.tokenizer,
-            prompt_ids,
-            response_ids,
-            rewards,
-            loss_masks,
-            logprobs,
-            rollout_expert_indices,
-            max_seq_len=self.cfg.trainer.algorithm.max_seq_len,
-        )
-
-        # sanity check for off_policy_correction
-        off_policy_correction = self.cfg.trainer.algorithm.off_policy_correction
-        tis_ratio_type = off_policy_correction.tis_ratio_type
-        sequence_mask_metric = off_policy_correction.sequence_mask_metric
-        if tis_ratio_type is not None or sequence_mask_metric is not None:
-            assert (
-                rollout_logprobs_tensor is not None
-            ), "expected non-null rollout logprobs tensor when off_policy_correction is enabled"
-            assert rollout_logprobs_tensor.shape == loss_masks_tensor.shape, "Logprobs should look like responses"
-
-        # 3. Create training input batch.
-        training_input = TrainingInputBatch(
-            {
-                "sequences": sequences_tensor,  # Full trajectories (padded and concatenated prompts and responses)
-                "attention_mask": attention_masks_tensor,
-                "response_mask": response_masks_tensor,
-                "rewards": rewards_tensor,
-                "loss_mask": loss_masks_tensor,
-                "rollout_logprobs": rollout_logprobs_tensor,
-                "rollout_expert_indices": rollout_expert_indices_tensor,
-                "pixel_values": pixel_values,
-                "image_grid_thw": image_grid_thw,
-            },
-        )
-        training_input.metadata = {"uids": uids}
+        # 1-3. Collate the rows into a padded batch.
+        training_input = rows_to_training_input(generator_output, self._row_collation())
+        training_input.metadata["uids"] = uids
         if generator_output.get("is_last_step", None) is not None:
             training_input.metadata["is_last_step"] = generator_output["is_last_step"]
 
@@ -892,15 +1023,31 @@ class RayPPOTrainer:
             )
 
         # 5. Record metadata and metrics.
-        training_input.metadata["response_length"] = response_masks_tensor.shape[1]
-        batch_num_seq, batch_padded_seq_len = sequences_tensor.shape
+        training_input.metadata["response_length"] = training_input["response_mask"].shape[1]
+        batch_num_seq, batch_padded_seq_len = training_input["sequences"].shape
         logger.info(f"batch_num_seq: {batch_num_seq}, batch_padded_seq_len: {batch_padded_seq_len}")
-        self.all_metrics.update(
-            {
-                "generate/batch_num_seq": batch_num_seq,
-                "generate/batch_padded_seq_len": batch_padded_seq_len,
-            }
-        )
+        batch_metrics = {
+            "generate/batch_num_seq": batch_num_seq,
+            "generate/batch_padded_seq_len": batch_padded_seq_len,
+        }
+        # Add metrics for sample support replay if enabled
+        rollout_sample_support_tensor = training_input[SAMPLE_SUPPORT_FIELD]
+        rollout_sample_support = generator_output.get(SAMPLE_SUPPORT_FIELD)
+        if rollout_sample_support_tensor is not None:
+            # Rows without captured support (padding, masked tokens) are excluded.
+            support_sizes = rollout_sample_support_tensor.row_lengths
+            support_sizes = support_sizes[support_sizes > 0]
+            if support_sizes.numel() > 0:
+                # `build_sample_support` already required one top_k across the batch.
+                top_k = rollout_sample_support[0].top_k
+                batch_metrics.update(
+                    {
+                        "generate/sample_support_size_mean": support_sizes.float().mean().item(),
+                        "generate/sample_support_full_fraction": (support_sizes == top_k).float().mean().item(),
+                    }
+                )
+        self.all_metrics.update(batch_metrics)
+        response_ids = generator_output["response_ids"]
         training_input.metadata["avg_response_length"] = sum(
             len(sample_response_ids) for sample_response_ids in response_ids
         ) / len(response_ids)
@@ -913,6 +1060,12 @@ class RayPPOTrainer:
         logger.info(f"Number of sequences after padding: {len(training_input['sequences'])}")
 
         return training_input
+
+    async def generate_on_input_batch(self, input_batch: GeneratorInput) -> GeneratorOutput:
+        """Run the generator on the input batch.
+
+        Note: put any generator output post processing in `generate` instead of this function."""
+        return await self.generator.generate(input_batch)
 
     @torch.no_grad()
     async def generate(
@@ -928,7 +1081,7 @@ class RayPPOTrainer:
         - after calling this method, the same model placement still holds.
         """
         # NOTE: we assume that .generate returns samples in the same order as passed in
-        generator_output: GeneratorOutput = await self.generator.generate(input_batch)
+        generator_output: GeneratorOutput = await self.generate_on_input_batch(input_batch)
 
         # add rollout metrics to self.all_metrics
         if generator_output["rollout_metrics"] is not None:
@@ -939,6 +1092,9 @@ class RayPPOTrainer:
             len(input_batch["prompts"]),
             generator_output,
             step_wise=self.cfg.generator.step_wise_trajectories,
+            routes_expected=self.cfg.generator.inference_engine.enable_return_routed_experts,
+            support_expected=self.cfg.trainer.algorithm.enable_sample_support_replay,
+            support_scores_expected=self.cfg.trainer.algorithm.enable_score_centering,
         )
 
         return generator_output
@@ -1022,7 +1178,7 @@ class RayPPOTrainer:
                     zero_variance_filter(
                         rewards,
                         uids,
-                        loss_masks=generator_output["loss_masks"],
+                        num_loss_tokens=[sum(mask) for mask in generator_output["loss_masks"]],
                         tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
                     )
                 )
@@ -1060,16 +1216,16 @@ class RayPPOTrainer:
 
         Expects:
             - `["sequences"]`: Integer[torch.Tensor, "batch_size seqlen"]
-            - `["response_mask"]`: Integer[torch.Tensor, "batch_size seqlen"]
-            - `["loss_mask"]`: Integer[torch.Tensor, "batch_size seqlen"]
-            - `["values"]`: Float[torch.Tensor, "batch_size seqlen"]
-            - `["rewards"]`: Float[torch.Tensor, "batch_size seqlen"]
+            - `["response_mask"]`: Integer[torch.Tensor, "batch_size response_len"]
+            - `["loss_mask"]`: Float[torch.Tensor, "batch_size response_len"]
+            - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
+            - `["rewards"]`: Float[torch.Tensor, "batch_size response_len"]
             - `.metadata["uids"]`: List[str]
             - `.metadata["is_last_step"]`: List[bool] for step-wise training
 
         Adds:
-            - `["advantages"]`: Float[torch.Tensor, "batch_size seqlen"]
-            - `["returns"]`: Float[torch.Tensor, "batch_size seqlen"]
+            - `["advantages"]`: Float[torch.Tensor, "batch_size response_len"]
+            - `["returns"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         token_level_rewards = data["rewards"]
 
@@ -1085,11 +1241,11 @@ class RayPPOTrainer:
             # Shapes:
             #   traj_ids, (batch_size,):         trajectory id per step (cumsum of shifted is_last_step)
             #   last_step_advantages/returns,
-            #       (num_traj, seqlen):          scalar advantage/return per trajectory at every position
+            #       (num_traj, response_len):          scalar advantage/return per trajectory at every position
             #   last_step_advantages/returns[traj_ids],
-            #       (batch_size, seqlen):        broadcast to every step of the owning trajectory
+            #       (batch_size, response_len):        broadcast to every step of the owning trajectory
             #   response_mask_float,
-            #       (batch_size, seqlen):        per-step response mask
+            #       (batch_size, response_len):        per-step response mask
             last_step_response_mask = data["response_mask"][is_last_step]
             last_step_advantages, last_step_returns = ppo_utils.compute_advantages_and_returns(
                 token_level_rewards=token_level_rewards[is_last_step],
@@ -1216,10 +1372,22 @@ class RayPPOTrainer:
         Safe only when the loss optimizes against rollout logprobs and nothing else reads the
         old logprobs: rollout logprobs are present (these losses fall back to old logprobs
         without them), the KL reward penalty is off, and off-policy correction is disabled.
+
+        `cispo` is anchor-dependent: with `cispo.cispo_anchor="rollout"` it optimizes against the
+        rollout logprobs (like `rollout_is`) and never reads the old logprobs, so the forward can
+        be skipped; with the default `"old"` anchor it needs them and must not be skipped. The check
+        is anchor-aware here rather than a static membership in LOSSES_WITHOUT_OLD_LOGPROBS, which is
+        keyed by policy_loss_type and cannot distinguish the two CISPO anchors.
         """
         algorithm = self.cfg.trainer.algorithm
+        if algorithm.policy_loss_type == PolicyLossType.CISPO:
+            # CISPO reads old logprobs only with the default "old" anchor; "rollout" optimizes against
+            # the rollout logprobs (like rollout_is) and never touches them.
+            loss_without_old_logprobs = algorithm.cispo.cispo_anchor == "rollout"
+        else:
+            loss_without_old_logprobs = algorithm.policy_loss_type in LOSSES_WITHOUT_OLD_LOGPROBS
         return (
-            algorithm.policy_loss_type in LOSSES_WITHOUT_OLD_LOGPROBS
+            loss_without_old_logprobs
             and training_input.get("rollout_logprobs", None) is not None
             and not algorithm.use_kl_in_reward
             and not off_policy_correction_enabled(algorithm.off_policy_correction)
@@ -1241,13 +1409,23 @@ class RayPPOTrainer:
             - `.metadata["response_length"]`: Int
 
         Adds:
-            - `["base_action_log_probs"]`: Float[torch.Tensor, "batch_size seqlen"]
-            - `["action_log_probs"]`: Float[torch.Tensor, "batch_size seqlen"]
-            - `["values"]`: Float[torch.Tensor, "batch_size seqlen"]
+            - `["base_action_log_probs"]`: Float[torch.Tensor, "batch_size response_len"]
+            - `["action_log_probs"]`: Float[torch.Tensor, "batch_size response_len"]
+            - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         fwd_keys = ["sequences", "attention_mask"]
+        if (
+            self.cfg.trainer.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+            and self.cfg.trainer.fused_lm_head_block_sparse_forward_only
+        ):
+            fwd_keys.append("loss_mask")
         if training_input.get("rollout_expert_indices") is not None:
             fwd_keys.append("rollout_expert_indices")
+        if training_input.get("router_padding_mask") is not None:
+            fwd_keys.append("router_padding_mask")
+        if training_input.get(SAMPLE_SUPPORT_FIELD) is not None:
+            # The scorer validates that captured support backs every loss-active target.
+            fwd_keys.extend([SAMPLE_SUPPORT_FIELD, "loss_mask"])
         if training_input.get("pixel_values") is not None:
             fwd_keys.append("pixel_values")
         if training_input.get("image_grid_thw") is not None:
@@ -1308,18 +1486,22 @@ class RayPPOTrainer:
                 - action_log_probs[training_input["loss_mask"] > 0]
             ).abs()
 
-            logprobs_diff_max = logprobs_diff.max().item()
-            logprobs_diff_min = logprobs_diff.min().item()
-            logprobs_diff_mean = logprobs_diff.mean().item()
-            logprobs_diff_std = logprobs_diff.std().item()
-            self.all_metrics.update(
-                {
-                    "policy/rollout_train_logprobs_abs_diff_max": logprobs_diff_max,
-                    "policy/rollout_train_logprobs_abs_diff_min": logprobs_diff_min,
-                    "policy/rollout_train_logprobs_abs_diff_mean": logprobs_diff_mean,
-                    "policy/rollout_train_logprobs_abs_diff_std": logprobs_diff_std,
-                }
-            )
+            # Guard: a batch with no trainable response tokens (loss_mask all zero, e.g. every
+            # response dropped by overlong filtering) leaves logprobs_diff empty, and .max()/.min()
+            # on a 0-element tensor raises. Skip the diagnostic metrics in that case.
+            if logprobs_diff.numel() > 0:
+                logprobs_diff_max = logprobs_diff.max().item()
+                logprobs_diff_min = logprobs_diff.min().item()
+                logprobs_diff_mean = logprobs_diff.mean().item()
+                logprobs_diff_std = logprobs_diff.std().item()
+                self.all_metrics.update(
+                    {
+                        "policy/rollout_train_logprobs_abs_diff_max": logprobs_diff_max,
+                        "policy/rollout_train_logprobs_abs_diff_min": logprobs_diff_min,
+                        "policy/rollout_train_logprobs_abs_diff_mean": logprobs_diff_mean,
+                        "policy/rollout_train_logprobs_abs_diff_std": logprobs_diff_std,
+                    }
+                )
         return training_input
 
     def apply_reward_kl_penalty(
@@ -1334,7 +1516,7 @@ class RayPPOTrainer:
 
         # single batched computation
         with torch.no_grad():
-            kl: Float[torch.Tensor, "batch_size seqlen"] = compute_approx_kl(  # type: ignore
+            kl: Float[torch.Tensor, "batch_size response_len"] = compute_approx_kl(  # type: ignore
                 action_log_probs,
                 base_action_log_probs,
                 loss_mask=loss_masks_all,
@@ -1384,22 +1566,23 @@ class RayPPOTrainer:
         self,
         data: TrainingInputBatch,
         mini_batch_boundaries: List[Tuple[int, int]],
+        normalizations: List[MinibatchLossNormalization],
         prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
     ) -> TrainingInputBatch:
         advantages = data["advantages"]
-        response_mask = data["response_mask"]
 
-        # Step 1: Z-score normalization (if enabled)
+        # Step 1: Z-score normalization over the real response tokens (if enabled)
         if self.cfg.trainer.algorithm.advantage_batch_normalize:
+            response_mask = data["response_mask"] * data.real_sample_mask[:, None]
             num_actions = response_mask.sum()
-            mean = advantages.mean()
+            mean = (advantages * response_mask).sum() / num_actions.clamp(min=1)
             std = ((advantages - mean).pow(2) * response_mask).sum()
             rstd = (std / num_actions).clamp(min=1e-8).rsqrt()
             data["advantages"] = (advantages - mean) * rstd
 
         # Step 2: Loss reduction normalization per mini-batch
         normalized_advantages = torch.zeros_like(advantages)
-        for start_idx, end_idx in mini_batch_boundaries:
+        for (start_idx, end_idx), normalization in zip(mini_batch_boundaries, normalizations, strict=True):
             mini_batch = data[start_idx:end_idx]
             # For prompt_mean, select the prompt boundaries falling within this mini-batch
             # and rebase them to mini-batch-relative indices.
@@ -1417,6 +1600,7 @@ class RayPPOTrainer:
                 micro_batch_size=self.cfg.trainer.micro_train_batch_size_per_gpu,
                 max_seq_len=self.cfg.trainer.algorithm.max_seq_len,
                 prompt_boundaries=mb_prompt_boundaries,
+                normalization=normalization,
             )
 
         data["advantages"] = normalized_advantages
@@ -1440,11 +1624,13 @@ class RayPPOTrainer:
             Dict of reduced metrics from training
         """
         boundaries = data.metadata[f"{model}_mini_batch_boundaries"]
+        # Each mini-batch is one optimizer step; its loss terms share these denominators.
+        normalizations = [MinibatchLossNormalization.from_batch(data[start:end]) for start, end in boundaries]
 
         if model == "policy":
             # Normalize advantages for policy training; critic training does not need this
             prompt_boundaries = data.metadata.get("policy_prompt_boundaries")
-            data = self._normalize_advantages(data, boundaries, prompt_boundaries)
+            data = self._normalize_advantages(data, boundaries, normalizations, prompt_boundaries)
 
         all_metrics: Dict[str, List[float]] = defaultdict(list)
 
@@ -1454,8 +1640,8 @@ class RayPPOTrainer:
 
         # Training loop over epochs and mini-batches
         for _epoch in range(self.cfg.trainer.update_epochs_per_batch):
-            for chunk_refs in all_chunk_refs:
-                status = self.dispatch.forward_backward_from_staged(model, chunk_refs)
+            for chunk_refs, normalization in zip(all_chunk_refs, normalizations, strict=True):
+                status = self.dispatch.forward_backward_from_staged(model, chunk_refs, loss_normalization=normalization)
                 for k, v in status.metrics.items():
                     all_metrics[k].append(v)
 
@@ -1463,6 +1649,11 @@ class RayPPOTrainer:
                 grad_norm = self.dispatch.optim_step(model)
                 if grad_norm is not None:
                     all_metrics["grad_norm"].append(grad_norm)
+                # The draft heads are clipped by their own norm (mtp/grad_clip.py); grad_norm stays the policy's.
+                if model == "policy" and self.cfg.trainer.mtp.enabled and self.cfg.trainer.strategy == "megatron":
+                    mtp_grad_norm = self.dispatch.mtp_grad_norm(model)
+                    if mtp_grad_norm is not None:
+                        all_metrics["mtp_grad_norm"].append(mtp_grad_norm)
 
         # Reduce metrics across all mini-batches and epochs
         reduced_metrics = reduce_metrics(all_metrics, sum_loss_metrics=False)
@@ -1575,6 +1766,9 @@ class RayPPOTrainer:
 
         Dispatch handles offload/backload automatically for all colocation configurations.
         """
+        # The previous save's async write must be durable before it becomes `latest`.
+        self._commit_pending_checkpoint()
+
         # Create global step folder structure
         global_step_folder = os.path.join(self.cfg.trainer.ckpt_path, f"global_step_{self.global_step}")
         policy_save_dir = os.path.join(global_step_folder, "policy")
@@ -1583,11 +1777,11 @@ class RayPPOTrainer:
         io.makedirs(global_step_folder, exist_ok=True)
 
         # Save policy checkpoint (dispatch handles offload/backload)
-        self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
+        complete = self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
 
         # Save critic checkpoint (if it exists)
         if self.has_critic:
-            self.dispatch.save_checkpoint("critic", critic_save_dir, self.tokenizer)
+            complete &= self.dispatch.save_checkpoint("critic", critic_save_dir, self.tokenizer)
 
         # Save dataloader state
         dataloader_save_path = os.path.join(global_step_folder, "data.pt")
@@ -1609,18 +1803,40 @@ class RayPPOTrainer:
             torch.save(trainer_state, f)
         logger.info(f"Saved trainer state to {trainer_state_path}")
 
+        # Mark a checkpoint as latest only once its write is complete: now for a synchronous save,
+        # otherwise when `_commit_pending_checkpoint` finalizes it (next save or end of training).
+        if complete:
+            self._mark_latest_checkpoint(self.global_step)
+        else:
+            self._pending_ckpt_step = self.global_step
+            logger.info(
+                f"Checkpoint for step {self.global_step} is being written in the background to: {global_step_folder}"
+            )
+
+        return global_step_folder
+
+    def _commit_pending_checkpoint(self) -> None:
+        """Wait for any in-flight async checkpoint write, then mark its step as the latest."""
+        self.dispatch.finalize_pending_saves("policy")
+        if self.has_critic:
+            self.dispatch.finalize_pending_saves("critic")
+        if self._pending_ckpt_step is not None:
+            step, self._pending_ckpt_step = self._pending_ckpt_step, None
+            self._mark_latest_checkpoint(step)
+
+    def _mark_latest_checkpoint(self, step: int) -> None:
+        """Point ``latest_ckpt_global_step.txt`` at a fully written checkpoint and prune older ones."""
         # Atomic tracking - write this last after all saves succeed
         latest_checkpoint_file = os.path.join(self.cfg.trainer.ckpt_path, "latest_ckpt_global_step.txt")
         with io.open_file(latest_checkpoint_file, "w") as f:
-            f.write(str(self.global_step))
+            f.write(str(step))
 
-        logger.info(f"Successfully saved checkpoint for global_step_{self.global_step} to: {global_step_folder}")
+        checkpoint_folder = os.path.join(self.cfg.trainer.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
+        logger.info(f"Successfully saved checkpoint for step {step} to: {checkpoint_folder}")
 
         # Clean up old checkpoints after successful save
         with Timer("cleanup_old_checkpoints", self.all_timings):
             self._cleanup_old_checkpoints()
-
-        return global_step_folder
 
     def _cleanup_old_checkpoints(self):
         if not self._node_ids:
@@ -1705,6 +1921,7 @@ class RayPPOTrainer:
         # 1. Load and validate trainer state
         with io.open_file(trainer_state_path, "rb") as f:
             trainer_state = torch.load(f, map_location="cpu", weights_only=False)
+        self._resumed_from_checkpoint = True
         saved_global_step = trainer_state.get("global_step", global_step)
         logger.info("Successfully loaded trainer state")
         if saved_global_step != global_step:

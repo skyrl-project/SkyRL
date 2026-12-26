@@ -3,42 +3,84 @@
 import copy
 import io
 import pickle
-from typing import Any, Dict, Generic, List, Optional, TypedDict, TypeVar
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Dict, Generic, List, Optional, TypedDict, TypeVar, Union
 
 import numpy as np
 import torch
-from jaxtyping import Float, Integer
+from jaxtyping import Bool, Float, Integer
+
+from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import (
+    PackedRaggedTensor,
+    packed_ragged_padding_segments,
+)
+from skyrl.backends.skyrl_train.utils.packed_tensor import (
+    PackedTensor,
+    packed_padding_segments,
+)
+from skyrl.backends.skyrl_train.utils.replay_utils import replay_padding_row
+from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
 
 DictType = TypeVar("DictType")
+REAL_SAMPLE_MASK = "real_sample_mask"
+SUB_SEQ_LENGTHS = "sub_seq_lengths"
 
 
-def _serialize_tensor(value: torch.Tensor) -> dict:
-    """Serialize a single tensor for pickle protocol."""
+class TensorFormat(StrEnum):
+    """How one serialized batch field is encoded in the pickle stream."""
+
+    NUMPY = "numpy"
+    NUMPY_VIEW = "numpy_view"
+    TORCH = "torch"
+    TENSOR_LIST = "tensor_list"
+    PACKED_TENSOR = "packed_tensor"
+    PACKED_RAGGED_TENSOR = "packed_ragged_tensor"
+
+
+def _serialize_tensor(value: torch.Tensor, *, zero_copy: bool = False) -> dict:
+    """Serialize a single tensor for pickle protocol.
+
+    With ``zero_copy``, preserve the numpy array so pickle protocol 5 can send its
+    buffer out of band. The deserialized view may be read-only.
+    """
     try:
         # Fast path: direct memory copy via numpy (works for most dtypes)
         arr = value.numpy()
-        return {
-            "format": "numpy",
-            "data": arr.tobytes(),
-            "shape": arr.shape,
-            "dtype": str(arr.dtype),
-        }
     except TypeError:
         # Fallback for dtypes not supported by numpy (e.g., bfloat16)
         buffer = io.BytesIO()
         torch.save(value, buffer)
         return {
-            "format": "torch",
+            "format": TensorFormat.TORCH,
             "data": buffer.getvalue(),
         }
+
+    if zero_copy:
+        # Shape and dtype travel with the array.
+        return {
+            "format": TensorFormat.NUMPY_VIEW,
+            "data": arr,
+        }
+    return {
+        "format": TensorFormat.NUMPY,
+        "data": arr.tobytes(),
+        "shape": arr.shape,
+        "dtype": str(arr.dtype),
+    }
 
 
 def _deserialize_tensor(value: dict) -> torch.Tensor:
     """Deserialize a single tensor from pickle format."""
-    if value.get("format") == "torch":
+    tensor_format = value.get("format")
+    if tensor_format == TensorFormat.TORCH:
         # Fallback path: torch.load for unsupported dtypes
         buffer = io.BytesIO(value["data"])
         return torch.load(buffer, weights_only=True)
+    elif tensor_format == TensorFormat.NUMPY_VIEW:
+        # Under Ray, this array views a read-only plasma buffer.
+        return torch.from_numpy(value["data"])
     else:
         # Fast path: reconstruct from numpy bytes
         # Also handles legacy format without "format" key
@@ -108,6 +150,15 @@ class TensorList:
         return TensorList([t for tl in lists for t in tl.tensors])
 
 
+# All batch field types index by batch position.
+PACKED_BATCH_FIELD_TYPES = (PackedTensor, PackedRaggedTensor)
+BATCH_FIELD_TYPES = (torch.Tensor, TensorList, *PACKED_BATCH_FIELD_TYPES)
+BatchField = Union[torch.Tensor, TensorList, PackedTensor, PackedRaggedTensor]
+_BATCH_FIELD_ERROR = (
+    f"must be a tensor, {TensorList.__name__}, {PackedTensor.__name__}, or {PackedRaggedTensor.__name__}"
+)
+
+
 def _rebuild_tensor_batch(cls, state: Dict[str, Any]):
     """Module-level helper for unpickling TensorBatch (must be importable by name)."""
     obj = dict.__new__(cls)
@@ -124,6 +175,9 @@ class TensorBatch(dict, Generic[DictType]):
     """
 
     metadata: Optional[Dict[str, Any]] = None
+
+    # These fields may be backed by read-only shared memory after deserialization.
+    ZERO_COPY_KEYS: frozenset[str] = frozenset({"rollout_expert_indices", SAMPLE_SUPPORT_FIELD})
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -167,8 +221,8 @@ class TensorBatch(dict, Generic[DictType]):
             value = self[key]
             if value is None:
                 continue
-            if not isinstance(value, (torch.Tensor, TensorList)):
-                raise ValueError(f"Field {key} must be a tensor or TensorList, got {type(value)}")
+            if not isinstance(value, BATCH_FIELD_TYPES):
+                raise ValueError(f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}")
             self._device = value.device if self._device is None else self._device
             if len(value) != batch_size:
                 raise ValueError(f"Batch size mismatch in {key}")
@@ -183,13 +237,13 @@ class TensorBatch(dict, Generic[DictType]):
         else:
             return super().__getitem__(index)
 
-    def __setitem__(self, key: str, value: Optional[torch.Tensor | TensorList]) -> None:
+    def __setitem__(self, key: str, value: Optional[BatchField]) -> None:
         if value is None:
             super().__setitem__(key, value)
             return
 
-        if not isinstance(value, (torch.Tensor, TensorList)):
-            raise ValueError(f"Field {key} must be a tensor or TensorList, got {type(value)}")
+        if not isinstance(value, BATCH_FIELD_TYPES):
+            raise ValueError(f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}")
 
         if hasattr(self, "_batch_size") and self._batch_size is not None and len(value) != self._batch_size:
             raise ValueError(f"Batch size mismatch in {key}. Expected size {self._batch_size}, got {len(value)}.")
@@ -206,16 +260,18 @@ class TensorBatch(dict, Generic[DictType]):
 
         Args:
             device: The device to move the tensors to
-            dtype: The dtype to cast the tensors to
+            dtype: The dtype to cast the tensors to; ``PackedRaggedTensor`` fields keep their
+                member columns' dtypes
             non_blocking: Whether the operation should be non-blocking
         """
         for key, value in self.items():
             if value is None:
                 continue
-            assert isinstance(
-                value, (torch.Tensor, TensorList)
-            ), f"Field {key} must be a tensor or TensorList, got {type(value)}"
-            self[key] = value.to(device=device, dtype=dtype, non_blocking=non_blocking)
+            assert isinstance(value, BATCH_FIELD_TYPES), f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}"
+            if isinstance(value, PackedRaggedTensor):
+                self[key] = value.to(device=device, non_blocking=non_blocking)
+            else:
+                self[key] = value.to(device=device, dtype=dtype, non_blocking=non_blocking)
         return self
 
     def contiguous(self) -> "TensorBatch":
@@ -223,9 +279,7 @@ class TensorBatch(dict, Generic[DictType]):
         for key, value in self.items():
             if value is None:
                 continue
-            assert isinstance(
-                value, (torch.Tensor, TensorList)
-            ), f"Field {key} must be a tensor or TensorList, got {type(value)}"
+            assert isinstance(value, BATCH_FIELD_TYPES), f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}"
             self[key] = value.contiguous()
         return self
 
@@ -254,22 +308,38 @@ class TensorBatch(dict, Generic[DictType]):
         """Serialize the `TensorBatch` object for pickle protocol.
 
         Uses fast numpy-based serialization when possible, with fallback to torch.save
-        for dtypes not supported by numpy (e.g., bfloat16).
+        for dtypes not supported by numpy (e.g., bfloat16). Fields in `ZERO_COPY_KEYS`
+        skip the intermediate `bytes` copy entirely.
         """
         self.contiguous()
         if self._device is not None:
             assert self._device == torch.device("cpu"), "Tensors must be on CPU before serialization"
         batch_dict = {}
         for key, value in self.items():
+            zero_copy = key in self.ZERO_COPY_KEYS
             if value is None:
                 batch_dict[key] = None
             elif isinstance(value, TensorList):
                 batch_dict[key] = {
-                    "format": "tensor_list",
+                    "format": TensorFormat.TENSOR_LIST,
                     "items": [_serialize_tensor(t) for t in value.tensors],
                 }
+            elif isinstance(value, PackedTensor):
+                batch_dict[key] = {
+                    "format": TensorFormat.PACKED_TENSOR,
+                    "values": _serialize_tensor(value.values, zero_copy=zero_copy),
+                    # Offsets are too small to benefit from an out-of-band buffer.
+                    "cu_seqlens": _serialize_tensor(value.cu_seqlens),
+                }
+            elif isinstance(value, PackedRaggedTensor):
+                batch_dict[key] = {
+                    "format": TensorFormat.PACKED_RAGGED_TENSOR,
+                    "columns": [_serialize_tensor(column, zero_copy=zero_copy) for column in value.columns],
+                    "row_offsets": _serialize_tensor(value.row_offsets, zero_copy=zero_copy),
+                    "cu_seqlens": _serialize_tensor(value.cu_seqlens),
+                }
             else:
-                batch_dict[key] = _serialize_tensor(value)
+                batch_dict[key] = _serialize_tensor(value, zero_copy=zero_copy)
 
         return {
             "batch_dict": batch_dict,
@@ -286,8 +356,19 @@ class TensorBatch(dict, Generic[DictType]):
         for key, value in state["batch_dict"].items():
             if value is None:
                 self[key] = None
-            elif value.get("format") == "tensor_list":
+            elif value.get("format") == TensorFormat.TENSOR_LIST:
                 self[key] = TensorList([_deserialize_tensor(item) for item in value["items"]])
+            elif value.get("format") == TensorFormat.PACKED_TENSOR:
+                self[key] = PackedTensor(
+                    _deserialize_tensor(value["values"]),
+                    _deserialize_tensor(value["cu_seqlens"]),
+                )
+            elif value.get("format") == TensorFormat.PACKED_RAGGED_TENSOR:
+                self[key] = PackedRaggedTensor(
+                    [_deserialize_tensor(column) for column in value["columns"]],
+                    _deserialize_tensor(value["row_offsets"]),
+                    _deserialize_tensor(value["cu_seqlens"]),
+                )
             else:
                 self[key] = _deserialize_tensor(value)
 
@@ -297,7 +378,7 @@ class TensorBatch(dict, Generic[DictType]):
         self._check_consistency()
         return self
 
-    def repeat(self, repeats: int):
+    def repeat(self, repeats: int) -> "TensorBatch[DictType]":
         """Repeat entries in the data batch a specified number of times.
 
         This is similar to `torch.repeat` (and `numpy.tile`). `metadata` is not repeated.
@@ -312,16 +393,14 @@ class TensorBatch(dict, Generic[DictType]):
         for key, value in self.items():
             if value is None:
                 new_batch[key] = value
-            elif isinstance(value, TensorList):
-                new_batch[key] = value.repeat(repeats)
             else:
-                assert isinstance(value, torch.Tensor), f"Field {key} must be a tensor, got {type(value)}"
+                assert isinstance(value, BATCH_FIELD_TYPES), f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}"
                 new_batch[key] = value.repeat(repeats)
         new_batch = self.__class__(new_batch)
         new_batch.metadata = self.metadata
         return new_batch
 
-    def repeat_interleave(self, repeats: int):
+    def repeat_interleave(self, repeats: int) -> "TensorBatch[DictType]":
         """Repeat entries in the data batch a specified number of times.
 
         This is similar to `torch.repeat_interleave` (and `numpy.repeat`). `metadata` is not repeated.
@@ -336,10 +415,8 @@ class TensorBatch(dict, Generic[DictType]):
         for key, value in self.items():
             if value is None:
                 new_batch[key] = value
-            elif isinstance(value, TensorList):
-                new_batch[key] = value.repeat_interleave(repeats)
             else:
-                assert isinstance(value, torch.Tensor), f"Field {key} must be a tensor, got {type(value)}"
+                assert isinstance(value, BATCH_FIELD_TYPES), f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}"
                 new_batch[key] = value.repeat_interleave(repeats)
         new_batch = self.__class__(new_batch)
         new_batch.metadata = self.metadata
@@ -352,7 +429,7 @@ class TensorBatch(dict, Generic[DictType]):
             chunk_data = {}
             for key, value in self.items():
                 if value is not None:
-                    if isinstance(value, (torch.Tensor, TensorList)):
+                    if isinstance(value, BATCH_FIELD_TYPES):
                         chunk_data[key] = value[i : i + chunk_size]
                     else:
                         raise ValueError(f"Unsupported type {type(value)} for key {key}")
@@ -379,7 +456,7 @@ class TensorBatch(dict, Generic[DictType]):
         sliced_data = {}
         for key, value in self.items():
             if value is not None:
-                if isinstance(value, (torch.Tensor, TensorList)):
+                if isinstance(value, BATCH_FIELD_TYPES):
                     sliced_data[key] = value[slice_obj]
                 else:
                     raise ValueError(f"Unsupported type {type(value)} for key {key}")
@@ -416,6 +493,10 @@ class TensorBatch(dict, Generic[DictType]):
             if value is not None:
                 if isinstance(value, TensorList):
                     cat_data[key] = TensorList.cat([shard[key] for shard in shards])
+                elif isinstance(value, PackedTensor):
+                    cat_data[key] = PackedTensor.cat([shard[key] for shard in shards])
+                elif isinstance(value, PackedRaggedTensor):
+                    cat_data[key] = PackedRaggedTensor.cat([shard[key] for shard in shards])
                 elif isinstance(value, torch.Tensor):
                     cat_data[key] = torch.cat([shard[key] for shard in shards])
                 else:
@@ -461,21 +542,32 @@ class TensorBatch(dict, Generic[DictType]):
 
 
 class TrainingInput(TypedDict, total=False):
-    """Schema for training input batch"""
+    """Schema for training input batch.
 
-    sequences: Integer[torch.Tensor, "batch_size seq_len"]
-    attention_mask: Integer[torch.Tensor, "batch_size seq_len"]
-    loss_mask: Integer[torch.Tensor, "batch_size seq_len"]
-    response_mask: Integer[torch.Tensor, "batch_size seq_len"]
-    action_log_probs: Float[torch.Tensor, "batch_size seq_len"]
-    base_action_log_probs: Float[torch.Tensor, "batch_size seq_len"]
-    values: Optional[Float[torch.Tensor, "batch_size seq_len"]]
-    returns: Float[torch.Tensor, "batch_size seq_len"]
-    advantages: Float[torch.Tensor, "batch_size seq_len"]
-    kl: Float[torch.Tensor, "batch_size seq_len"]
-    rewards: Optional[Float[torch.Tensor, "batch_size seq_len"]]
-    rollout_logprobs: Optional[Float[torch.Tensor, "batch_size seq_len"]]
-    rollout_expert_indices: Optional[Integer[torch.Tensor, "batch_size seq_len layer_num topk"]]
+    Every tensor is padded on the left, so real values are right-aligned.
+    Only the width differs: ``seq_len`` spans prompt+response, while ``response_len``
+    covers response tokens only and has no representation of the prompt. Built by
+    ``convert_prompts_responses_to_batch_tensors``, which documents the layout in full.
+    """
+
+    real_sample_mask: Bool[torch.Tensor, "batch_size"]  # noqa: F821
+    sequences: Integer[torch.Tensor, "batch_size seq_len"]  # prompt + response token ids
+    attention_mask: Integer[torch.Tensor, "batch_size seq_len"]  # 1 = real token, 0 = padding
+    loss_mask: Float[torch.Tensor, "batch_size response_len"]  # 1 = trainable; 0 masks e.g. tool output
+    response_mask: Integer[torch.Tensor, "batch_size response_len"]  # 1 = response (not prompt) token
+    action_log_probs: Float[torch.Tensor, "batch_size response_len"]  # current policy, from the training forward
+    base_action_log_probs: Float[torch.Tensor, "batch_size response_len"]  # reference policy, for the KL term
+    values: Optional[Float[torch.Tensor, "batch_size response_len"]]  # critic estimates; None without a critic
+    returns: Float[torch.Tensor, "batch_size response_len"]  # critic regression target
+    advantages: Float[torch.Tensor, "batch_size response_len"]  # per-token advantage
+    kl: Float[torch.Tensor, "batch_size response_len"]  # per-token KL, current vs reference policy
+    rewards: Optional[Float[torch.Tensor, "batch_size response_len"]]  # env reward, typically only on the last token
+    rollout_logprobs: Optional[Float[torch.Tensor, "batch_size response_len"]]  # sampling policy; off-policy corr.
+    # MoE router replay, packed to real tokens: values [sum(seq_len_i), layer_num, topk] + cu_seqlens
+    rollout_expert_indices: Optional[PackedTensor]
+    router_padding_mask: Optional[Bool[torch.Tensor, "batch_size seq_len"]]  # True = no captured route (skip in replay)
+    # Sampler support packed to response tokens, one CSR row per token.
+    rollout_sample_support: Optional[PackedRaggedTensor]
     pixel_values: Optional[TensorList]  # list of `batch_size` [num_patches_i, dim] tensors
     image_grid_thw: Optional[TensorList]  # list of `batch_size` [num_images_i, 3] tensors
 
@@ -483,13 +575,93 @@ class TrainingInput(TypedDict, total=False):
 class TrainingInputBatch(TensorBatch[TrainingInput]):
     """Training input data"""
 
-    pass
+    @property
+    def real_sample_mask(self) -> torch.Tensor:
+        """Identify real rows, including real trajectories with no loss tokens."""
+        if REAL_SAMPLE_MASK in self:
+            return self[REAL_SAMPLE_MASK]
+        return torch.ones(self.batch_size, dtype=torch.bool, device=self["sequences"].device)
 
 
 class TrainingOutputBatch(TensorBatch[Dict[str, torch.Tensor]]):
     """Training output data"""
 
     pass
+
+
+@dataclass(frozen=True)
+class PackedFieldPadding:
+    """Padding rule for a packed ``TrainingInput`` field.
+
+    ``dummy_row_length`` is its segment length for a synthetic one-token batch row. ``fill``
+    supplies a ``PackedTensor`` field's padding row; without one, the field is a
+    ``PackedRaggedTensor`` that pads with empty rows.
+    """
+
+    dummy_row_length: int
+    fill: Optional[Callable[[PackedTensor], Union[torch.Tensor, int]]] = None
+
+
+# Every packed batch field needs a padding rule.
+PACKED_FIELD_PADDING: Dict[str, PackedFieldPadding] = {
+    "rollout_expert_indices": PackedFieldPadding(
+        # Megatron's dropless `tokens * topk` dispatcher needs topk distinct experts per row.
+        fill=lambda field: replay_padding_row(field.row_shape[-1], dtype=field.dtype, device=field.device),
+        dummy_row_length=1,
+    ),
+    SAMPLE_SUPPORT_FIELD: PackedFieldPadding(dummy_row_length=0),
+}
+
+
+def _packed_field_padding_rule(key: str) -> PackedFieldPadding:
+    if key not in PACKED_FIELD_PADDING:
+        raise ValueError(f"Packed batch field {key!r} has no padding rule")
+    return PACKED_FIELD_PADDING[key]
+
+
+def make_packed_field_padding(key: str, field: BatchField, *, segment_lengths: Sequence[int]) -> BatchField:
+    """Return padding segments for one packed batch field, filled by that field's own rule."""
+    rule = _packed_field_padding_rule(key)
+    if (rule.fill is None) != isinstance(field, PackedRaggedTensor):
+        raise ValueError(f"Packed batch field {key!r} has no padding rule for its {type(field).__name__} form")
+    if isinstance(field, PackedRaggedTensor):
+        return packed_ragged_padding_segments(field, segment_lengths=segment_lengths)
+    return packed_padding_segments(field, segment_lengths=segment_lengths, fill=rule.fill(field))
+
+
+def append_packed_field_padding(key: str, field: BatchField, *, segment_lengths: Sequence[int]) -> BatchField:
+    """Extend ``field`` with one padding segment per appended batch row."""
+    padding = make_packed_field_padding(key, field, segment_lengths=segment_lengths)
+    if isinstance(field, PackedRaggedTensor):
+        return PackedRaggedTensor.cat([field, padding])
+    return PackedTensor.cat([field, padding])
+
+
+def packed_dummy_row_segments(key: str, count: int) -> List[int]:
+    """Segment lengths for ``count`` synthetic batch rows, each carrying one attended token."""
+    return [_packed_field_padding_rule(key).dummy_row_length] * count
+
+
+def append_tensor_list_padding(key: str, field: TensorList, count: int) -> TensorList:
+    """Extend a ragged ``TensorList`` field with ``count`` synthetic batch rows.
+
+    ``TensorList`` fields are indexed by batch position, so they must grow with the
+    rest of the batch: consumers either check their length against
+    ``sequences.shape[0]`` or derive the batch size from them.
+
+    ``sub_seq_lengths`` gets ``[1]``: one sub-sequence of one valid token, matching a
+    synthetic row's single attended token. Other fields (e.g. ``pixel_values``,
+    ``image_grid_thw``) get a zero-row tensor of the same trailing shape and dtype,
+    which contributes nothing when concatenated for the vision tower.
+    """
+    if count <= 0:
+        return field
+    reference = field.tensors[0]
+    if key == SUB_SEQ_LENGTHS:
+        row = torch.ones(1, dtype=reference.dtype, device=reference.device)
+    else:
+        row = torch.empty(0, *reference.shape[1:], dtype=reference.dtype, device=reference.device)
+    return TensorList.cat([field, TensorList([row.clone() for _ in range(count)])])
 
 
 def pad_training_input_batch(unpadded_batch: TrainingInputBatch, pad_size: int) -> TrainingInputBatch:
@@ -519,10 +691,19 @@ def pad_training_input_batch(unpadded_batch: TrainingInputBatch, pad_size: int) 
             assert len(tensor) > 0, f"Cannot pad empty TensorList field {key!r}"
             padding = TensorList([tensor[0].clone() for _ in range(pad_size)])
             new_tensors[key] = TensorList.cat([tensor, padding])
+        elif isinstance(tensor, PACKED_BATCH_FIELD_TYPES):
+            # Padded rows copy row 0, including its outer segment length.
+            new_tensors[key] = append_packed_field_padding(
+                key, tensor, segment_lengths=[int(tensor.sequence_lengths[0])] * pad_size
+            )
         elif key == "loss_mask":
             # Ensures that padding tensors don't count towards the loss
             additional_dims = tensor.shape[1:]
             padding_tensor = torch.zeros(pad_size, *additional_dims, dtype=tensor.dtype, device=tensor.device)
+            new_tensors[key] = torch.cat([tensor, padding_tensor], dim=0)
+        elif key == "router_padding_mask":
+            additional_dims = tensor.shape[1:]
+            padding_tensor = torch.ones(pad_size, *additional_dims, dtype=torch.bool, device=tensor.device)
             new_tensors[key] = torch.cat([tensor, padding_tensor], dim=0)
         else:
             # Copy row 0 `pad_size` times. Loss masked so values don't affect the loss. Just need valid shape/dtype.
@@ -530,6 +711,10 @@ def pad_training_input_batch(unpadded_batch: TrainingInputBatch, pad_size: int) 
             pad_indices = [0] * pad_size
             padding_tensor = tensor[pad_indices].clone()
             new_tensors[key] = torch.cat([tensor, padding_tensor], dim=0)
+
+    new_tensors[REAL_SAMPLE_MASK] = torch.cat(
+        [unpadded_batch.real_sample_mask, torch.zeros(pad_size, dtype=torch.bool)]
+    )
 
     # Update metadata as well.
     new_metadata = {}

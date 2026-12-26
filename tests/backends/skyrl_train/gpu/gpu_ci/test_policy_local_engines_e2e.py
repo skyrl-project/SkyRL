@@ -7,10 +7,11 @@ import pytest
 import ray
 from transformers import AutoTokenizer
 
-from skyrl.backends.skyrl_train.inference_engines.utils import (
+from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     get_sampling_params_for_backend,
 )
 from skyrl.train.config import SkyRLTrainConfig
+from tests.backends.skyrl_train.gpu.gpu_ci.conftest import ray_init
 from tests.backends.skyrl_train.gpu.utils import (
     InferenceEngineState,
     get_test_prompts,
@@ -33,13 +34,22 @@ def get_test_actor_config(model: str) -> SkyRLTrainConfig:
     cfg.trainer.policy.model.path = model
     cfg.trainer.critic.model.path = ""
     cfg.trainer.placement.policy_num_gpus_per_node = 2
-    cfg.generator.inference_engine.async_engine = True
     cfg.generator.inference_engine.num_engines = 1
     cfg.generator.inference_engine.run_engines_locally = True
     # NOTE: We reduce the gpu memory used by vLLM because of the colocated tests
     # that can OOM on L4s. For more details, see: https://github.com/NovaSky-AI/SkyRL/pull/1221
     cfg.generator.inference_engine.gpu_memory_utilization = 0.7
     return cfg
+
+
+@pytest.fixture
+def policy_local_engines_ray_init(request):
+    model = request.node.callspec.params["model"]
+    extra_env_vars = (
+        {"SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S": "1800"} if model == QWEN_LARGE_MOE_MODEL else None
+    )
+    with ray_init(extra_env_vars=extra_env_vars):
+        yield
 
 
 @pytest.mark.asyncio
@@ -62,6 +72,17 @@ def get_test_actor_config(model: str) -> SkyRLTrainConfig:
         # moe model, dp > 1
         pytest.param(True, "nccl", "fsdp", 2, 1, "ray", MOE_MODEL, 2),
         pytest.param(False, "nccl", "fsdp", 1, 1, "ray", MOE_MODEL, 2),
+        # sharded_rdt (NIXL pull): non-colocated TP=1 — 1 GPU for the FSDP policy
+        # + 1 GPU for vLLM. The trainer engine spawns its own per-rank producer
+        # server (sidecar) sharing the policy GPU; the worker extension bakes the
+        # consumer plan.
+        pytest.param(False, "sharded_rdt", "fsdp", 1, 1, "ray", MODEL, 1),
+        # sharded_rdt with 2 FSDP ranks + 2 vLLM engines — closer to the production
+        # training run (4 ranks / 4 engines). With num_engines=2 the policy world
+        # size becomes 2, so the WeightSource full_tensor() triggers a real FSDP2
+        # all-gather collective rather than the trivial no-op that fires on a
+        # single rank, and each rank spawns its own producer server.
+        pytest.param(False, "sharded_rdt", "fsdp", 2, 1, "ray", MODEL, 1),
         # Qwen3.5-35B-A3B (~35B MoE, ~3B activated) on 4xH100-80G. "fsdp"
         # is fsdp2 in the current backend (FSDP1 was removed). Colocated
         # uses tp=4 across all 4 GPUs; non-colocated splits 2 GPUs for
@@ -76,12 +97,14 @@ def get_test_actor_config(model: str) -> SkyRLTrainConfig:
         "non_colocated_nccl_fsdp_vllm_mp",
         "colocate_nccl_fsdp_vllm_dp",
         "non_colocated_nccl_fsdp_vllm_dp",
+        "no_colocate_sharded_rdt_fsdp_vllm",
+        "no_colocate_sharded_rdt_fsdp_vllm_2fsdp_2vllm",
         "colocate_nccl_fsdp_vllm_qwen3_5_35b_a3b_h100",
         "no_colocate_nccl_fsdp_vllm_qwen3_5_35b_a3b_h100",
     ],
 )
 async def test_policy_local_engines_e2e(
-    ray_init_fixture,
+    policy_local_engines_ray_init,
     colocate_all,
     weight_sync_backend,
     strategy,
@@ -114,7 +137,6 @@ async def test_policy_local_engines_e2e(
         model=model,
         cfg=cfg,
         use_local=True,
-        async_engine=cfg.generator.inference_engine.async_engine,
         tp_size=cfg.generator.inference_engine.tensor_parallel_size,
         colocate_all=cfg.trainer.placement.colocate_all,
         sleep_level=2,  # since we explicitly sync weights

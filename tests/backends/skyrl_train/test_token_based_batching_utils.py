@@ -7,16 +7,34 @@ Run with:
 uv run --isolated --extra dev --extra skyrl-train pytest tests/backends/skyrl_train/test_token_based_batching_utils.py
 """
 
+from types import SimpleNamespace
 from typing import List
 
 import torch
 
-from skyrl.backends.skyrl_train.training_batch import TensorList, TrainingInputBatch
+from skyrl.backends.skyrl_train.training_batch import (
+    REAL_SAMPLE_MASK,
+    TensorList,
+    TrainingInputBatch,
+)
+from skyrl.backends.skyrl_train.utils.loss_normalization import (
+    MinibatchLossNormalization,
+)
+from skyrl.backends.skyrl_train.utils.packed_tensor import (
+    PackedTensor,
+    cu_seqlens_from_lengths,
+)
+from skyrl.backends.skyrl_train.utils.sample_support import (
+    SAMPLE_SUPPORT_FIELD,
+    SAMPLE_SUPPORT_TORCH_DTYPE,
+)
+from skyrl.backends.skyrl_train.workers.worker import PolicyWorkerBase
 from skyrl.backends.skyrl_train.workers.worker_utils import (
     TokenBasedBatchIterator,
     get_microbatch_iterator,
 )
 from skyrl.train.dataset.bin_packing import make_seq_packer
+from tests.backends.skyrl_train.sample_support_helpers import ragged_support
 
 
 def balanced_binpacking(token_counts: List[int], max_tokens_per_microbatch: int) -> List[List[int]]:
@@ -93,6 +111,22 @@ class TestBalancedBinpacking:
 
 
 class TestTokenBasedBatchIterator:
+    def test_training_outputs_keep_one_item_per_input_row(self):
+        # Callers trim their own input padding by count, so synthetic input rows stay.
+        batch = self._make_batch([6, 10, 4, 8])
+        batch[REAL_SAMPLE_MASK] = torch.tensor([True, True, True, False])
+        iterator = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=12)
+        outputs = [
+            [{"sample": index} for index in indices] + [{"sample": "pipeline-padding"}]
+            for indices in iterator._microbatches
+        ]
+        iterator._num_padding_microbatches = 1
+        outputs.append([{"sample": "schedule-padding"}])
+        assert iterator.reorder_and_combine_items(outputs) == [{"sample": i} for i in range(4)]
+        padding = iterator._create_padding_microbatch()
+        assert padding.real_sample_mask.tolist() == [False]
+        assert padding["loss_mask"].count_nonzero() == 0
+
     def _make_batch(self, seq_lens, num_actions=4):
         """Create a dummy TrainingInputBatch with variable sequence lengths."""
         batch_size = len(seq_lens)
@@ -160,6 +194,19 @@ class TestTokenBasedBatchIterator:
         for i in range(batch.batch_size):
             assert torch.equal(reordered["sequences"][i], batch["sequences"][i])
 
+    def test_reorder_and_combine_items_drops_padding(self):
+        batch = self._make_batch([10, 3, 8, 5])
+        iterator = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=12)
+        output_batches = [
+            [{"sample": index} for index in indices] + [{"sample": "padding"}] for indices in iterator._microbatches
+        ]
+        iterator._num_padding_microbatches = 1
+        output_batches.append([{"sample": "padding-microbatch"}])
+
+        reordered = iterator.reorder_and_combine_items(output_batches)
+
+        assert [output["sample"] for output in reordered] == list(range(batch.batch_size))
+
     def test_get_microbatch_iterator_factory(self):
         batch = self._make_batch([10, 10, 5, 5])
 
@@ -198,6 +245,149 @@ class TestTokenBasedBatchIterator:
         assert padding["attention_mask"][:, 0].sum().item() == padding["attention_mask"].shape[0]
         # Padding rows must not contribute to the loss.
         assert padding["loss_mask"].sum().item() == 0
+
+    def _add_packed_side_channels(self, batch: TrainingInputBatch) -> None:
+        """Attach both packed side channels: routes over real tokens, support over responses."""
+        batch["rollout_expert_indices"] = PackedTensor(
+            torch.full((8, 2, 3), 7, dtype=torch.int16),
+            cu_seqlens_from_lengths([4, 4]),
+        )
+        batch["router_padding_mask"] = torch.zeros((2, 4), dtype=torch.bool)
+        batch[SAMPLE_SUPPORT_FIELD] = ragged_support([[[11] * 5] * 2, [[11] * 5] * 2])
+
+    def test_padding_microbatch_uses_unique_dummy_routes(self):
+        batch = self._make_batch([4, 4], num_actions=2)
+        self._add_packed_side_channels(batch)
+        iterator = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=8)
+
+        padding = iterator._create_padding_microbatch()
+
+        padded_routes = padding["rollout_expert_indices"]
+        assert padded_routes.sequence_lengths.tolist() == [1]
+        expected = torch.tensor([0, 1, 2], dtype=torch.int16).expand_as(padded_routes.values)
+        assert torch.equal(padded_routes.values, expected)
+        assert torch.all(padding["router_padding_mask"])
+
+    def test_padding_microbatch_sample_support_holds_no_response_rows(self):
+        """A dummy row attends one token but generates no response."""
+        batch = self._make_batch([4, 4], num_actions=2)
+        self._add_packed_side_channels(batch)
+        iterator = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=8)
+
+        padding = iterator._create_padding_microbatch()
+
+        padded_support = padding[SAMPLE_SUPPORT_FIELD]
+        assert len(padded_support) == 1
+        assert padded_support.sequence_lengths.tolist() == [0]
+        assert padded_support.num_rows == 0
+        assert padded_support.num_members == 0
+        assert padded_support.column_dtypes == (SAMPLE_SUPPORT_TORCH_DTYPE,)
+        assert padding["rollout_expert_indices"].sequence_lengths.tolist() == [1]
+
+    def test_microbatch_selection_gathers_packed_sample_support_segments(self):
+        batch = self._make_batch([4, 2], num_actions=2)
+        batch[SAMPLE_SUPPORT_FIELD] = ragged_support([[[1] * 5] * 2, [[-1] * 5]])
+
+        microbatch = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=8)._create_microbatch_from_indices([1])
+
+        support = microbatch[SAMPLE_SUPPORT_FIELD]
+        assert support.sequence_lengths.tolist() == [1]
+        assert support.row_lengths.tolist() == [0]
+
+    def test_microbatch_selection_gathers_packed_route_segments(self):
+        batch = self._make_batch([4, 2], num_actions=2)
+        batch["rollout_expert_indices"] = PackedTensor.from_segments(
+            [torch.full((4, 2, 3), 1, dtype=torch.int16), torch.full((2, 2, 3), 2, dtype=torch.int16)]
+        )
+
+        microbatch = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=8)._create_microbatch_from_indices([1])
+
+        routes = microbatch["rollout_expert_indices"]
+        assert routes.sequence_lengths.tolist() == [2]
+        assert torch.equal(routes.segment(0), torch.full((2, 2, 3), 2, dtype=torch.int16))
+
+    def test_worker_forward_backward_restores_input_order(self, monkeypatch):
+        """Regression for the base (FSDP) Worker.forward_backward: with token-based
+        batching, per-sample ``loss_fn_outputs`` must come back in input order with
+        padding-microbatch entries dropped. Before the fix they were returned in
+        packed microbatch order, attributing one sample's logprobs/elementwise loss
+        to another (the megatron worker had the same bug, fixed in #2043)."""
+        marker_base = 1000
+        seq_lens = [8, 2, 6, 3, 5]
+        batch = self._make_batch(seq_lens)
+        # Tag each sample with a unique first-token marker so outputs are traceable.
+        for i in range(len(seq_lens)):
+            batch["sequences"][i, : seq_lens[i]] = marker_base + i
+
+        max_tokens = 8
+        # The test is only meaningful if packing actually permutes the samples.
+        reference = TokenBasedBatchIterator(batch, max_tokens_per_microbatch=max_tokens)
+        packed_order = [i for mb in reference._microbatches for i in mb]
+        assert packed_order != list(range(len(seq_lens))), "packing no longer permutes; pick new seq_lens"
+
+        # Force one padding microbatch (normally added only under torch.distributed
+        # to equalize microbatch counts across DP ranks).
+        monkeypatch.setattr(
+            TokenBasedBatchIterator,
+            "_sync_num_microbatches",
+            lambda self: len(self._microbatches) + 1,
+        )
+        # Metric all-reduce needs a process group; it is not under test here.
+        monkeypatch.setattr(
+            "skyrl.backends.skyrl_train.workers.worker.all_reduce_metrics",
+            lambda metrics, strategy, group=None, sum_loss_metrics=False: metrics,
+        )
+
+        class _StubWorker(PolicyWorkerBase):
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.strategy = None
+                self.device_mesh = SimpleNamespace(get_group=lambda name: None)
+
+            def _forward_backward_micro(self, experience, **kwargs):
+                # One output per sample, identified by its first-token marker.
+                markers = experience.sequences[:, 0].tolist()
+                return {"loss": 1.0, "loss_fn_outputs": [{"logprobs": [float(m)]} for m in markers]}
+
+        worker = _StubWorker(SimpleNamespace(micro_train_batch_size_per_gpu=2, max_tokens_per_microbatch=max_tokens))
+        output = worker.forward_backward(
+            batch, loss_fn="cross_entropy", loss_normalization=MinibatchLossNormalization.from_batch(batch)
+        )
+
+        got = [o["logprobs"][0] for o in output.loss_fn_outputs]
+        assert got == [float(marker_base + i) for i in range(len(seq_lens))]
+
+        # Sample-based batching (max_tokens_per_microbatch <= 0) already preserves
+        # order; the flatten path must keep doing so.
+        worker = _StubWorker(SimpleNamespace(micro_train_batch_size_per_gpu=2, max_tokens_per_microbatch=-1))
+        output = worker.forward_backward(
+            batch, loss_fn="cross_entropy", loss_normalization=MinibatchLossNormalization.from_batch(batch)
+        )
+        got = [o["logprobs"][0] for o in output.loss_fn_outputs]
+        assert got == [float(marker_base + i) for i in range(len(seq_lens))]
+
+    def test_worker_forward_backward_no_per_token_outputs(self, monkeypatch):
+        """Callers that skip per-token outputs (metrics-only) still get an empty list."""
+        batch = self._make_batch([8, 2, 6])
+        monkeypatch.setattr(
+            "skyrl.backends.skyrl_train.workers.worker.all_reduce_metrics",
+            lambda metrics, strategy, group=None, sum_loss_metrics=False: metrics,
+        )
+
+        class _StubWorker(PolicyWorkerBase):
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.strategy = None
+                self.device_mesh = SimpleNamespace(get_group=lambda name: None)
+
+            def _forward_backward_micro(self, experience, **kwargs):
+                return {"loss": 1.0}
+
+        worker = _StubWorker(SimpleNamespace(micro_train_batch_size_per_gpu=2, max_tokens_per_microbatch=8))
+        output = worker.forward_backward(
+            batch, loss_fn="cross_entropy", loss_normalization=MinibatchLossNormalization.from_batch(batch)
+        )
+        assert output.loss_fn_outputs == []
 
     def test_multimodal_tensorlist_microbatching(self):
         """Token-based microbatching must gather TensorList fields (multi-modal pixel_values /

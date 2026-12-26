@@ -12,7 +12,7 @@ from loguru import logger
 
 import skyrl_gym
 from skyrl.backends.renderer import decode_mm_kwargs
-from skyrl.backends.skyrl_train.inference_engines.base import (
+from skyrl.backends.skyrl_train.inference_servers.base import (
     ConversationType,
     InferenceEngineInput,
     MultiModalFeatures,
@@ -20,9 +20,13 @@ from skyrl.backends.skyrl_train.inference_engines.base import (
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     RemoteInferenceClient,
 )
-from skyrl.env_vars import _SKYRL_USE_NEW_INFERENCE
 from skyrl.train.config import GeneratorConfig, SkyRLGymConfig
-from skyrl.train.generators.base import GeneratorOutput, TrajectoryID
+from skyrl.train.generators.base import (
+    TRAINING_PHASE_TRAIN,
+    GeneratorOutput,
+    TrainingPhase,
+    TrajectoryID,
+)
 from skyrl.train.generators.skyrl_gym_generator import (
     SkyRLGymGenerator,
     TrajectoryOutput,
@@ -58,6 +62,7 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
                 "SkyRLVLMGymGenerator requires `use_conversation_multi_turn=True` "
                 "because multi-modal observations must be in separate user messages."
             )
+        super()._validate_cfg(generator_cfg)
 
     async def _render_conversation(self, conversation: ConversationType) -> RenderedConversation:
         rendered = await self.inference_engine_client.render_chat_completion(
@@ -74,6 +79,8 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
         max_input_length: int,
         sampling_params: Optional[Dict[str, Any]] = None,
         trajectory_id: Optional[TrajectoryID] = None,
+        cache_salt: Optional[str] = None,
+        training_phase: TrainingPhase = TRAINING_PHASE_TRAIN,
     ) -> TrajectoryOutput:
         """Multi-turn VLM generation loop for a single trajectory.
         The conversation is treated as the source of truth and re-tokenized each step.
@@ -107,7 +114,7 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
             current_sampling_params: dict = (
                 sampling_params if sampling_params is not None else asdict(self.generator_cfg.sampling_params)
             )
-            get_logprobs = self.generator_cfg.sampling_params.logprobs is not None
+            get_logprobs = current_sampling_params.get("logprobs", None) is not None
             stop_strs = current_sampling_params.get("stop", None)
 
             # ── Accumulators ───────────────────────────────────────────────
@@ -155,6 +162,7 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
                     session_ids=[session_id],
                     sampling_params=current_sampling_params,
                     mm_features=[latest_features] if latest_features is not None else None,
+                    cache_salt=cache_salt,
                 )
                 engine_output = await self.inference_engine_client.generate(engine_input, model=self.policy_model_name)
 
@@ -166,8 +174,11 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
                 # 2b. Append eos when sampling_params.stop is not None
                 added_eos = False
                 if stop_strs is not None and self.generator_cfg.append_eos_token_after_stop_str_in_multi_turn:
-                    if gen_text.endswith(tuple(stop_strs)) and gen_ids[-1] != self.tokenizer.eos_token_id:
-                        gen_ids.append(self.tokenizer.eos_token_id)
+                    eos_token_id = self._eos_token_id_to_append(
+                        "set generator.append_eos_token_after_stop_str_in_multi_turn=false"
+                    )
+                    if gen_text.endswith(tuple(stop_strs)) and gen_ids[-1] != eos_token_id:
+                        gen_ids.append(eos_token_id)
                         if gen_logprobs is not None:
                             gen_logprobs.append(0.0)
                         added_eos = True
@@ -226,8 +237,7 @@ class SkyRLVLMGymGenerator(SkyRLGymGenerator):
             )
 
         finally:
-            if _SKYRL_USE_NEW_INFERENCE:
-                await self.inference_engine_client.finish_session(session_id)
+            await self.inference_engine_client.finish_session(session_id)
 
     async def generate_batched(self, *args, **kwargs) -> GeneratorOutput:
         raise NotImplementedError(

@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RUN_NAME="run_$(date +%Y%m%d%H)"
+# Unique per invocation (seconds + PID): the shared wandb project means an hour-granular
+# name can collide with a concurrent run on another host, and get_summary.py would then
+# read the wrong run.
+RUN_NAME="run_$(date +%Y%m%d%H%M%S)_$$"
 PROJECT_NAME="gsm8k_ci_megatron"
 SCRIPT_DIR=$(dirname $(realpath $0))
 
 # TODO (sumanthrh): Thresholds are different for Megatron and FSDP because of differences in batch size/ step size. We should unify the settings
-# Thresholds: 5% allowance from min/max of last 10 CI runs as of 23rd Feb 2026
-EVAL_ACC_MIN_VALUE=0.54
-TRAIN_ACC_MIN_VALUE=0.52
-NUM_TOKENS_MAX_VALUE=665
-LOGPROBS_DIFF_MAX_VALUE=0.01764
+# Thresholds: approximately 5% allowance from completed DPPO CI runs on Nov 6-9, 2026. The accuracy floors are 0.53:
+# runs on Dec 11-20, 2026 gave eval/all/avg_score 0.542-0.629 and loss/avg_final_rewards 0.564-0.609 with no code
+# change on this path, and 0.56 failed on noise. Before training, eval/all/avg_score is about 0.46.
+EVAL_ACC_MIN_VALUE=0.53
+TRAIN_ACC_MIN_VALUE=0.53
+NUM_TOKENS_MAX_VALUE=660
+LOGPROBS_DIFF_MAX_VALUE=0.0165
 
 # The anyscale job's working_dir is the repo root, so we can use relative paths.
 bash examples/train/megatron/run_megatron.sh \
@@ -21,4 +26,4 @@ bash examples/train/megatron/run_megatron.sh \
   trainer.project_name=\"$PROJECT_NAME\" \
   trainer.run_name=\"$RUN_NAME\"
 
-uv run --isolated --extra fsdp $SCRIPT_DIR/get_summary.py --run_name $RUN_NAME --project_name $PROJECT_NAME --asserts "eval/all/avg_score >= $EVAL_ACC_MIN_VALUE" "loss/avg_final_rewards >= $TRAIN_ACC_MIN_VALUE" "generate/avg_num_tokens <= $NUM_TOKENS_MAX_VALUE" "policy/rollout_train_logprobs_abs_diff_mean <= $LOGPROBS_DIFF_MAX_VALUE"
+uv run --isolated --extra fsdp $SCRIPT_DIR/get_summary.py --run_name $RUN_NAME --project_name $PROJECT_NAME --wait_for_finished --asserts "eval/all/avg_score >= $EVAL_ACC_MIN_VALUE" "loss/avg_final_rewards >= $TRAIN_ACC_MIN_VALUE" "generate/avg_num_tokens <= $NUM_TOKENS_MAX_VALUE" "policy/minibatch_rollout_logprobs_abs_diff_mean <= $LOGPROBS_DIFF_MAX_VALUE"

@@ -1,4 +1,6 @@
 import math
+import sys
+import types
 
 import pytest
 import torch
@@ -6,6 +8,7 @@ import torch
 from skyrl.backends.skyrl_train.utils.torch_utils import (
     chunked_cross_entropy_from_log_probs,
     chunked_entropy_from_logits,
+    logprobs_from_logits,
 )
 
 
@@ -33,6 +36,42 @@ def test_chunked_cross_entropy_from_logprobs():
 
     assert torch.allclose(result_BS[0, 2], torch.tensor(expected_uniform_entropy), atol=1e-4)
     assert torch.allclose(result_BS[1, 0], torch.tensor(expected_uniform_entropy), atol=1e-4)
+
+
+def test_logprobs_from_logits_keeps_cpu_logits_off_the_triton_kernel(monkeypatch):
+    """CPU logits must not import or call the CUDA Triton kernel."""
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("the Triton logprob kernel requires CUDA logits")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "skyrl.backends.skyrl_train.utils.cross_entropy_triton",
+        types.SimpleNamespace(logprobs_from_logits=fail_if_called),
+    )
+    logits = torch.tensor([[[1.0, 2.0, 3.0]]])
+    labels = torch.tensor([[2]])
+
+    actual = logprobs_from_logits(logits, labels)
+
+    expected = torch.log_softmax(logits.double(), dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_logprobs_ignored_label_on_cpu():
+    logits = torch.tensor([[[float("nan"), float("nan")], [1.0, 1.0]]], requires_grad=True)
+    logprobs = logprobs_from_logits(logits, torch.tensor([[-100, 1]]))
+    logprobs.sum().backward()
+    torch.testing.assert_close(logprobs, torch.tensor([[0.0, -math.log(2)]], dtype=torch.float64))
+    torch.testing.assert_close(logits.grad, torch.tensor([[[0.0, 0.0], [-0.5, 0.5]]]))
+
+
+@pytest.mark.parametrize("label_shape", [(1, 2), (2, 1), (3,)])
+def test_logprobs_reject_mismatched_label_shape(label_shape):
+    logits = torch.zeros(1, 3, 8)
+    labels = torch.zeros(label_shape, dtype=torch.long)
+    with pytest.raises(ValueError, match="Expected labels of shape"):
+        logprobs_from_logits(logits, labels)
 
 
 def test_chunked_entropy_from_logits():

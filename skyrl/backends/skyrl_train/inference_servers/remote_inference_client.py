@@ -2,8 +2,8 @@
 RemoteInferenceClient - Serializable HTTP client for inference.
 
 This is a lightweight, fully serializable HTTP client that wraps the inference
-server HTTP API. It replaces the old InferenceEngineInterface for HTTP-based
-inference servers.
+server HTTP API. It is the concrete ``InferenceEngineInterface`` implementation
+used for HTTP-based inference servers.
 
 Architecture:
 -------------
@@ -16,7 +16,7 @@ This client is responsible for BOTH data plane and control plane operations:
 
 2. Control Plane (fan-out to all server_urls):
    - pause, resume, sleep, wake_up, reset_prefix_cache
-   - init_weight_transfer, update_weights_skyrl
+   - update_weights, fetch_weights, load/unload_lora_adapter, get_world_size
    - Fans out directly to all backend servers (bypassing router)
    - This allows using external routers that only handle data plane
 
@@ -28,7 +28,7 @@ Key features:
 - Two URL types:
   - proxy_url: Single URL for data plane operations (routed requests)
   - server_urls: List of backend URLs for control plane operations (fan-out)
-- Lazy world_size fetching from /get_server_info
+- Lazy world_size fetching from /get_world_size, cached after the first call
 - Keep-mode pause: in-flight requests are frozen by the vLLM scheduler and
   resume where they left off after /resume. No client-side retry needed.
 
@@ -39,22 +39,25 @@ Usage:
         data_parallel_size=1,
     )
 
-Comparison with existing code:
-- Replaces: InferenceEngineClient + RemoteInferenceEngine (for remote-only usage)
-- Key difference: Talks directly to router via HTTP, no Ray actor wrapping
-- The router handles session-aware routing; this client handles control plane fan-out
+Design notes:
+- Talks directly to the router via HTTP, no Ray actor wrapping.
+- The router handles session-aware routing; this client handles control plane fan-out.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
-    TYPE_CHECKING,
     Any,
+    AsyncIterator,
     Dict,
+    Iterable,
     List,
     Literal,
     Optional,
@@ -65,17 +68,32 @@ from typing import (
 )
 
 import aiohttp
+import orjson
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
-from skyrl.backends.skyrl_train.inference_engines.base import (
+from skyrl.backends.skyrl_train.inference_servers.base import (
     InferenceEngineInput,
+    InferenceEngineInterface,
     InferenceEngineOutput,
     MMPlaceholderRangeInfo,
     MultiModalFeatures,
 )
+from skyrl.backends.skyrl_train.inference_servers.generate_wire import (
+    PackedField,
+    decode_packed_routed_experts,
+    decode_packed_sample_support,
+    load_packed_body,
+)
+from skyrl.backends.skyrl_train.utils.routed_experts import RoutedExpertIndices
+from skyrl.backends.skyrl_train.utils.sample_support import CompactSampleSupport
+from skyrl.backends.utils import convert_vllm_prompt_logprobs
 from skyrl.env_vars import (
     SKYRL_GENERATE_CONCURRENCY_PER_ENGINE,
     SKYRL_HTTP_CONNECTION_LIMIT,
+    SKYRL_INFERENCE_CONTROL_PLANE_TIMEOUT_S,
 )
+from skyrl.train.utils import deadline
 
 _DATA_PLANE_RETRIES = 30
 
@@ -92,13 +110,86 @@ _TINKER_SAMPLE_TO_VLLM_PARAM_MAP = {
     "stop_tokens": "stop_token_ids",
 }
 
-if TYPE_CHECKING:
-    from skyrl.backends.skyrl_train.weight_sync.transfer_strategy import (
-        WeightSyncInitInfo,
-    )
-
-
 logger = logging.getLogger(__name__)
+
+
+class InferenceServerHTTPError(aiohttp.ClientResponseError):
+    """A picklable ``ClientResponseError`` for an HTTP error from an inference server.
+
+    aiohttp's own error holds ``CIMultiDictProxy`` request info and headers, which can't be pickled, so Ray
+    replaces it with a bare ``RayError``. This keeps only plain fields and rebuilds the rest on unpickle.
+    """
+
+    def __init__(
+        self,
+        method: str,
+        url: str,
+        status: int,
+        message: str,
+        headers: Optional[Iterable[Tuple[str, str]]] = None,
+    ) -> None:
+        request_info = aiohttp.RequestInfo(URL(url), method, CIMultiDictProxy(CIMultiDict()), URL(url))
+        super().__init__(request_info, (), status=status, message=message, headers=CIMultiDict(headers or ()))
+
+    @classmethod
+    def from_response(cls, resp: aiohttp.ClientResponse, message: str) -> "InferenceServerHTTPError":
+        return cls(resp.method, str(resp.url), resp.status, message, resp.headers.items())
+
+    def __reduce__(self):
+        # ClientResponseError forces args=(request_info, history), so the default reduce can't rebuild it.
+        args = (
+            self.request_info.method,
+            str(self.request_info.url),
+            self.status,
+            self.message,
+            list(self.headers.items()),
+        )
+        notes = getattr(self, "__notes__", None)
+        return type(self), args, {"__notes__": notes} if notes else None
+
+
+class InferenceServerTimeoutError(RuntimeError):
+    """A control-plane request exceeded ``SKYRL_INFERENCE_CONTROL_PLANE_TIMEOUT_S``.
+
+    Not a ``TimeoutError``, so ``except TimeoutError`` retry handlers don't swallow it.
+    """
+
+    def __init__(self, method: str, url: str, timeout_s: float) -> None:
+        # All fields go to args so the default BaseException pickling round-trips them.
+        super().__init__(method, url, timeout_s)
+        self.method = method
+        self.url = url
+        self.timeout_s = timeout_s
+
+    def __str__(self) -> str:
+        return (
+            f"{self.method} {self.url} did not complete within {self.timeout_s:g}s "
+            "(SKYRL_INFERENCE_CONTROL_PLANE_TIMEOUT_S)"
+        )
+
+
+@contextlib.asynccontextmanager
+async def _control_plane_request(
+    session: aiohttp.ClientSession, method: str, url: str, **kwargs: Any
+) -> AsyncIterator[aiohttp.ClientResponse]:
+    """``session.request`` bounded by ``SKYRL_INFERENCE_CONTROL_PLANE_TIMEOUT_S``."""
+    timeout_s = SKYRL_INFERENCE_CONTROL_PLANE_TIMEOUT_S
+    timeout = aiohttp.ClientTimeout(total=timeout_s if timeout_s > 0 else None)
+    try:
+        async with session.request(method, url, timeout=timeout, **kwargs) as resp:
+            yield resp
+    except asyncio.TimeoutError:
+        raise InferenceServerTimeoutError(method, url, timeout_s) from None
+
+
+async def _read_json_body(resp: aiohttp.ClientResponse) -> Any:
+    """Read JSON, preserving the HTTP error when an error response is not valid JSON."""
+    try:
+        return await resp.json()
+    except (aiohttp.ContentTypeError, json.JSONDecodeError):
+        if resp.status >= 400:
+            raise InferenceServerHTTPError.from_response(resp, await resp.text() or resp.reason) from None
+        raise
 
 
 def _extract_session_id_and_body(
@@ -162,10 +253,244 @@ class SampleResponse(TypedDict):
     topk_prompt_logprobs: Optional[List[Optional[List[Tuple[int, float]]]]]
 
 
+@dataclass(frozen=True)
+class RemoteGenerateResult:
+    """Raw token generation result returned by ``RemoteGenerateClient``."""
+
+    raw_response: Dict[str, Any]
+    response_ids: List[int]
+    response_logprobs: Optional[List[float]]
+    stop_reason: str
+    routed_experts: Optional[RoutedExpertIndices]
+    sample_support: Optional[CompactSampleSupport]
+
+
 @dataclass
-class RemoteInferenceClient:
+class RemoteGenerateClient:
+    """Reusable HTTP client for one raw-token generation request."""
+
+    proxy_url: str
+    # aiohttp.ClientSession is bound to the event loop that created it, so one session is kept per loop.
+    _sessions: Dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def _drop_closed_loop_sessions(self) -> None:
+        """Forget sessions whose event loop has been closed.
+
+        Such a session cannot be closed from any other loop; dropping the
+        reference lets garbage collection release its sockets.
+        """
+        for loop in list(self._sessions):
+            if loop.is_closed():
+                self._sessions.pop(loop, None)
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        """Get or create the aiohttp session bound to the running event loop.
+
+        Sessions are kept per loop so a call on one loop never replaces or
+        closes a session that another live loop (e.g. the Tinker engine's
+        continuous sampler thread) is still using.
+        """
+        self._drop_closed_loop_sessions()
+        current_loop = asyncio.get_running_loop()
+        session = self._sessions.get(current_loop)
+        if session is None or session.closed:
+            # keepalive_timeout must be shorter than the server's timeout_keep_alive
+            # (uvicorn default: 5s). Otherwise aiohttp reuses connections the server
+            # has already closed, causing ECONNRESET under high concurrency.
+            connector = aiohttp.TCPConnector(
+                limit=SKYRL_HTTP_CONNECTION_LIMIT,
+                keepalive_timeout=2,
+            )
+            session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=None))
+            self._sessions[current_loop] = session
+        return session
+
+    async def _post(
+        self,
+        url: str,
+        json: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
+        *,
+        packed_side_channels: bool = False,
+    ) -> Any:
+        """POST JSON with retries, optionally splicing packed arrays before parsing."""
+        session = await self._get_session()
+        # Encode once, with orjson: a long-context request is ~100k+ token ids, which stdlib json (aiohttp's
+        # json=) encodes ~6x slower (~7 ms vs ~1.2 ms at 155k tokens), all on the client's single event loop.
+        data = orjson.dumps(json, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
+        headers = {"Content-Type": "application/json", **(headers or {})}
+        last_exc: Optional[Exception] = None
+        for attempt in range(_DATA_PLANE_RETRIES):
+            try:
+                async with session.post(url, data=data, headers=headers) as resp:
+                    try:
+                        raw = await resp.read()
+                        body = load_packed_body(raw) if packed_side_channels else orjson.loads(raw)
+                    except orjson.JSONDecodeError as exc:
+                        if 400 <= resp.status < 500:
+                            text = await resp.text()
+                            raise InferenceServerHTTPError.from_response(resp, text or resp.reason) from exc
+                        last_exc = exc
+                        # The bare JSONDecodeError says only "line 1 column 1 (char 0)", which
+                        # gives no hint whether the body was empty, an HTML error page, or a
+                        # plain-text 5xx. Capture the status and a snippet so a failure here is
+                        # diagnosable from the log alone (e.g. a 502 from the router when the
+                        # engine behind it has died).
+                        try:
+                            text = await resp.text()
+                        except Exception:  # noqa: BLE001 - body may be unreadable
+                            text = "<unreadable>"
+                        logger.warning(
+                            f"non-JSON response from {url} on attempt "
+                            f"{attempt + 1}/{_DATA_PLANE_RETRIES}: status={resp.status} "
+                            f"len={len(text)} body={text[:500]!r}"
+                        )
+                        await asyncio.sleep(1)
+                        continue
+                    raise_for_status(resp, body)
+                    return body
+            except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
+                last_exc = exc
+                logger.debug(f"POST retry {attempt + 1}/{_DATA_PLANE_RETRIES} for {url=}: {exc}")
+                await asyncio.sleep(1)
+        if last_exc is None:
+            raise RuntimeError(f"POST failed without an exception for {url=}")
+        raise last_exc
+
+    async def generate(
+        self,
+        *,
+        prompt_token_ids: List[int],
+        sampling_params: Dict[str, Any],
+        session_id: Optional[Any],
+        model: str,
+        return_routed_experts: bool = False,
+        routed_experts_prompt_start: Optional[int] = None,
+        return_sample_support: bool = False,
+        return_sample_support_logprobs: bool = False,
+        candidate_top_k: Optional[int] = None,
+        mm_features: Optional[MultiModalFeatures] = None,
+        cache_salt: Optional[str] = None,
+    ) -> RemoteGenerateResult:
+        """Generate one raw-token completion with optional per-token replay metadata.
+
+        ``return_sample_support_logprobs`` also returns each support member's sampler logprob.
+        ``candidate_top_k`` captures the plain top ``candidate_top_k`` instead of the sampler's own support.
+        """
+        if return_sample_support_logprobs and not return_sample_support:
+            raise ValueError("return_sample_support_logprobs requires return_sample_support=True")
+        if candidate_top_k is not None and not return_sample_support:
+            raise ValueError("candidate_top_k requires return_sample_support=True")
+        if routed_experts_prompt_start is not None:
+            if not return_routed_experts:
+                raise ValueError("routed_experts_prompt_start requires return_routed_experts=True")
+            if (
+                isinstance(routed_experts_prompt_start, bool)
+                or not isinstance(routed_experts_prompt_start, int)
+                or not 0 <= routed_experts_prompt_start <= len(prompt_token_ids)
+            ):
+                raise ValueError("routed_experts_prompt_start must be an integer within the prompt")
+
+        packed_side_channels = return_routed_experts or return_sample_support
+        path = "/skyrl/v1/generate" if packed_side_channels else "/inference/v1/generate"
+        request_sampling_params = dict(sampling_params)
+        if routed_experts_prompt_start is not None:
+            request_sampling_params["routed_experts_prompt_start"] = routed_experts_prompt_start
+        payload: Dict[str, Any] = {
+            "sampling_params": request_sampling_params,
+            "model": model,
+            "token_ids": prompt_token_ids,
+        }
+        if return_sample_support:
+            payload["return_sample_support"] = True
+        if return_sample_support_logprobs:
+            payload["return_sample_support_logprobs"] = True
+        if candidate_top_k is not None:
+            payload["candidate_top_k"] = candidate_top_k
+        if mm_features:
+            payload["features"] = mm_features
+        # `cache_salt` is a top-level request field (forwarded to vLLM's TokensPrompt), not a sampling
+        # param.
+        if cache_salt is not None:
+            payload["cache_salt"] = cache_salt
+
+        headers = {"Content-Type": "application/json"}
+        if session_id:
+            headers["X-Session-ID"] = str(session_id)
+
+        response = await self._post(
+            f"{self.proxy_url}{path}",
+            json=payload,
+            headers=headers,
+            packed_side_channels=packed_side_channels,
+        )
+        choice = response["choices"][0]
+        token_ids = choice["token_ids"]
+        logprobs = choice.get("logprobs")
+        response_logprobs = None
+        if logprobs is not None:
+            logprobs_content = logprobs.get("content", [])
+            if logprobs_content:
+                response_logprobs = [logprob_info["logprob"] for logprob_info in logprobs_content]
+
+        routed_experts = None
+        if return_routed_experts:
+            packed_routed_experts = choice.get(PackedField.ROUTED_EXPERTS)
+            if not isinstance(packed_routed_experts, dict):
+                raise ValueError("/skyrl/v1/generate must return packed routed_experts")
+            routed_experts = decode_packed_routed_experts(packed_routed_experts)
+
+        sample_support = None
+        if return_sample_support:
+            packed_sample_support = choice.get(PackedField.ROLLOUT_SAMPLE_SUPPORT)
+            if not isinstance(packed_sample_support, dict):
+                raise ValueError("/skyrl/v1/generate must return packed rollout_sample_support")
+            packed_logprobs = None
+            if return_sample_support_logprobs:
+                packed_logprobs = choice.get(PackedField.ROLLOUT_SAMPLE_SUPPORT_LOGPROBS)
+                if not isinstance(packed_logprobs, dict):
+                    raise ValueError("/skyrl/v1/generate must return packed rollout_sample_support_logprobs")
+            sample_support = decode_packed_sample_support(packed_sample_support, packed_logprobs)
+
+        return RemoteGenerateResult(
+            raw_response=response,
+            response_ids=token_ids,
+            response_logprobs=response_logprobs,
+            stop_reason=choice["finish_reason"],
+            routed_experts=routed_experts,
+            sample_support=sample_support,
+        )
+
+    async def aclose(self) -> None:
+        """Close the session bound to the running event loop.
+
+        Sessions owned by other live loops are left untouched; they can only be
+        closed from their own loop.
+        """
+        self._drop_closed_loop_sessions()
+        session = self._sessions.pop(asyncio.get_running_loop(), None)
+        if session is not None and not session.closed:
+            try:
+                await session.close()
+            except Exception as e:
+                logger.warning(f"Encountered exception {e} while closing client session")
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_sessions"] = {}
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._sessions = {}
+
+
+@dataclass
+class RemoteInferenceClient(InferenceEngineInterface):
     """
-    Serializable HTTP client for inference. Replaces InferenceEngineInterface.
+    Serializable HTTP client for inference. The concrete InferenceEngineInterface.
 
     This class maintains two URL types:
     - proxy_url: Single URL for data plane operations (routed requests)
@@ -195,9 +520,10 @@ class RemoteInferenceClient:
     reports the full DP world size per server, so we divide by num_deployments."""
 
     model_name: str = "default"
-    """The base model identifier the inference server was started with.
+    """The model identifier accepted by the inference server for the base model.
 
-    Always the base model — never a LoRA adapter name. LoRA adapters are
+    This is usually the model path, but may be ``served_model_name`` when vLLM
+    is started with an alias. It is never a LoRA adapter name. LoRA adapters are
     addressed by the names callers register them under via
     ``load_lora_adapter(name, path)``, and per-call routing is done by
     passing that name as ``model`` on the data-plane methods.
@@ -209,6 +535,19 @@ class RemoteInferenceClient:
     enable_return_routed_experts: bool = False
     """Whether to return routed expert indices (R3 / rollout router replay)."""
 
+    enable_return_sample_support_set: bool = False
+    """Whether the engine may return the sampler's bounded top-k support per generated token.
+    Capture is per-request: callers opt a batch in with ``InferenceEngineInput.return_sample_support``."""
+
+    enable_return_sample_support_logprobs: bool = False
+    """Whether captured support also carries each member's sampler logprob (score centering).
+    Requires ``enable_return_sample_support_set``."""
+
+    candidate_top_k: Optional[int] = None
+    """Capture the policy's plain top ``candidate_top_k`` tokens per position instead of the sampler's own
+    support, for an untruncated sampler (``generator.inference_engine.candidate_top_k``). Requires
+    ``enable_return_sample_support_set``."""
+
     uses_lora_weight_sync: bool = False
     """True when the trainer syncs LoRA adapters (rather than full/merged weights). When True,
     `sleep()` is forced to level=1: level=2 discards the base model from VRAM with no CPU backup,
@@ -219,11 +558,27 @@ class RemoteInferenceClient:
     """Optional HF tokenizer for local tokenize/detokenize (avoids HTTP round-trips)."""
 
     # Private fields excluded from repr for cleaner output
-    _session: Optional[aiohttp.ClientSession] = field(default=None, repr=False)
+    _generate_client: Optional[RemoteGenerateClient] = field(default=None, repr=False)
+    # True from `sleep_with_frozen_requests` until `resume`. The inference engines then hold paused
+    # requests, and only `wake_for_weight_sync` and `resume_generation` can wake them.
+    _requests_frozen_asleep: bool = field(default=False, repr=False)
+    # Whether the last `sleep_with_frozen_requests` copied the KV cache to host memory.
+    _frozen_kv_offloaded: bool = field(default=True, repr=False)
     _world_size: Optional[Tuple[int, int]] = field(default=None, repr=False)
     _gen_sem: Optional[asyncio.Semaphore] = field(default=None, repr=False)
     _detok_sem: Optional[asyncio.Semaphore] = field(default=None, repr=False)
     _sem_loop: Optional[asyncio.AbstractEventLoop] = field(default=None, repr=False)
+    # Monotonic counter of weight syncs (see `increment_weight_version`); source of the prefix-cache salt.
+    _weight_version: int = field(default=0, repr=False)
+
+    @property
+    def weight_version(self) -> int:
+        """Number of weight syncs to the engines so far (0 before the first sync); the policy version."""
+        return self._weight_version
+
+    def increment_weight_version(self) -> None:
+        """Advance the weight version. Called once per completed weight sync to the engines."""
+        self._weight_version += 1
 
     def __post_init__(self):
         if self.data_parallel_size <= 0:
@@ -233,6 +588,10 @@ class RemoteInferenceClient:
             raise ValueError(
                 f"Expected number of servers to be divisible by data parallel size, got {self.server_urls} and {self.data_parallel_size}"
             )
+
+    def get_endpoint_url(self) -> str:
+        """Data-plane endpoint base URL (the router/proxy that load-balances requests)."""
+        return self.proxy_url
 
     # ---------------------------
     # Session Management
@@ -261,66 +620,16 @@ class RemoteInferenceClient:
             self._sem_loop = current_loop
         return self._gen_sem, self._detok_sem
 
+    def _get_generate_client(self) -> RemoteGenerateClient:
+        if self._generate_client is None:
+            self._generate_client = RemoteGenerateClient(proxy_url=self.proxy_url)
+        return self._generate_client
+
     async def _get_session(self) -> aiohttp.ClientSession:
-        """Get or create the aiohttp session."""
-        # Re-use the existing session object if it is not closed.
-        # Note that we also create a new session object if the event loop has changed, since
-        # aiohttp.ClientSession is tied to the event loop.
-        current_loop = asyncio.get_running_loop()
-        if self._session is not None and not self._session.closed and self._session.loop != current_loop:
-            # Event loop changed - the old session is unusable (bound to a dead loop).
-            self._session = None
-        if self._session is None or self._session.closed:
-            # keepalive_timeout must be shorter than the server's timeout_keep_alive
-            # (uvicorn default: 5s). Otherwise aiohttp reuses connections the server
-            # has already closed, causing ECONNRESET under high concurrency.
-            connector = aiohttp.TCPConnector(
-                limit=SKYRL_HTTP_CONNECTION_LIMIT,
-                keepalive_timeout=2,
-            )
-            self._session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=None))
-        return self._session
+        return await self._get_generate_client()._get_session()
 
     async def _post(self, url: str, json: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Any:
-        """POST with retry + backoff on transient connection errors.
-
-        Between generate bursts the pool's keep-alive connections go stale
-        (server closes them after ``timeout_keep_alive``).  An immediate
-        retry would grab another stale connection from the same pool, so we
-        sleep briefly to let the connector detect and purge dead sockets
-        before the next attempt.
-        """
-        session = await self._get_session()
-        last_exc: Optional[Exception] = None
-        for attempt in range(_DATA_PLANE_RETRIES):
-            try:
-                async with session.post(url, json=json, headers=headers) as resp:
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception as e:
-                        if 400 <= resp.status < 500:
-                            # Non-JSON client error (e.g. plain text 422 from vllm-router).
-                            # Raise immediately — client errors won't succeed on retry.
-                            text = await resp.text()
-                            raise aiohttp.ClientResponseError(
-                                resp.request_info,
-                                resp.history,
-                                status=resp.status,
-                                message=text or resp.reason,
-                                headers=resp.headers,
-                            )
-                        last_exc = e
-                        logger.debug(f"retry {attempt + 1}/{_DATA_PLANE_RETRIES} for {url=}: {e}")
-                        await asyncio.sleep(1)
-                        continue
-                    raise_for_status(resp, body)
-                    return body
-            except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as e:
-                last_exc = e
-                logger.debug(f"POST retry {attempt + 1}/{_DATA_PLANE_RETRIES} for {url=}: {e}")
-                await asyncio.sleep(1)
-                continue
-        raise last_exc  # type: ignore[misc]
+        return await self._get_generate_client()._post(url, json=json, headers=headers)
 
     # ---------------------------
     # Data Plane
@@ -384,6 +693,18 @@ class RemoteInferenceClient:
 
         session_ids = input_batch.get("session_ids")
         mm_features = input_batch.get("mm_features")
+        cache_salt = input_batch.get("cache_salt")
+        routed_experts_prompt_starts = input_batch.get("routed_experts_prompt_starts")
+        if routed_experts_prompt_starts is not None:
+            if not self.enable_return_routed_experts:
+                raise ValueError("routed_experts_prompt_starts requires enable_return_routed_experts=True")
+            if len(routed_experts_prompt_starts) != len(prompt_token_ids):
+                raise ValueError("routed_experts_prompt_starts must have one entry per prompt")
+        return_sample_support = self.enable_return_sample_support_set and input_batch.get(
+            "return_sample_support", False
+        )
+        return_sample_support_logprobs = return_sample_support and self.enable_return_sample_support_logprobs
+        candidate_top_k = self.candidate_top_k if return_sample_support else None
         get_logprobs = sampling_params.get("logprobs") is not None
 
         # Two semaphores decouple the generate and detokenize stages:
@@ -400,23 +721,27 @@ class RemoteInferenceClient:
         gen_sem, detok_sem = self._get_semaphores()
         batch_size = len(prompt_token_ids)
 
+        async def _generate_one(idx: int) -> Dict[str, Any]:
+            return await self._generate_single(
+                prompt_token_ids=prompt_token_ids[idx],
+                sampling_params=sampling_params,
+                session_id=session_ids[idx] if session_ids and idx < len(session_ids) else None,
+                mm_features=mm_features[idx] if mm_features and idx < len(mm_features) else None,
+                routed_experts_prompt_start=(
+                    routed_experts_prompt_starts[idx] if routed_experts_prompt_starts is not None else None
+                ),
+                return_sample_support=return_sample_support,
+                return_sample_support_logprobs=return_sample_support_logprobs,
+                candidate_top_k=candidate_top_k,
+                model=model,
+                cache_salt=cache_salt,
+            )
+
         async def _throttled_generate(idx: int) -> Dict[str, Any]:
             if gen_sem is None:
-                return await self._generate_single(
-                    prompt_token_ids=prompt_token_ids[idx],
-                    sampling_params=sampling_params,
-                    session_id=session_ids[idx] if session_ids and idx < len(session_ids) else None,
-                    mm_features=mm_features[idx] if mm_features and idx < len(mm_features) else None,
-                    model=model,
-                )
+                return await _generate_one(idx)
             async with gen_sem:
-                return await self._generate_single(
-                    prompt_token_ids=prompt_token_ids[idx],
-                    sampling_params=sampling_params,
-                    session_id=session_ids[idx] if session_ids and idx < len(session_ids) else None,
-                    mm_features=mm_features[idx] if mm_features and idx < len(mm_features) else None,
-                    model=model,
-                )
+                return await _generate_one(idx)
 
         async def _throttled_detokenize(token_ids: List[int]) -> str:
             if detok_sem is None:
@@ -427,15 +752,20 @@ class RemoteInferenceClient:
         raw_results = await asyncio.gather(*[_throttled_generate(idx) for idx in range(batch_size)])
         responses = await asyncio.gather(*[_throttled_detokenize(r["response_ids"]) for r in raw_results])
 
-        rollout_expert_indices = [r.get("routed_experts") for r in raw_results]
-        has_routed_experts = any(x is not None for x in rollout_expert_indices)
+        rollout_expert_indices = (
+            [result["routed_experts"] for result in raw_results] if self.enable_return_routed_experts else None
+        )
+        rollout_sample_support = (
+            [result[PackedField.ROLLOUT_SAMPLE_SUPPORT] for result in raw_results] if return_sample_support else None
+        )
 
         return InferenceEngineOutput(
             responses=responses,
             stop_reasons=[r["stop_reason"] for r in raw_results],
             response_ids=[r["response_ids"] for r in raw_results],
             response_logprobs=[r["response_logprobs"] for r in raw_results] if get_logprobs else None,
-            rollout_expert_indices=rollout_expert_indices if has_routed_experts else None,
+            rollout_expert_indices=rollout_expert_indices,
+            rollout_sample_support=rollout_sample_support,
         )
 
     async def _generate_single(
@@ -445,55 +775,31 @@ class RemoteInferenceClient:
         session_id: Optional[Any],
         model: str,
         mm_features: Optional[MultiModalFeatures] = None,
+        cache_salt: Optional[str] = None,
+        routed_experts_prompt_start: Optional[int] = None,
+        return_sample_support: bool = False,
+        return_sample_support_logprobs: bool = False,
+        candidate_top_k: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """
-        Generate completion for a single prompt.
-
-        With keep-mode pause, in-flight requests are frozen by the vLLM
-        scheduler and resume where they left off after /resume. No retry
-        logic is needed.
-
-        Returns:
-            Dict with keys: stop_reason, response_ids, response_logprobs
-        """
-        url = (
-            f"{self.proxy_url}/skyrl/v1/generate"
-            if self.enable_return_routed_experts
-            else f"{self.proxy_url}/inference/v1/generate"
+        result = await self._get_generate_client().generate(
+            prompt_token_ids=prompt_token_ids,
+            sampling_params=sampling_params,
+            session_id=session_id,
+            model=model,
+            return_routed_experts=self.enable_return_routed_experts,
+            routed_experts_prompt_start=routed_experts_prompt_start,
+            return_sample_support=return_sample_support,
+            return_sample_support_logprobs=return_sample_support_logprobs,
+            candidate_top_k=candidate_top_k,
+            mm_features=mm_features,
+            cache_salt=cache_salt,
         )
-
-        payload: dict[str, Any] = {
-            "sampling_params": sampling_params,
-            "model": model,
-            "token_ids": prompt_token_ids,
-        }
-        if mm_features:
-            payload["features"] = mm_features
-
-        headers = {"Content-Type": "application/json"}
-        if session_id:
-            headers["X-Session-ID"] = str(session_id)
-
-        response = await self._post(url, json=payload, headers=headers)
-
-        choice = response["choices"][0]
-        token_ids = choice["token_ids"]
-        stop_reason = choice["finish_reason"]
-
-        response_logprobs: Optional[List[float]] = None
-        logprobs = choice.get("logprobs")
-        if logprobs is not None:
-            logprobs_content = logprobs.get("content", [])
-            if logprobs_content:
-                response_logprobs = [logprob_info["logprob"] for logprob_info in logprobs_content]
-
-        routed_experts = choice.get("routed_experts")
-
         return {
-            "stop_reason": stop_reason,
-            "response_ids": token_ids,
-            "response_logprobs": response_logprobs,
-            "routed_experts": routed_experts,
+            "stop_reason": result.stop_reason,
+            "response_ids": result.response_ids,
+            "response_logprobs": result.response_logprobs,
+            "routed_experts": result.routed_experts,
+            PackedField.ROLLOUT_SAMPLE_SUPPORT.value: result.sample_support,
         }
 
     async def _render_for_sample(
@@ -660,28 +966,12 @@ class RemoteInferenceClient:
         result_prompt_logprobs: Optional[List[Optional[float]]] = None
         result_topk_prompt_logprobs: Optional[List[Optional[List[Tuple[int, float]]]]] = None
 
-        raw_prompt_logprobs = response.get("prompt_logprobs")
-        if raw_prompt_logprobs is not None and include_prompt_logprobs:
-            result_prompt_logprobs = [
-                (pos_dict.get(str(tid)) or {}).get("logprob") if pos_dict is not None else None
-                for tid, pos_dict in zip(token_ids, raw_prompt_logprobs)
-            ]
-            if topk_prompt_logprobs_k > 0:
-                # vLLM returns k or k+1 logprobs per position (the extra entry is the
-                # prompt token when it falls outside the top-k). Tinker always returns
-                # exactly top-k, so we sort and truncate below.
-                result_topk_prompt_logprobs = [
-                    (
-                        sorted(
-                            [(int(tid), entry["logprob"]) for tid, entry in pos_dict.items()],
-                            key=lambda x: x[1],
-                            reverse=True,
-                        )[:topk_prompt_logprobs_k]
-                        if pos_dict is not None
-                        else None
-                    )
-                    for _, pos_dict in zip(token_ids, raw_prompt_logprobs)
-                ]
+        if include_prompt_logprobs:
+            result_prompt_logprobs, result_topk_prompt_logprobs = convert_vllm_prompt_logprobs(
+                token_ids,
+                response.get("prompt_logprobs"),
+                topk=topk_prompt_logprobs_k,
+            )
 
         # Transform response choices → sequences
         sequences = []
@@ -707,6 +997,22 @@ class RemoteInferenceClient:
             "prompt_logprobs": result_prompt_logprobs,
             "topk_prompt_logprobs": result_topk_prompt_logprobs,
         }
+
+    async def score_tokens(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """POST a prefill-scoring request to ``/inference/v1/generate`` and return vLLM's response.
+
+        Same router, retries and generate cap as ``sample()``, but the caller owns the body, such as
+        ``sampling_params.prompt_logprob_token_ids``, which the Tinker-shaped ``sample()`` cannot carry.
+        The request is scored by the client's ``model_name`` (see ``_resolve_model``).
+        """
+        body = {**request, "model": self._resolve_model(None, "score_tokens")}
+        url = f"{self.proxy_url}/inference/v1/generate"
+        headers = {"Content-Type": "application/json"}
+        gen_sem, _ = self._get_semaphores()
+        if gen_sem is None:
+            return await self._post(url, json=body, headers=headers)
+        async with gen_sem:
+            return await self._post(url, json=body, headers=headers)
 
     async def chat_completion(
         self,
@@ -934,8 +1240,9 @@ class RemoteInferenceClient:
         """
         session = await self._get_session()
         url = f"{server_url}{endpoint}"
-        async with session.request(method, url, json=json, params=params) as resp:
-            body = await resp.json() if resp.content_length else None
+        async with _control_plane_request(session, method, url, json=json, params=params) as resp:
+            raw_body = await resp.read()
+            body = await _read_json_body(resp) if raw_body else None
             raise_for_status(resp, body)
             return server_url, {"status": resp.status, "body": body}
 
@@ -958,9 +1265,10 @@ class RemoteInferenceClient:
         Returns:
             Dict mapping server_url to response.
         """
-        results = await asyncio.gather(
-            *[self._call_server(url, endpoint, json, method, params) for url in self.server_urls]
-        )
+        with deadline.operation(endpoint):
+            results = await asyncio.gather(
+                *[self._call_server(url, endpoint, json, method, params) for url in self.server_urls]
+            )
         return {url: resp for url, resp in results}
 
     async def pause(self, mode: Union[PauseMode, str] = PauseMode.KEEP, clear_cache: bool = False) -> Dict[str, Any]:
@@ -991,14 +1299,16 @@ class RemoteInferenceClient:
 
     async def resume(self) -> Dict[str, Any]:
         """Resume generation on all backends."""
-        return await self._call_all_servers("/resume")
+        ret = await self._call_all_servers("/resume")
+        self._requests_frozen_asleep = False
+        return ret
 
     async def pause_generation(self, clear_cache: bool = False) -> Dict[str, Any]:
-        """Pause using keep mode - compatibility with InferenceEngineClient interface."""
+        """Pause using keep mode."""
         return await self.pause(mode=PauseMode.KEEP, clear_cache=clear_cache)
 
     async def resume_generation(self) -> Dict[str, Any]:
-        """Resume after pause - compatibility with InferenceEngineClient interface."""
+        """Resume after pause."""
         return await self.resume()
 
     async def sleep(self, level: int = 2, tags: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -1022,7 +1332,13 @@ class RemoteInferenceClient:
                 level,
             )
             level = 1
-        params: Dict[str, Any] = {"level": str(level)}
+        # vLLM's /sleep pauses the scheduler (default mode "abort") and, at level >= 1, resets
+        # the prefix cache including running requests. vLLM 0.31 rejected that reset with
+        # routed-experts capture (`enable_return_routed_experts`) unless paused in "keep" mode;
+        # vllm#59060 (in 0.32) lifted that. Abort in-flight requests explicitly first, then sleep
+        # in "keep" mode: the same end state for every engine config.
+        await self.pause(mode=PauseMode.ABORT, clear_cache=False)
+        params: Dict[str, Any] = {"level": str(level), "mode": PauseMode.KEEP.value}
         if tags:
             params["tags"] = tags
         return await self._call_all_servers("/sleep", params=params)
@@ -1038,6 +1354,84 @@ class RemoteInferenceClient:
         params = {"tags": tags} if tags else {}
         return await self._call_all_servers("/wake_up", params=params)
 
+    async def sleep_for_weight_sync(self, offload_kv: bool = True, offload_weights: bool = False) -> Dict[str, Any]:
+        """Free GPU memory for weight sync while keeping in-flight requests frozen.
+
+        Sleeps the allocator via ``/collective_rpc`` without touching the scheduler
+        (unlike :meth:`sleep`, which preempts running requests and clears the prefix
+        cache). ``offload_kv`` offloads the KV cache to CPU so frozen requests resume
+        from it; set False to discard it (e.g. when the sync will reset it anyway).
+        Pair with :meth:`wake_for_weight_sync`; the caller must KEEP-pause before and
+        ``resume`` after.
+
+        The sleep discards the weights by default, because a full-weight sync sends every
+        parameter again. ``offload_weights=True`` copies them to host memory instead, and
+        the wake restores them. Set it when the sync sends LoRA adapters only.
+        """
+        return await self._call_all_servers(
+            "/collective_rpc",
+            {
+                "method": "skyrl_sleep_for_weight_sync",
+                "kwargs": {"offload_kv": offload_kv, "offload_weights": offload_weights},
+            },
+        )
+
+    @property
+    def requests_frozen_asleep(self) -> bool:
+        """Whether the inference engines sleep with paused requests (see :meth:`sleep_with_frozen_requests`)."""
+        return self._requests_frozen_asleep
+
+    @property
+    def frozen_kv_offloaded(self) -> bool:
+        """Whether the last :meth:`sleep_with_frozen_requests` copied the KV cache to host memory.
+
+        When it is false, the inference engines discarded the KV cache. The weight sync must then
+        reset the prefix cache before the resume."""
+        return self._frozen_kv_offloaded
+
+    async def sleep_with_frozen_requests(self, offload_kv: bool = True) -> None:
+        """Pause the in-flight requests in the inference engines, then free the GPU memory.
+
+        Unlike :meth:`sleep`, this method aborts no request. The inference engine keeps each request
+        paused. ``offload_kv=True`` copies the key-value (KV) cache to host memory, so the requests
+        continue from it. ``offload_kv=False`` discards the KV cache. The weight sync must then reset
+        the prefix cache with ``reset_running_requests=True``, so that the inference engine prefills
+        the paused requests again. ``WorkerDispatch.save_weights_for_sampler`` rejects a weight sync
+        that does not (see :attr:`frozen_kv_offloaded`).
+        When the trainer syncs LoRA adapters only (``uses_lora_weight_sync``), the sleep also copies
+        the weights to host memory, because the sync does not send the base model again.
+
+        To wake, call ``wake_for_weight_sync(["weights"])``, send the weights,
+        call ``wake_for_weight_sync(["kv_cache"])``, then :meth:`resume_generation`.
+        ``WorkerDispatch.save_weights_for_sampler`` runs this sequence while
+        :attr:`requests_frozen_asleep` is true.
+        """
+        pause_start = time.perf_counter()
+        await self.pause_generation()
+        pause_seconds = time.perf_counter() - pause_start
+        sleep_start = time.perf_counter()
+        # A LoRA adapter sync does not send the base model again, so the sleep must keep it.
+        offload_weights = self.uses_lora_weight_sync
+        await self.sleep_for_weight_sync(offload_kv=offload_kv, offload_weights=offload_weights)
+        self._requests_frozen_asleep = True
+        self._frozen_kv_offloaded = offload_kv
+        logger.info(
+            f"Engines asleep with frozen requests: pause(keep) took {pause_seconds:.2f} s, "
+            f"allocator sleep (offload_kv={offload_kv}, offload_weights={offload_weights}) "
+            f"took {time.perf_counter() - sleep_start:.2f} s."
+        )
+
+    async def wake_for_weight_sync(self, tags: List[str]) -> Dict[str, Any]:
+        """Restore allocator pools by tag (see :meth:`sleep_for_weight_sync`).
+
+        Wake ``["weights"]`` before the broadcast and ``["kv_cache"]`` after. Does
+        not resume generation -- call :meth:`resume_generation` once KV is back.
+        """
+        return await self._call_all_servers(
+            "/collective_rpc",
+            {"method": "skyrl_wake_for_weight_sync", "kwargs": {"tags": tags}},
+        )
+
     async def reset_prefix_cache(
         self,
         reset_running_requests: bool = False,
@@ -1050,41 +1444,41 @@ class RemoteInferenceClient:
 
         Returns:
             Dict mapping server_url to response.
+
+        Raises:
+            RuntimeError: A server did not confirm the reset.
         """
-        return await self._call_all_servers("/reset_prefix_cache", {"reset_running_requests": reset_running_requests})
+        # Settle every reset before raising so none remain in flight on return.
+        with deadline.operation("/reset_prefix_cache"):
+            results = await asyncio.gather(
+                *[
+                    self._call_server(
+                        url,
+                        "/reset_prefix_cache",
+                        params={"reset_running_requests": str(reset_running_requests).lower()},
+                    )
+                    for url in self.server_urls
+                ],
+                return_exceptions=True,
+            )
+        responses = {}
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            url, response = result
+            responses[url] = response
+        failed_servers = [
+            url
+            for url, response in responses.items()
+            if not isinstance(response["body"], dict) or response["body"].get("success") is not True
+        ]
+        if failed_servers:
+            raise RuntimeError(f"Prefix cache reset failed on {failed_servers}")
+        return responses
 
     # ---------------------------
     # Weight Sync (control plane - fan-out)
     # ---------------------------
-
-    async def init_weight_update_communicator(
-        self,
-        init_info: "WeightSyncInitInfo",
-    ) -> Dict[str, Any]:
-        """
-        Initialize weight sync via vLLM native /init_weight_transfer_engine.
-
-        Fetches per-server world sizes, expands init_info into per-server
-        payloads (with correct NCCL rank offsets), and fans out to all servers.
-
-        Args:
-            init_info: A WeightSyncInitInfo (e.g. BroadcastInitInfo) that supports
-                for_servers() and to_api_payload().
-
-        Returns:
-            Dict mapping server_url to response.
-        """
-        _, world_size_per_server = await self.get_world_size()
-        num_servers = len(self.server_urls)
-        server_infos = init_info.for_servers(world_size_per_server, num_servers, dp_size=self.data_parallel_size)
-        payloads = [{"init_info": x.to_api_payload()} for x in server_infos]
-        results = await asyncio.gather(
-            *[
-                self._call_server(url, "/init_weight_transfer_engine", payload)
-                for url, payload in zip(self.server_urls, payloads)
-            ]
-        )
-        return {url: resp for url, resp in results}
 
     async def update_named_weights(
         self,
@@ -1106,111 +1500,50 @@ class RemoteInferenceClient:
             {"update_info": update_info},
         )
 
-    # TODO: Once https://github.com/vllm-project/vllm/pull/39212 lands, switch
-    # these three methods from /collective_rpc to the native vLLM endpoints
-    # (/start_weight_update, /update_weights, /finish_weight_update) and remove
-    # the NewInferenceWorkerWrap worker extension.
-
-    async def start_weight_update(
+    async def fetch_weights(
         self,
-        is_checkpoint_format: bool = True,
+        target_version: int,
+        sync_dir: Optional[str] = None,
+        uri: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Start a new chunked weight update via /collective_rpc.
+        Fetch/apply a published checkpoint delta on every inference worker before
+        pausing generation for reload.
+        """
+        kwargs: Dict[str, Any] = {"target_version": target_version}
+        if sync_dir is not None:
+            kwargs["sync_dir"] = sync_dir
+        if uri is not None:
+            kwargs["uri"] = uri
+        return await self._call_all_servers("/fetch_weights", kwargs)
 
-        Calls the NewInferenceWorkerWrap.skyrl_start_weight_update method on all
-        workers. For checkpoint-format weights this initializes layerwise
-        reload. Must be called before any update_weights_ipc calls.
+    # The weight-sync lifecycle (/start_weight_update, /update_weights,
+    # /finish_weight_update) is driven by the trainer-side engines through the
+    # blocking SkyrlWeightSyncClient (weight_sync/control_plane.py), which they
+    # need because the protocol is synchronous and they run off the event loop.
+    # What is left here is what the driver drives: pause/resume, prefix-cache
+    # reset, /fetch_weights, LoRA, and /get_world_size at init.
 
-        Args:
-            is_checkpoint_format: True if weights are in checkpoint format
-                (need layerwise processing), False for kernel format.
+    async def set_lora_receive_target(self, receive_target: Dict[str, Any]) -> Dict[str, Any]:
+        """Arm every inference worker's receive engine for one LoRA adapter round.
 
-        Returns:
-            Dict mapping server_url to response.
+        ``lora.sync_mode=memory`` ships a PEFT adapter down the ordinary weight
+        transport, whose per-round payload carries only names, dtypes and shapes.
+        The adapter's name, config and alias map travel here instead, over
+        ``/collective_rpc``, and must land before the trainer calls
+        ``send_weights()`` (see ``weight_sync/lora_target.py``).
         """
         return await self._call_all_servers(
             "/collective_rpc",
-            {
-                "method": "skyrl_start_weight_update",
-                "kwargs": {"is_checkpoint_format": is_checkpoint_format},
-            },
-        )
-
-    async def update_weights_ipc(
-        self,
-        update_info: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """
-        Send a single weight chunk via /collective_rpc.
-
-        Calls NewInferenceWorkerWrap.update_weights_ipc on all workers.
-        Can be called multiple times between skyrl_start_weight_update and
-        skyrl_finish_weight_update.
-
-        Args:
-            update_info: Dict with backend-specific update info (names,
-                dtype_names, shapes, ipc_handles_pickled or packed flag).
-
-        Returns:
-            Dict mapping server_url to response.
-        """
-        return await self._call_all_servers(
-            "/collective_rpc",
-            {
-                "method": "update_weights_ipc",
-                "kwargs": {"update_info": update_info},
-            },
-        )
-
-    async def update_weights_nccl(
-        self,
-        update_info: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """
-        Send batched weight update via /collective_rpc to the broadcast receiver.
-
-        Calls NewInferenceWorkerWrap.update_weights_nccl on all workers,
-        which routes weight_transfer_engine.receive_weights through the
-        set_current_vllm_config wrap. Used by the broadcast (NCCL) sender as
-        a temporary substitute for vLLM's native /update_weights endpoint
-        until the upstream patch (vllm-project/vllm weight-sync-fix) lands.
-
-        Args:
-            update_info: Dict with backend-specific update info (names,
-                dtype_names, shapes, packed flag, etc.) — same shape vLLM's
-                native /update_weights expects.
-
-        Returns:
-            Dict mapping server_url to response.
-        """
-        return await self._call_all_servers(
-            "/collective_rpc",
-            {
-                "method": "update_weights_nccl",
-                "kwargs": {"update_info": update_info},
-            },
-        )
-
-    async def finish_weight_update(self) -> Dict[str, Any]:
-        """
-        Finish the current chunked weight update via /collective_rpc.
-
-        Calls NewInferenceWorkerWrap.skyrl_finish_weight_update on all workers.
-        For checkpoint-format weights, runs layerwise postprocessing.
-
-        Returns:
-            Dict mapping server_url to response.
-        """
-        return await self._call_all_servers(
-            "/collective_rpc",
-            {"method": "skyrl_finish_weight_update"},
+            {"method": "skyrl_set_lora_receive_target", "kwargs": {"receive_target": receive_target}},
         )
 
     async def load_lora_adapter(
         self,
         lora_name: str,
-        lora_path: str,
+        lora_path: Optional[str] = None,
+        *,
+        in_memory: bool = False,
     ) -> Dict[str, Any]:
         """
         Load (or reload) a LoRA adapter on all backend servers via the SkyRL
@@ -1234,24 +1567,34 @@ class RemoteInferenceClient:
         Args:
             lora_name: Name to register the adapter under on each server.
             lora_path: Path to the LoRA adapter on disk (must be accessible from servers).
+            in_memory: Build the adapter from tensors already staged in every
+                worker by a weight update armed with a LoRA receive target
+                (``lora.sync_mode=memory``); no path is read. Mutually exclusive
+                with ``lora_path``.
 
         Returns:
             Dict mapping server_url to response.
         """
+        if in_memory == (lora_path is not None):
+            raise ValueError("load_lora_adapter takes exactly one of lora_path or in_memory=True")
         session = await self._get_session()
 
         async def _load_on_server(server_url: str):
             url = f"{server_url}/skyrl/v1/load_lora_adapter"
-            payload = {"lora_name": lora_name, "lora_path": lora_path}
-            async with session.post(url, json=payload) as resp:
+            payload = (
+                {"lora_name": lora_name, "in_memory": True}
+                if in_memory
+                else {"lora_name": lora_name, "lora_path": lora_path}
+            )
+            async with _control_plane_request(session, "POST", url, json=payload) as resp:
                 if resp.status >= 400:
-                    body = await resp.json()
+                    body = await _read_json_body(resp)
                     raise_for_status(resp, body)
                 return server_url, {"status": resp.status, "body": await resp.text()}
 
         results = await asyncio.gather(*[_load_on_server(url) for url in self.server_urls])
 
-        logger.info(f"Loaded LoRA adapter '{lora_name}' from {lora_path}")
+        logger.info(f"Loaded LoRA adapter '{lora_name}' from {'staged GPU tensors' if in_memory else lora_path}")
 
         return {url: resp for url, resp in results}
 
@@ -1277,13 +1620,24 @@ class RemoteInferenceClient:
 
         async def _unload_on_server(server_url: str):
             url = f"{server_url}/v1/unload_lora_adapter"
-            async with session.post(url, json=payload) as resp:
+            async with _control_plane_request(session, "POST", url, json=payload) as resp:
                 if resp.status >= 400:
-                    body = await resp.json()
+                    body = await _read_json_body(resp)
                     raise_for_status(resp, body)
                 return server_url, {"status": resp.status, "body": await resp.text()}
 
         results = await asyncio.gather(*[_unload_on_server(url) for url in self.server_urls])
+
+        # An adapter published with lora.sync_mode=memory also holds staged GPU
+        # tensors in every worker (kept after the load so vLLM can rebuild it
+        # after an LRU eviction). Best-effort, like the unload itself.
+        try:
+            await self._call_all_servers(
+                "/collective_rpc",
+                {"method": "skyrl_discard_in_memory_lora", "kwargs": {"lora_name": lora_name}},
+            )
+        except Exception as e:
+            logger.debug(f"Could not discard staged in-memory LoRA tensors for '{lora_name}': {e}")
 
         logger.info(f"Unloaded LoRA adapter '{lora_name}'")
 
@@ -1341,11 +1695,18 @@ class RemoteInferenceClient:
     # Lifecycle
     # ---------------------------
 
+    async def close_http_session(self) -> None:
+        """Close the HTTP session bound to the running event loop, and nothing else.
+
+        The servers keep running and the client stays usable: its next request opens a new session. For callers
+        that must not stop anything, such as a frozen teacher closing a short-lived loop's session before training.
+        """
+        if self._generate_client is not None:
+            await self._generate_client.aclose()
+
     async def teardown(self) -> None:
         """Close HTTP session."""
-        if self._session and not self._session.closed:
-            await self._session.close()
-            self._session = None
+        await self.close_http_session()
 
     async def __aenter__(self) -> "RemoteInferenceClient":
         """Async context manager entry."""
@@ -1362,7 +1723,7 @@ class RemoteInferenceClient:
     def __getstate__(self) -> dict:
         """Exclude non-serializable fields from pickle."""
         state = self.__dict__.copy()
-        state["_session"] = None
+        state["_generate_client"] = None
         state["_gen_sem"] = None
         state["_detok_sem"] = None
         state["_sem_loop"] = None
@@ -1371,36 +1732,26 @@ class RemoteInferenceClient:
     def __setstate__(self, state: dict) -> None:
         """Restore state after unpickling."""
         self.__dict__.update(state)
-        self._session = None
         self._gen_sem = None
         self._detok_sem = None
         self._sem_loop = None
 
-    async def aclose(self):
-        if self._session is not None:
-            try:
-                await self._session.close()
-            except Exception as e:
-                logger.warning(f"Encountered exception {e} while closing client session")
-                pass
-            self._session = None
+    async def aclose(self) -> None:
+        await self.teardown()
+
+    async def is_sleeping(self):
+        ret = await self._call_all_servers("/is_sleeping", method="GET")
+        return all(response["body"]["is_sleeping"] for response in ret.values())
 
 
 def raise_for_status(resp: aiohttp.ClientResponse, body: Optional[Any] = None) -> None:
     """Modified version of resp.raise_for_status() that reads the body for the error message.
 
-    Raises aiohttp.ClientResponseError with the error message from the body if there is an error
+    Raises InferenceServerHTTPError (a picklable aiohttp.ClientResponseError) with the error message from the body if there is an error
 
     The standard `raise_for_status()` only uses the HTTP reason phrase (e.g. "Bad Request"), which is often unhelpful. APIs typically put more descriptive error details in the response body. This function bridges that gap by surfacing the body's error message in the exception.
     """
-    if resp.status >= 400 and body is not None:
-        error_detail = body.get("error", {})
+    if resp.status >= 400:
+        error_detail = body.get("error", {}) if isinstance(body, dict) else {}
         detail_msg = error_detail.get("message", resp.reason) if isinstance(error_detail, dict) else resp.reason
-        raise aiohttp.ClientResponseError(
-            resp.request_info,
-            resp.history,
-            status=resp.status,
-            message=detail_msg,
-            headers=resp.headers,
-        )
-    resp.raise_for_status()
+        raise InferenceServerHTTPError.from_response(resp, detail_msg)
