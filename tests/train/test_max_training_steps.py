@@ -276,3 +276,72 @@ class TestConfigRoundTrips:
         cfg = SFTConfig.from_cli_overrides(["max_training_steps=5", "num_steps=100"])
         assert cfg.max_training_steps == 5
         assert cfg.num_steps == 100
+
+
+# ---------------------------------------------------------------------------
+# One-step-off async example trainer (examples/train/async)
+# ---------------------------------------------------------------------------
+
+
+@requires_transformers
+@pytest.mark.asyncio
+async def test_example_async_trainer_stops_at_max_training_steps():
+    """The one-step-off trainer stops after max_training_steps, mid-epoch and before later epochs, and cancels its
+    generation task, as the synchronous and fully-async trainers do."""
+    import asyncio
+    from importlib import import_module
+    from unittest.mock import AsyncMock
+
+    from skyrl.train.utils.trainer_utils import ResumeMode
+
+    trainer_cls = import_module("examples.train.async.async_trainer").AsyncRayPPOTrainer
+    trainer = trainer_cls.__new__(trainer_cls)
+    trainer.colocate_all = False
+    trainer.resume_mode = ResumeMode.NONE
+    trainer.cfg = SimpleNamespace(
+        trainer=SimpleNamespace(
+            step_timeout_s=None,
+            weight_sync_timeout_s=None,
+            eval_interval=0,
+            epochs=3,
+            max_training_steps=3,
+            ckpt_interval=0,
+            hf_save_interval=0,
+            update_ref_every_epoch=False,
+        )
+    )
+    trainer.dispatch = SimpleNamespace(save_weights_for_sampler=AsyncMock())
+    trainer.init_weight_sync_state = lambda: None
+    trainer.total_training_steps = 3
+    trainer.train_dataloader = [None] * 10
+    trainer.all_timings = {}
+    trainer.all_metrics = {}
+    trainer._profiler_start = trainer._profiler_stop = trainer._profiler_step = lambda: None
+    logged_steps = []
+    trainer.tracker = SimpleNamespace(
+        log=lambda metrics, step: logged_steps.append(step) if "trainer/global_step" in metrics else None,
+        finish=lambda: None,
+    )
+    trained = []
+
+    async def run_training(buffer, failure):
+        trained.append(trainer.global_step)
+        return {}
+
+    generator_cancelled = asyncio.Event()
+
+    async def generator(buffer, failure):
+        try:
+            while True:  # acknowledge every weight-sync request at once
+                trainer.generation_ack.set()
+                await asyncio.sleep(0.001)
+        except asyncio.CancelledError:
+            generator_cancelled.set()
+            raise
+
+    trainer._run_training = run_training
+    trainer._run_generate_loop = generator
+    await asyncio.wait_for(trainer.train(), timeout=10)
+    assert trained == [1, 2, 3]
+    assert logged_steps == [1, 2, 3]
+    assert generator_cancelled.is_set()
