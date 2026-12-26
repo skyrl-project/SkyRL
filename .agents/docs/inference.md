@@ -33,6 +33,10 @@ Prefill-Decode disaggregation:
   NIXL push connector or `MooncakeStoreConnector`. A `MultiConnector` supports sleep mode only if every child does,
   so Mooncake + MooncakeStore can never run colocated. Such a PD setup must run non-colocated without KV offload;
   otherwise the engine fails at start with `... does not support sleep mode.`
+- **Prefix-cache reset.** Fully-async training with `trainer.fully_async.clear_kv_cache_on_weight_sync=true` and
+  `enable_prefix_caching=true` is rejected with PD (enforced in `validate_inference_engine_cfg`). Its reset runs
+  while generation is paused mid-flight, and vLLM 0.33 raises `RuntimeError: Failed to reset KV cache ...` when a
+  decode engine still has a KV load from a prefill engine pending.
 - **Role-specific engine kwargs**: `prefill_init_kwargs` and `decode_init_kwargs` are per-role pass-through vLLM engine
   kwargs (e.g. a different `all2all_backend`, or per-role `kv_role`) applied on top of the base args by
   `get_pd_cli_args`. They are **mutually exclusive** with `engine_init_kwargs` and require `enable_pd=true`; when used,

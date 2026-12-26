@@ -103,7 +103,8 @@ For fully async specifically, the following are the main knobs to tune:
   sync. Defaults to `false` for fully async training, which reuses KV cache from stale policies during generation —
   avoiding recomputation at the cost of using slightly stale KV cache. Set to `true` to match synchronous RL behavior.
   Note that prefix-cache blocks are still isolated per policy version by `generator.use_cache_salt` (on by default), so
-  cache is reused within a weight version and not shared across versions.
+  cache is reused within a weight version and not shared across versions. `true` is not supported with prefill-decode
+  disaggregation (`generator.inference_engine.enable_pd=true`) while prefix caching is on.
 
 On GPU placement: first disable colocation of training and generation (to keep them on the same GPUs instead, see [V. Colocated partial rollout](#v-colocated-partial-rollout)), then configure how many GPUs to dedicate to training and generation respectively. The following snippet dedicates 4 GPUs to each.
 
