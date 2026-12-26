@@ -3,6 +3,7 @@ server in token mode, which calls a mock SkyRL router."""
 
 import asyncio
 import re
+import resource
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -475,12 +476,13 @@ async def test_a_timeout_before_the_first_model_call_is_still_a_timeout(skycap, 
 
 
 @pytest.mark.asyncio
-async def test_an_agent_that_exits_on_skycaps_context_length_error_is_a_context_length_trial(
-    skycap, trials, generator
+@pytest.mark.parametrize("script", ["overflow", "overflow_in_process"], ids=["installed-agent", "in-process-agent"])
+async def test_an_agent_that_stops_on_skycaps_context_length_error_is_a_context_length_trial(
+    skycap, trials, generator, script
 ) -> None:
-    out = await generator(apply_overlong_filtering=True).generate(batch("overflow", "linear"), disable_tqdm=True)
+    out = await generator(apply_overlong_filtering=True).generate(batch(script, "linear"), disable_tqdm=True)
 
-    overflow = out["trajectory_ids"].index(TrajectoryID("overflow", 0))
+    overflow = out["trajectory_ids"].index(TrajectoryID(script, 0))
     # Not the verifier's reward: the agent stopped, it didn't finish.
     assert out["rewards"][overflow] == 0.0 and out["stop_reasons"][overflow] == "context_length"
     assert not any(out["loss_masks"][overflow])
@@ -701,9 +703,7 @@ def test_the_generator_refuses_configs_it_cannot_serve() -> None:
     with pytest.raises(ValueError, match="merge_stepwise_output"):
         HarborSkycapGenerator(generator_cfg(merge_stepwise_output=True), {}, ["http://x"])
     with pytest.raises(ValueError, match="served_model_name"):
-        HarborSkycapGenerator(
-            generator_cfg(inference_engine=SimpleNamespace(served_model_name="a/b")), {}, ["http://x"]
-        )
+        HarborSkycapGenerator(generator_cfg(inference_engine=SimpleNamespace(served_model_name=None)), {}, ["http://x"])
     with pytest.raises(ValueError, match="pkg.module:function"):
         HarborSkycapGenerator(generator_cfg(), {}, ["http://x"], train_paths="longest")
     with pytest.raises(ModuleNotFoundError):
@@ -745,6 +745,21 @@ def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch
     assert [settings["chat_template_kwargs"] for settings in started] == [None, {"reasoning_effort": 0.9}]
 
 
+@pytest.mark.parametrize(
+    "soft, hard, raised_to",
+    [(1024, 524288, 524288), (524288, 524288, None), (1024, resource.RLIM_INFINITY, 1 << 20)],
+    ids=["below-hard", "at-hard", "unlimited-hard"],
+)
+def test_the_driver_raises_its_open_file_limit_for_the_trials(monkeypatch, soft, hard, raised_to) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+
+    calls = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (soft, hard))
+    monkeypatch.setattr(resource, "setrlimit", lambda _, limits: calls.append(limits))
+    main_harbor_skycap._raise_open_file_limit()
+    assert calls == ([] if raised_to is None else [(raised_to, hard)])
+
+
 @pytest.mark.parametrize("fully_async", [False, True], ids=["sync", "fully async"])
 def test_the_flag_picks_the_trainer_and_both_keep_skycaps_wiring(monkeypatch, fully_async) -> None:
     from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
@@ -784,6 +799,9 @@ def test_the_flag_picks_the_trainer_and_both_keep_skycaps_wiring(monkeypatch, fu
     # Under async the first-batch check covers a training batch's trajectories, however many calls they arrive in;
     # the synchronous trainer's first call is its first batch, trimmed or not.
     assert generator.first_batch_size == (8 * 32 if fully_async else None)
+    # Early backward too calls the generator once per prompt.
+    cfg.trainer.early_backward_min_prompts = 1
+    assert exp.get_generator(cfg, None, engines).first_batch_size == 8 * 32
 
 
 def test_fully_async_refuses_images_a_failed_group_cannot_carry(monkeypatch) -> None:

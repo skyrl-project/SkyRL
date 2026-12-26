@@ -325,25 +325,25 @@ class TokensBackend:
             features=features,
         )
         try:
-            async with self.session.post(
+            engine_status, raw = await self.engine.send(
+                self.session,
                 f"{self.engine_url}{self.engine.generate_path}",
-                data=orjson.dumps(body),
+                body=body,
                 headers={
                     **self._headers(),
                     "Content-Type": "application/json",
                     "X-Session-ID": trajectory.id,
                 },
-            ) as up:
-                raw = await up.read()
-                if up.status != 200:
-                    self._fail(trajectory, up.status, raw.decode(errors="replace")[:2000])
-                    return dialect.error(
-                        chat,
-                        f"engine returned HTTP {up.status}",
-                        502 if up.status < 500 else up.status,
-                        kind="api_error",
-                    )
-                output = self.engine.parse(orjson.loads(raw), routes_from=routes_from)
+            )
+            if engine_status != 200:
+                self._fail(trajectory, engine_status, raw.decode(errors="replace")[:2000])
+                return dialect.error(
+                    chat,
+                    f"engine returned HTTP {engine_status}",
+                    502 if engine_status < 500 else engine_status,
+                    kind="api_error",
+                )
+            output = self.engine.parse(orjson.loads(raw), routes_from=routes_from)
         except (aiohttp.ClientError, EngineError, orjson.JSONDecodeError) as error:
             self._fail(trajectory, None, f"engine: {error}")
             return dialect.error(chat, f"engine: {error}", 502, kind="api_error")

@@ -18,6 +18,7 @@ training").
 
 import asyncio
 import os
+import resource
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -27,6 +28,7 @@ from loguru import logger
 from skycap.exposure import load_exposure
 from skycap.paths import BUILTIN_RULES, load_rule
 
+from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import validate_cfg
@@ -39,7 +41,7 @@ from ...harbor.entrypoints.main_harbor import (
 )
 from skyrl.integration.harbor_skycap.harbor_generator import HarborSkycapGenerator
 from skyrl.integration.harbor_skycap.record_index import RecordLog, SkycapRecordIndex
-from skyrl.integration.harbor_skycap.servers import SkycapServers, exposure_for, start_servers
+from skyrl.integration.harbor_skycap.servers import ExternalCompletions, SkycapServers, exposure_for, start_servers
 
 
 @dataclass
@@ -96,6 +98,10 @@ class SkycapConfig:
     """The per-step index of the records in W&B."""
     ttl: float = 3600.0
     """Seconds an open trajectory may be idle before skycap writes it as abandoned and releases it."""
+    tokenizer: Optional[str] = None
+    """The model whose tokenizer and prompt format skycap renders with. Defaults to ``trainer.policy.model.path``. Set
+    the Hugging Face model id when that is a local directory and the ``renderers`` library knows the model by id only
+    (Qwen4, whose tokenizer is remote code that the library pins)."""
     renderer_pool_size: int = 8
     """Renderers (tokenizer copies) each server renders prompts with in parallel."""
     use_raw_content: bool = True
@@ -143,13 +149,22 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
     sampling = cfg.generator.sampling_params
     engine_init = dict(ie.engine_init_kwargs or {})
     train_paths = cfg.skycap.train_paths
+    external = None
+    if ie.external_generate_api == "completions":
+        external = ExternalCompletions(
+            api_key_env=ie.external_api_key_env,
+            extra_body=dict(ie.external_extra_body or {}),
+            lora_uri_field=ie.external_lora_uri_field if _lora_by_uri(cfg) else None,
+        )
     # Here first, so a rule that won't import fails on the driver rather than in every server actor.
     load_rule(train_paths)
     settings = {
         "upstream_url": engine_url,
-        "tokenizer": cfg.trainer.policy.model.path,
+        "tokenizer": cfg.skycap.tokenizer or cfg.trainer.policy.model.path,
         "renderer_pool_size": cfg.skycap.renderer_pool_size,
-        "model": ie.served_model_name,
+        # With per-request LoRA the local engines know the policy as the adapter; the served name is the base model.
+        # An external service gets the adapter by URI, next to the base model's name.
+        "model": ie.served_model_name if external else resolve_policy_model_name(cfg),
         "max_model_len": engine_init.get("max_model_len") or cfg.trainer.algorithm.max_seq_len,
         # The trainer computes logprobs with these, so every rollout is sampled with them,
         # whatever the harness asks for.
@@ -182,7 +197,14 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
         exposure=_exposure(cfg),
         exposure_kwargs=dict(cfg.skycap.exposure.kwargs),
         sample_support_logprobs=cfg.trainer.algorithm.enable_score_centering,
+        external=external,
     )
+
+
+def _lora_by_uri(cfg: Any) -> bool:
+    """Whether each request names the LoRA adapter by URI (``trainer.policy.model.lora.sync_mode=uri``)."""
+    lora = cfg.trainer.policy.model.lora
+    return lora.rank > 0 and lora.sync_mode == "uri"
 
 
 def _require_api_key(cfg: Any) -> bool:
@@ -223,13 +245,14 @@ class HarborSkycapExp(HarborExp):
             records=self.records,
             include_images=cfg.skycap.include_images,
             check_first_batch=cfg.skycap.check_first_batch,
-            # The fully-async trainer generates a batch one group per call. The synchronous one generates it in one
+            # The fully-async trainer and early backward generate a batch one group per call. Else it is one
             # call, which may be smaller when the batch is trimmed to split evenly across data-parallel ranks.
             first_batch_size=(
                 cfg.trainer.train_batch_size * cfg.generator.n_samples_per_prompt
-                if cfg.trainer.fully_async.enabled
+                if cfg.trainer.fully_async.enabled or cfg.trainer.early_backward_min_prompts is not None
                 else None
             ),
+            set_lora_uri=self.skycap.set_lora_uri if _lora_by_uri(cfg) else None,
         )
         return self.generator
 
@@ -285,20 +308,47 @@ class HarborSkycapExp(HarborExp):
                 asyncio.run(self.generator.close())
 
 
+def _raise_open_file_limit() -> None:
+    """Raise this process's soft limit on open files to its hard limit.
+
+    The trials run in this process: each holds a connection to its sandbox and one per LLM call in flight, so a few
+    hundred concurrent trials exceed the usual soft limit of 1024 and fail with `[Errno 24] Too many open files`."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = hard if hard != resource.RLIM_INFINITY else 1 << 20
+    if soft >= target:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        logger.info(f"raised the open-file limit from {soft} to {target}")
+    except (ValueError, OSError) as exc:
+        logger.warning(f"could not raise the open-file limit from {soft}: {exc}")
+
+
 @ray.remote(num_cpus=1)
 def skyrl_entrypoint(cfg):
+    _raise_open_file_limit()
     HarborSkycapExp(cfg).run()
 
 
-def main() -> None:
-    cfg = HarborSkycapConfig.from_cli_overrides(sys.argv[1:])
+def load_config(overrides: List[str]) -> HarborSkycapConfig:
+    """The config of the command-line ``overrides``, on top of the Harbor trial defaults."""
+    cfg = HarborSkycapConfig.from_cli_overrides(overrides)
     cfg.harbor_trial_config = load_harbor_trial_config(cfg.harbor_trial_config)
+    return cfg
+
+
+def run(cfg: HarborSkycapConfig) -> None:
+    """Check ``cfg`` and train with it."""
     validate_cfg(cfg)
     _exposure(cfg)
     if cfg.trainer.algorithm.max_seq_len is None:
         raise ValueError("trainer.algorithm.max_seq_len must be set for Harbor training")
     initialize_ray(cfg)
     ray.get(skyrl_entrypoint.remote(cfg))
+
+
+def main() -> None:
+    run(load_config(sys.argv[1:]))
 
 
 if __name__ == "__main__":

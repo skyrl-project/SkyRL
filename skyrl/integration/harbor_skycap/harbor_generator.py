@@ -26,7 +26,7 @@ import re
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -63,8 +63,11 @@ MAX_NUM_RETRIES_PER_TRIAL = 2
 #: classifies; an installed agent that exits on skycap's 400 (code ``context_length_exceeded``, which LiteLLM
 #: may raise as a plain ``BadRequestError``) is only a ``NonZeroAgentExitCodeError``. Its message keeps just the
 #: first 1000 characters of the agent's output, which end before the error, so the end of the agent's own log in
-#: the trial directory is searched too. Rich wraps that log, possibly inside the code.
+#: the trial directory is searched too. Rich wraps that log, possibly inside the code. An agent that calls LiteLLM from
+#: this process (Tmax's Vanillux2) raises the ``BadRequestError`` itself, with skycap's 400 in its message.
 CONTEXT_LENGTH_EXCEPTIONS = {"ContextLengthExceededError", "ContextWindowExceededError"}
+#: The exceptions whose message, and agent log, may show a context-length error.
+CONTEXT_LENGTH_CARRIERS = {"NonZeroAgentExitCodeError", "BadRequestError"}
 CONTEXT_LENGTH_OUTPUT = re.compile(r"context\s*_length\s*_exceeded|ContextWindowExceededError")
 #: How much of the end of each agent log is searched.
 AGENT_LOG_TAIL_BYTES = 64 * 1024
@@ -75,7 +78,7 @@ def _ran_out_of_context(results: Any) -> bool:
     exception = results.exception_info.exception_type if results.exception_info else None
     if exception in CONTEXT_LENGTH_EXCEPTIONS:
         return True
-    if exception != "NonZeroAgentExitCodeError":
+    if exception not in CONTEXT_LENGTH_CARRIERS:
         return False
     if CONTEXT_LENGTH_OUTPUT.search(results.exception_info.exception_message or ""):
         return True
@@ -106,6 +109,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         include_images: bool = False,
         check_first_batch: bool = True,
         first_batch_size: Optional[int] = None,
+        set_lora_uri: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> None:
         """
         Args:
@@ -123,6 +127,10 @@ class HarborSkycapGenerator(GeneratorInterface):
             first_batch_size: how many train trajectories the check covers, however many ``generate`` calls they
                 arrive in (the fully-async trainer generates one group per call): the first to start, not the first
                 to finish, since a group whose trials all fail finishes first. None: the first train call's.
+            set_lora_uri: tells the skycap servers which adapter their model calls name, for an external service that
+                loads adapters by URI (``lora.sync_mode=uri``). Called with ``inference_engine_client.lora_uri`` when a
+                batch starts after a weight sync. Trajectories still open then move to the new adapter, as they do with
+                local engines.
         """
         # Imported here too, so a bad import path fails at startup rather than at the first finish.
         load_rule(train_paths)
@@ -144,8 +152,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         self.inference_engine_client = inference_engine_client
         self.records = records
         served = generator_cfg.inference_engine.served_model_name
-        if served is None or "/" in served:
-            raise ValueError("generator.inference_engine.served_model_name must be set, without '/'")
+        if not served:
+            raise ValueError("generator.inference_engine.served_model_name must be set")
         self._served_model_name = served
 
         self._template = deepcopy(harbor_cfg)
@@ -156,7 +164,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             # Harbor's mini-swe-agent refuses to start unless this process's environment holds a key for the
             # model's provider, and ``hosted_vllm`` has none it knows; skycap checks no key.
             os.environ.setdefault("MSWEA_API_KEY", PLACEHOLDER_API_KEY)
-        agent["model_name"] = f"hosted_vllm/{served}"
+        # Only a label for the agent, which must not contain '/': skycap sends the engine its own model name.
+        agent["model_name"] = f"hosted_vllm/{served.split('/')[-1]}"
         kwargs = agent.setdefault("kwargs", {})
         if "cache_salt" in ((kwargs.get("llm_kwargs") or {}).get("extra_body") or {}):
             # skycap prefers a request's salt to the trajectory's, so a fixed one would share prefix blocks across
@@ -171,6 +180,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         kwargs.pop("collect_rollout_details", None)
         self.include_images = include_images
         self._check_first_batch = check_first_batch
+        self._set_lora_uri = set_lora_uri
+        self._lora_uri: Optional[str] = None
         self._first_batch_size = first_batch_size
         #: Train trajectories of the first batch started and returned, and whether any of them can train.
         self._first_batch_started = 0
@@ -192,6 +203,17 @@ class HarborSkycapGenerator(GeneratorInterface):
             return meta
         return {**meta, "cache_salt": build_vllm_cache_salt(weight_version, self._served_model_name)}
 
+    async def _sync_lora_uri(self) -> None:
+        """Pass the adapter of the last weight sync on to the skycap servers."""
+        if self._set_lora_uri is None:
+            return
+        uri = self.inference_engine_client.lora_uri
+        if uri is not None and uri != self._lora_uri:
+            await self._set_lora_uri(uri)
+            if uri != self._lora_uri:  # with early backward, each prompt's call gets here
+                logger.info(f"skycap's model calls now name the adapter {uri}")
+            self._lora_uri = uri
+
     async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
         prompts = input_batch["prompts"]
         trajectory_ids = input_batch["trajectory_ids"]
@@ -202,6 +224,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         metadata = input_batch.get("batch_metadata")
         step = getattr(metadata, "global_step", None)
         phase = getattr(metadata, "training_phase", "train")
+        await self._sync_lora_uri()
 
         in_first_batch = phase == "train" and self._join_first_batch(len(prompts))
         outcomes: List[Optional[TrialOutcome]] = [None] * len(prompts)

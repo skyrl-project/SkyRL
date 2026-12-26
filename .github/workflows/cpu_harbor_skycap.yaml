@@ -45,4 +45,9 @@ jobs:
       - name: Install the latest version of uv
         uses: astral-sh/setup-uv@v6
       - name: Test
-        run: uv run --isolated --extra skyrl-train --extra harbor --extra skycap --extra dev pytest tests/integrations
+        # The Tmax agent's tests need Tmax's own package, at the versions of the recipe (tmax/run_tmax.sh).
+        run: >
+          uv run --isolated --extra skyrl-train --extra harbor --extra skycap --extra dev
+          --with "git+https://github.com/hamishivi/tmax@2c7f55e0e879cb16a21fe8cd6edbd08a976e43d3"
+          --with "harbor[daytona,modal]==0.14.0" --with "litellm==1.110.0"
+          pytest tests/integrations

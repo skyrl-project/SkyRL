@@ -13,6 +13,15 @@ dependencies = ["skyrl[megatron]", "vllm"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio"]
+# The Tmax recipe (main_tmax.py). The versions of harbor and litellm are those of the recipe's own script
+# (examples/train_integrations/harbor_skycap/tmax/run_tmax.sh). renderers 0.4.0 is the first release with Qwen4.
+tmax = [
+    "skycap[tokens]",
+    "renderers==0.4.1",
+    "harbor[daytona,modal]==0.14.0",
+    "litellm==1.110.0",
+    "tmax",
+]
 
 [tool.uv]
 package = false
@@ -140,6 +149,7 @@ skyrl = { path = "../../..", editable = true }
 vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "41fbabe465327344b30514bec4cee831af02d71c" }
 skyrl-gym = { path = "../../../skyrl-gym", editable = true }
 skycap = { path = "../../../skycap", editable = true }
+tmax = { git = "https://github.com/hamishivi/tmax", rev = "2c7f55e0e879cb16a21fe8cd6edbd08a976e43d3" }
 # Match torch's CUDA variant (cu130).
 flashinfer-jit-cache = { index = "flashinfer-cu130", marker = "sys_platform == 'linux'" }
 # flashinfer 0.7 splits the JIT cache into per-arch packages, published only on its cu130 index.
