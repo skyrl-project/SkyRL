@@ -3,6 +3,7 @@ from typing import Tuple, Optional
 import time
 import json
 import os
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
@@ -193,7 +194,12 @@ def _compute_score(solution_str, ground_truth, extra_info, format_reward=0.0, an
         if "functional" in ground_truth:
             if "prefix" in extra_info and extra_info["prefix"] != None:
                 solution_code = extra_info["prefix"] + "\n" + solution_code
-            succ, output = code_exec(solution_code + "\n" + ground_truth["functional"])
+            # The tests run in the same process as the solution, so a reply that exits
+            # before reaching them (sys.exit(0), os._exit(0)) also leaves exit status 0.
+            # Only count the run as passed if the marker printed after the tests appears.
+            pass_marker = uuid.uuid4().hex
+            succ, output = code_exec(solution_code + "\n" + ground_truth["functional"] + f"\nprint({pass_marker!r})")
+            succ = succ and pass_marker in (output or "")
         elif "solution_file" in ground_truth:
             succ, output = code_exec(solution_code, solution=ground_truth["solution_file"])
         else:  # pytest
