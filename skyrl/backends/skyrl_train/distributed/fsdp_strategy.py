@@ -352,9 +352,10 @@ class FSDPStrategy(DistributedStrategy):
         lora_params = layered_summon_lora_params(model)
 
         if self.is_rank_0():
-            save_file(lora_params, os.path.join(lora_save_path, "adapter_model.safetensors"))
-            with io.open_file(os.path.join(lora_save_path, "adapter_config.json"), "w") as f:
-                json.dump(peft_config, f, ensure_ascii=False, indent=4)
+            with io.local_work_dir(lora_save_path) as work_dir:
+                save_file(lora_params, os.path.join(work_dir, "adapter_model.safetensors"))
+                with io.open_file(os.path.join(work_dir, "adapter_config.json"), "w") as f:
+                    json.dump(peft_config, f, ensure_ascii=False, indent=4)
 
             self.print(f"[rank-0]: Saved LoRA adapter to: {lora_save_path}")
 
