@@ -12,8 +12,11 @@ Also under Megatron's selective recompute (``CheckpointWithoutOutput`` of the la
 an MoE MTP layer: the unrolled depths' checkpoint must rerun them in the graph the backward runs, and the routers must
 count each depth's tokens once, as megatron-core's repeated layer does.
 
-Run (8 GPUs; ``-k tp1-pp1-cp1`` needs 1)::
-    uv run --isolated --extra dev --extra megatron pytest -s \
+The CP layouts carry ``pytest.mark.h100``: they need TE's fused attention, which takes packed inputs only on sm90+, so
+they cannot run on the L4 (sm89) CI nodes. A layout that needs more GPUs than the node has is skipped.
+
+Run (8 GPUs; ``-k tp1-pp1-cp1`` needs 1). Without ``-m h100`` the CP layouts are skipped; with it only they run::
+    uv run --isolated --extra dev --extra megatron pytest -s [-m h100] \
       tests/backends/skyrl_train/gpu/gpu_ci/megatron/test_mtp_train_depths.py
 """
 
@@ -67,6 +70,12 @@ RECOMPUTE_DEPTHS = 3
 
 def _layout_id(layout) -> str:
     return "tp{}-pp{}-cp{}".format(*layout)
+
+
+# CP needs TE's fused attention on packed inputs, which the L4 CI nodes do not support (see the module docstring).
+LAYOUT_PARAMS = [
+    pytest.param(layout, id=_layout_id(layout), marks=[pytest.mark.h100] if layout[2] > 1 else []) for layout in LAYOUTS
+]
 
 
 def _model_inputs(batch, case: str):
@@ -177,11 +186,14 @@ def _unrolled_vs_repeated(
         teardown_megatron()
 
 
-@pytest.fixture(scope="module", params=LAYOUTS, ids=_layout_id)
+@pytest.fixture(scope="module", params=LAYOUT_PARAMS)
 def unrolled(request, module_scoped_ray_init_fixture):
     """``_unrolled_vs_repeated`` on every rank of one TP x PP x CP layout; one result per rank."""
     tp, pp, cp = layout = request.param
-    results = run_on_one_node(functools.partial(_unrolled_vs_repeated, layout=layout), tp * pp * cp)
+    world_size = tp * pp * cp
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"needs {world_size} GPUs on one node; only {torch.cuda.device_count()} present")
+    results = run_on_one_node(functools.partial(_unrolled_vs_repeated, layout=layout), world_size)
     for rank, res in enumerate(results):
         print(f"\n===== {_layout_id(layout)} rank {rank}: {res}")
     return layout, results
