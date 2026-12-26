@@ -51,8 +51,8 @@ def pinned(image: str) -> str:
         return f"docker.io/{repo}@{response.headers['Docker-Content-Digest']}"
 
 
-def snapshot_prefix(cpus: int, memory_gb: int, disk_gb: int) -> str:
-    return f"swebm-c{cpus}m{memory_gb}d{disk_gb}-"
+def snapshot_prefix(cpus: int, memory_gb: int, disk_gb: int, name: str = "swebm") -> str:
+    return f"{name}-c{cpus}m{memory_gb}d{disk_gb}-"
 
 
 async def settled_state(daytona, name: str, timeout: float = 900.0, interval: float = 10.0) -> str:
@@ -118,11 +118,12 @@ async def main() -> None:
     parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--memory-gb", type=int, default=16)
     parser.add_argument("--disk-gb", type=int, default=10)
+    parser.add_argument("--name", default="swebm", help="What the snapshot names start with, one per task set")
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--attempts", type=int, default=3)
     args = parser.parse_args()
 
-    prefix = snapshot_prefix(args.cpus, args.memory_gb, args.disk_gb)
+    prefix = snapshot_prefix(args.cpus, args.memory_gb, args.disk_gb, args.name)
     resources = Resources(cpu=args.cpus, memory=args.memory_gb, disk=args.disk_gb)
     tasks = []
     for task in sorted(args.tasks_dir.expanduser().iterdir()):
