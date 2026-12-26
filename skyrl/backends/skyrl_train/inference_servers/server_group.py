@@ -2,6 +2,7 @@
 Server Group - manages server actors with placement groups.
 """
 
+import copy
 import logging
 from argparse import Namespace
 from typing import Any, List, Optional, Type, Union
@@ -198,8 +199,14 @@ class ServerGroup:
                 **self._server_actor_kwargs,
             )
 
+            # Each server samples with its own seed: with one seed for all, engines that receive the same prompt
+            # at the same point in their schedule draw the same random numbers and return identical samples.
+            cli_args = self._cli_args
+            if getattr(cli_args, "seed", None) is not None:
+                cli_args = copy.copy(cli_args)
+                cli_args.seed = self._cli_args.seed + server_idx
             actor = ServerActorClass.remote(
-                self._cli_args,
+                cli_args,
                 self._start_port + server_idx * SERVER_PORT_STRIDE,
                 server_idx=server_idx,
                 bundle_indices=bundle_indices,
