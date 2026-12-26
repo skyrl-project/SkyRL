@@ -83,6 +83,15 @@ def test_nothing_is_exposed_by_default() -> None:
     assert cfg.skycap.exposure.type == "none" and _exposure(cfg) is None
 
 
+def test_limit_scoring_is_off_by_default_and_set_from_the_command_line() -> None:
+    default = HarborSkycapConfig.from_cli_overrides([]).generator
+    assert not default.train_timeouts and not default.require_submission
+    cfg = HarborSkycapConfig.from_cli_overrides(["generator.train_timeouts=true", "generator.require_submission=true"])
+    assert cfg.generator.train_timeouts and cfg.generator.require_submission
+    # The Harbor generator's own settings are still there.
+    assert cfg.generator.timeout_mask_instance_fraction == 0.25
+
+
 def test_the_exposure_is_configured_by_name_and_kwargs() -> None:
     cfg = HarborSkycapConfig.from_cli_overrides(
         ["skycap.exposure.type=external_host", "skycap.exposure.kwargs.host=203.0.113.7"]
