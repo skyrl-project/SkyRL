@@ -395,7 +395,10 @@ class TensorBatch(dict, Generic[DictType]):
                 new_batch[key] = value
             else:
                 assert isinstance(value, BATCH_FIELD_TYPES), f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}"
-                new_batch[key] = value.repeat(repeats)
+                if isinstance(value, torch.Tensor):
+                    new_batch[key] = value.repeat(repeats, *([1] * (value.ndim - 1)))
+                else:
+                    new_batch[key] = value.repeat(repeats)
         new_batch = self.__class__(new_batch)
         new_batch.metadata = self.metadata
         return new_batch
@@ -417,7 +420,10 @@ class TensorBatch(dict, Generic[DictType]):
                 new_batch[key] = value
             else:
                 assert isinstance(value, BATCH_FIELD_TYPES), f"Field {key} {_BATCH_FIELD_ERROR}, got {type(value)}"
-                new_batch[key] = value.repeat_interleave(repeats)
+                if isinstance(value, torch.Tensor):
+                    new_batch[key] = value.repeat_interleave(repeats, dim=0)
+                else:
+                    new_batch[key] = value.repeat_interleave(repeats)
         new_batch = self.__class__(new_batch)
         new_batch.metadata = self.metadata
         return new_batch
