@@ -732,6 +732,22 @@ def test_the_servers_are_started_with_a_custom_rule_and_without_a_built_in_one(m
     assert len(started) == 2
 
 
+def test_rollouts_ask_for_the_synced_adapter_not_the_base_model(monkeypatch) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+
+    started = []
+    monkeypatch.setattr(main_harbor_skycap, "start_servers", lambda settings, **_: started.append(settings))
+    cfg = main_harbor_skycap.HarborSkycapConfig()
+    cfg.trainer.algorithm.max_seq_len = 1024
+    cfg.trainer.strategy = "megatron"
+    cfg.generator.inference_engine.served_model_name = "policy"
+    for rank, merged in ((0, False), (32, True), (32, False)):
+        cfg.trainer.policy.model.lora.rank = rank
+        cfg.trainer.policy.megatron_config.lora_config.merge_lora = merged
+        main_harbor_skycap.start_skycap(cfg, "http://router")
+    assert [settings["model"] for settings in started] == ["policy", "policy", "skyrl-lora"]
+
+
 def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch) -> None:
     from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
 

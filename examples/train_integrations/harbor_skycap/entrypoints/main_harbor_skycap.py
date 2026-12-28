@@ -27,6 +27,7 @@ from loguru import logger
 from skycap.exposure import load_exposure
 from skycap.paths import BUILTIN_RULES, load_rule
 
+from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import validate_cfg
@@ -150,7 +151,9 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
         "upstream_url": engine_url,
         "tokenizer": cfg.trainer.policy.model.path,
         "renderer_pool_size": cfg.skycap.renderer_pool_size,
-        "model": ie.served_model_name,
+        # Not the served name when LoRA adapters are synced: under that name the engine answers with the
+        # base model, and no update would ever reach the rollouts.
+        "model": resolve_policy_model_name(cfg),
         "max_model_len": engine_init.get("max_model_len") or cfg.trainer.algorithm.max_seq_len,
         # The trainer computes logprobs with these, so every rollout is sampled with them,
         # whatever the harness asks for.
