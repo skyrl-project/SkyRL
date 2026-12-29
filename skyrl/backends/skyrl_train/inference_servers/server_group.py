@@ -106,6 +106,7 @@ class ServerGroup:
             start_port=start_port,
             placement_group=placement_group,
             placement_group_bundle_offset=placement_group_bundle_offset,
+            seed_offset=seed_offset,
             enable_dp=enable_dp,
             enable_pd=enable_pd,
             nixl_side_channel_base=nixl_side_channel_base,

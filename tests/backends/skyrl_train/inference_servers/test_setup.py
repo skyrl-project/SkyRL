@@ -1,6 +1,7 @@
 """Tests for the deployment launcher in ``inference_servers/setup.py`` (no servers are started)."""
 
 import copy
+import inspect
 import sys
 from argparse import Namespace
 from types import SimpleNamespace
@@ -160,6 +161,28 @@ def test_each_server_actor_is_created_with_its_own_seed(
     assert created_server_seeds == expected_server_seeds
     assert len(result.server_urls) == len(expected_server_seeds)
     assert cli_args.seed == seed  # the caller's args are not modified
+
+
+def test_recreate_keeps_every_constructor_argument(monkeypatch):
+    # A fault-tolerant replacement must be built like the group it replaces (same ports, seeds, ...).
+    monkeypatch.setitem(
+        sys.modules,
+        "skyrl.backends.skyrl_train.inference_servers.vllm_server_actor",
+        SimpleNamespace(VLLMServerActor=_FakeServerActorClass),
+    )
+    skipped = {"self", "server_actor_kwargs", "placement_group", "placement_group_timeout_s"}
+    kwargs = {name: object() for name in inspect.signature(ServerGroup.__init__).parameters if name not in skipped}
+    kwargs.update(
+        cli_args=Namespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        placement_group=None,
+        server_actor_cls=_FakeServerActorClass,
+        extra_actor_kwarg=object(),
+    )
+
+    replacement = ServerGroup(**kwargs).recreate(placement_group_timeout_s=5.0)
+
+    assert replacement._init_kwargs == kwargs
+    assert replacement._placement_group_timeout_s == 5.0
 
 
 def test_create_inference_servers_offsets_port_windows_from_start_port(launcher_doubles):

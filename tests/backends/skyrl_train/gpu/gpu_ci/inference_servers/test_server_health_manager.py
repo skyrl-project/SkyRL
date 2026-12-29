@@ -196,10 +196,9 @@ def serving_server(router_url: str, server_urls, session_id: str) -> str:
     return seen.pop()
 
 
-@pytest.mark.parametrize("policy", [FAULT_TOLERANT_ROUTER_POLICY, "consistent_hash"])
-def test_router_keeps_healthy_sessions_across_remove_and_add(ray_init_fixture, policy):
-    """Removing a server moves only its sessions; adding one back moves none under
-    sticky_least_loaded. consistent_hash is run for contrast and only reported."""
+def test_router_keeps_healthy_sessions_across_remove_and_add(ray_init_fixture):
+    """Under sticky_least_loaded, removing a server moves only its sessions and adding
+    one back moves none."""
     cli_args = make_vllm_cli_args(MODEL, tp_size=1)
     cli_args.enable_server_load_tracking = True
     groups = [ServerGroup(cli_args=cli_args, num_servers=1, start_port=get_open_port()) for _ in range(3)]
@@ -208,7 +207,9 @@ def test_router_keeps_healthy_sessions_across_remove_and_add(ray_init_fixture, p
     urls = [u for g in groups for u in g.get_server_urls()]
     for url in urls:
         assert wait_for_url(url)
-    router = VLLMRouter(RouterArgs(worker_urls=urls, host="0.0.0.0", port=get_open_port(), policy=policy))
+    router = VLLMRouter(
+        RouterArgs(worker_urls=urls, host="0.0.0.0", port=get_open_port(), policy=FAULT_TOLERANT_ROUTER_POLICY)
+    )
     router_url = router.start()
     assert wait_for_url(router_url)
     sessions = [f"session-{i}" for i in range(12)]
@@ -223,15 +224,9 @@ def test_router_keeps_healthy_sessions_across_remove_and_add(ray_init_fixture, p
         healthy = [s for s in sessions if before[s] != removed]
         moved_on_remove = [s for s in healthy if after_remove[s] != before[s]]
         moved_on_add = [s for s in sessions if after_add[s] != after_remove[s]]
-        print(
-            f"policy={policy}: {len(healthy)}/{len(sessions)} sessions on healthy servers; "
-            f"moved on remove={len(moved_on_remove)}, moved on add={len(moved_on_add)}; "
-            f"per-server={ {u: list(before.values()).count(u) for u in urls} }"
-        )
         assert len(set(before.values())) == 3, "sessions should spread over all servers"
-        if policy == FAULT_TOLERANT_ROUTER_POLICY:
-            assert moved_on_remove == [], moved_on_remove
-            assert moved_on_add == [], moved_on_add
+        assert moved_on_remove == [], moved_on_remove
+        assert moved_on_add == [], moved_on_add
     finally:
         router.shutdown()
         for g in groups:
