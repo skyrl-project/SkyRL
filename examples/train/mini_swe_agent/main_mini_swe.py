@@ -1,6 +1,7 @@
 import sys
 
 import ray
+from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.config import SkyRLGymConfig, make_config
 from skyrl.train.entrypoints.main_base import BasePPOExp, validate_cfg
 from skyrl.train.utils import initialize_ray
@@ -18,7 +19,7 @@ class MiniSWEPPOExp(BasePPOExp):
             skyrl_gym_cfg=SkyRLGymConfig(max_env_workers=0),
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
-            model_name=self.cfg.trainer.policy.model.path,
+            model_name=resolve_policy_model_name(cfg),
         )
         return generator
 

@@ -227,6 +227,7 @@ class HarborGenerator(GeneratorInterface):
         inference_engine_client: InferenceEngineInterface,
         tokenizer,
         max_seq_len: int,
+        policy_model_name: Optional[str] = None,
     ):
         """
         Args:
@@ -235,6 +236,8 @@ class HarborGenerator(GeneratorInterface):
             inference_engine_client: inference engine client for interacting with the inference engines
             tokenizer: tokenizer object for encoding and decoding text
             max_seq_len: Maximum total sequence length (prompt + response). Used to truncate responses.
+            policy_model_name: identifier the inference engine knows the policy by (``resolve_policy_model_name(cfg)``):
+                the adapter when LoRA adapters are synced, where it is required, else ``served_model_name``.
         """
         ie_cfg = generator_cfg.inference_engine
         if ie_cfg.enable_return_sample_support_set:
@@ -263,17 +266,21 @@ class HarborGenerator(GeneratorInterface):
 
         self._harbor_trial_config_template = deepcopy(harbor_cfg)
 
-        # Mixed into the prefix-cache salt so distinct models / adapters don't share cache blocks.
-        self._served_model_name = ie_cfg.served_model_name
-
         # Set model_name and api_base once (constant across all trials)
         assert ie_cfg.served_model_name is not None, "served_model_name must be set"
         assert (
             "/" not in ie_cfg.served_model_name
         ), "served_model_name must not contain '/', Harbor expects hosted_vllm/{model_name}"
+        if policy_model_name is None and getattr(inference_engine_client, "uses_lora_weight_sync", False):
+            raise ValueError(
+                "HarborGenerator needs policy_model_name when LoRA adapters are synced: served_model_name is the "
+                "base model, so rollouts would never see an update. Pass resolve_policy_model_name(cfg)."
+            )
+        # Also mixed into the prefix-cache salt so distinct models / adapters don't share cache blocks.
+        self._policy_model_name = policy_model_name or ie_cfg.served_model_name
         self._harbor_trial_config_template.setdefault("agent", {})[
             "model_name"
-        ] = f"hosted_vllm/{ie_cfg.served_model_name}"
+        ] = f"hosted_vllm/{self._policy_model_name}"
         self._harbor_trial_config_template["agent"].setdefault("kwargs", {})["api_base"] = f"{self.base_url}/v1"
 
         # Step-wise needs per-turn token IDs and logprobs from vLLM via Harbor.
@@ -302,7 +309,7 @@ class HarborGenerator(GeneratorInterface):
         """Derive a prefix-cache salt from the current policy version.
 
         Mirrors ``SkyRLGymGenerator._compute_cache_salt``: keyed on the engine's ``weight_version`` and
-        served model name, called once per ``generate`` batch. Returns ``None`` when disabled or when the
+        the policy's model name, called once per ``generate`` batch. Returns ``None`` when disabled or when the
         client exposes no weight version.
         """
         if not getattr(self.generator_cfg, "use_cache_salt", False):
@@ -310,7 +317,7 @@ class HarborGenerator(GeneratorInterface):
         weight_version = getattr(self.inference_engine_client, "weight_version", None)
         if weight_version is None:
             return None
-        return build_vllm_cache_salt(weight_version, self._served_model_name)
+        return build_vllm_cache_salt(weight_version, self._policy_model_name)
 
     async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
         prompts = input_batch["prompts"]

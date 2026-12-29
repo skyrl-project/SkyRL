@@ -10,6 +10,7 @@ from pathlib import Path
 import ray
 import yaml
 
+from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.backends.skyrl_train.utils.ppo_utils import sync_registries
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import prepare_runtime_environment
@@ -65,6 +66,7 @@ class HarborThunderAgentFullyAsyncExp(FullyAsyncThunderAgentExp):
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
             max_seq_len=cfg.trainer.algorithm.max_seq_len,
+            policy_model_name=resolve_policy_model_name(cfg),
         )
 
     @staticmethod

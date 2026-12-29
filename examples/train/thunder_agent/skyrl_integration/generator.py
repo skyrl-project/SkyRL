@@ -49,6 +49,7 @@ class ThunderAgentHarborGenerator(HarborGenerator):
         inference_engine_client: InferenceEngineInterface,
         tokenizer,
         max_seq_len: int,
+        policy_model_name: Optional[str] = None,
     ):
         super().__init__(
             generator_cfg=generator_cfg,
@@ -56,6 +57,7 @@ class ThunderAgentHarborGenerator(HarborGenerator):
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
             max_seq_len=max_seq_len,
+            policy_model_name=policy_model_name,
         )
 
         proxy_url = getattr(inference_engine_client, "proxy_url", None)
