@@ -1,5 +1,7 @@
 """Tests for the deployment launcher in ``inference_servers/setup.py`` (no servers are started)."""
 
+import copy
+import sys
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -13,6 +15,7 @@ from skyrl.backends.skyrl_train.inference_servers.common import (
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     RemoteInferenceClient,
 )
+from skyrl.backends.skyrl_train.inference_servers.server_group import ServerGroup
 from skyrl.backends.skyrl_train.inference_servers.setup import (
     InferenceServerSetup,
     build_new_inference_client,
@@ -69,8 +72,94 @@ def launcher_doubles(monkeypatch):
 
     monkeypatch.setattr(inference_setup, "ray_placement_group", fake_placement_group)
     monkeypatch.setattr(inference_setup, "get_ray_pg_ready_with_timeout", lambda pg, timeout: None)
-    monkeypatch.setattr(inference_setup, "ResolvedPlacementGroup", lambda pg: SimpleNamespace(pg=pg))
+    monkeypatch.setattr(
+        inference_setup,
+        "ResolvedPlacementGroup",
+        lambda pg: SimpleNamespace(pg=pg, reordered_bundle_indices=None, bundle_gpu_ids=None),
+    )
     return pg_requests
+
+
+PD_KV_TRANSFER_CONFIG = {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
+
+
+class _FakeServerActorClass:
+    """Stands in for ``VLLMServerActor`` where ``ServerGroup`` reads its static methods."""
+
+    @staticmethod
+    def compute_num_gpus_per_server(cli_args):
+        return cli_args.tensor_parallel_size * cli_args.pipeline_parallel_size
+
+    @staticmethod
+    def prepare_server_kwargs(pg, start_bundle_idx, num_gpus_per_server, **kwargs):
+        kwargs.pop("_gpu_ids", None)
+        return kwargs
+
+
+@pytest.fixture
+def created_server_seeds(launcher_doubles, monkeypatch):
+    """Run the real ``ServerGroup`` with Ray stubbed out; return the seed of each server actor created."""
+    created = []
+
+    class ActorClass:
+        @staticmethod
+        def remote(cli_args, start_port, **kwargs):
+            # Ray serializes the args here, so the actor keeps the seed it was created with.
+            created.append(copy.deepcopy(cli_args).seed)
+            return SimpleNamespace(
+                start=SimpleNamespace(remote=lambda: SimpleNamespace(url=f"http://127.0.0.1:{start_port}")),
+                get_dp_info=SimpleNamespace(remote=lambda: ("127.0.0.1", 29500)),
+            )
+
+    # ``server_actor_cls`` defaults to the VLLMServerActor module, which imports vLLM.
+    monkeypatch.setitem(
+        sys.modules,
+        "skyrl.backends.skyrl_train.inference_servers.vllm_server_actor",
+        SimpleNamespace(VLLMServerActor=_FakeServerActorClass),
+    )
+    # ``launcher_doubles`` swapped in FakeServerGroup; restore the real class for this test.
+    import skyrl.backends.skyrl_train.inference_servers.server_group as server_group_module
+
+    monkeypatch.setattr(server_group_module, "ServerGroup", ServerGroup)
+    monkeypatch.setattr(ServerGroup, "_create_actor_class", lambda self, pg, start_bundle_idx: ActorClass)
+    return created
+
+
+@pytest.mark.parametrize(
+    "seed, ie_cfg_kwargs, cli_args_extra, expected_server_seeds",
+    [
+        pytest.param(None, dict(num_engines=2), {}, [None, None], id="no_seed"),
+        pytest.param(0, dict(num_engines=3), {}, [0, 1, 2], id="one_server_per_engine"),
+        pytest.param(42, dict(num_engines=2, data_parallel_size=2), {}, [42, 43, 44, 45], id="data_parallel"),
+        pytest.param(
+            42,
+            dict(num_engines=3, num_prefill=1, enable_pd=True),
+            {"kv_transfer_config": PD_KV_TRANSFER_CONFIG},
+            [42, 43, 44],
+            id="prefill_decode",
+        ),
+        pytest.param(
+            42,
+            dict(num_engines=4, num_prefill=2, data_parallel_size=2, enable_pd=True),
+            {"kv_transfer_config": PD_KV_TRANSFER_CONFIG},
+            [42, 43, 44, 45, 46, 47, 48, 49],
+            id="prefill_decode_data_parallel",
+        ),
+    ],
+)
+def test_each_server_actor_is_created_with_its_own_seed(
+    created_server_seeds, seed, ie_cfg_kwargs, cli_args_extra, expected_server_seeds
+):
+    # Equal seeds on two servers make them return identical samples for the same prompt (states.py draws
+    # each unseeded request's seed from the worker RNG seeded by --seed).
+    ie_cfg = InferenceEngineConfig(**ie_cfg_kwargs)
+    cli_args = Namespace(tensor_parallel_size=1, pipeline_parallel_size=1, seed=seed, **cli_args_extra)
+
+    result = create_inference_servers(ie_cfg, cli_args, log_path="/tmp/logs")
+
+    assert created_server_seeds == expected_server_seeds
+    assert len(result.server_urls) == len(expected_server_seeds)
+    assert cli_args.seed == seed  # the caller's args are not modified
 
 
 def test_create_inference_servers_offsets_port_windows_from_start_port(launcher_doubles):

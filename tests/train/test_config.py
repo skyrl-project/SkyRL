@@ -205,6 +205,12 @@ def test_algorithm_loss_defaults():
     assert algorithm.grpo_norm_by_std is False
 
 
+@pytest.mark.parametrize("ratio_cap", [0.0, 0.5])
+def test_dppo_ratio_cap_below_one_is_rejected(ratio_cap):
+    with pytest.raises(ValueError, match="ratio_cap must be at least 1"):
+        SkyRLTrainConfig.from_cli_overrides([f"trainer.algorithm.dppo.ratio_cap={ratio_cap}"])
+
+
 def test_cli_overrides_empty_args():
     cfg = SkyRLTrainConfig.from_cli_overrides([])
     assert cfg.trainer.policy.model.path == "Qwen/Qwen2.5-1.5B-Instruct"
@@ -726,6 +732,21 @@ def test_serialized_fp8_fp32_scales_reject_vllm_e8m0(monkeypatch):
 def test_block_sparse_fused_lm_head_requires_fused_path():
     with pytest.raises(ValueError, match="requires fused_lm_head_logprob=True"):
         TrainerConfig(strategy="megatron", fused_lm_head_logprob_backend="triton_block_sparse")
+
+
+def test_block_sparse_forward_only_defaults_to_dense():
+    cfg = TrainerConfig(
+        strategy="megatron", fused_lm_head_logprob=True, fused_lm_head_logprob_backend="triton_block_sparse"
+    )
+    assert cfg.fused_lm_head_block_sparse_forward_only is False
+
+    cfg = TrainerConfig(
+        strategy="megatron",
+        fused_lm_head_logprob=True,
+        fused_lm_head_logprob_backend="triton_block_sparse",
+        fused_lm_head_block_sparse_forward_only=True,
+    )
+    assert cfg.fused_lm_head_block_sparse_forward_only is True
 
 
 def test_block_sparse_fused_lm_head_accepts_backend_selection():
@@ -1924,13 +1945,11 @@ def _cp2_megatron_config():
     return cfg
 
 
-def test_megatron_validation_refuses_distribution_mtp_with_cp():
+def test_megatron_validation_accepts_distribution_mtp_with_cp():
     cfg = _cp2_megatron_config()
     cfg.trainer.mtp.enabled = True
     cfg.trainer.mtp.loss_type = "distribution"
-
-    with pytest.raises(ValueError, match="'distribution' does not support context_parallel_size > 1"):
-        train_utils.validate_megatron_cfg(cfg)
+    train_utils.validate_megatron_cfg(cfg)
 
 
 @pytest.mark.parametrize(

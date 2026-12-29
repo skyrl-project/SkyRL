@@ -28,6 +28,18 @@ VLLM_START_PORT = int(os.environ.get("SKYRL_VLLM_START_PORT", 8000))
 # inside its window.
 SERVER_PORT_STRIDE = 100
 
+# vLLM validates ``--seed`` to this range (``vllm.config.model.ModelConfig.seed``).
+VLLM_SEED_RANGE = 2**32
+
+
+def server_seed(base_seed: int, index: int) -> int:
+    """Seed for the ``index``-th server of a deployment started from ``base_seed``.
+
+    vLLM seeds each server's sampler from ``--seed``. Servers started with the same seed draw the same
+    random numbers for requests that carry no seed of their own, so every server gets a distinct one.
+    """
+    return (base_seed + index) % VLLM_SEED_RANGE
+
 
 @dataclass
 class ServerInfo:

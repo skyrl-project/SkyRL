@@ -63,6 +63,7 @@ from skyrl.train.dataset.preprocess import (
     rows_to_training_input,
 )
 from skyrl.train.evaluate import evaluate
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.generators.base import (
     GeneratorInput,
     GeneratorInterface,
@@ -97,6 +98,7 @@ from skyrl.train.utils.trainer_utils import (
     cleanup_old_checkpoints,
     extract_step_from_path,
     finalize_minibatch_rollout_logprob_diff_std,
+    restored_pass_batches,
     run_on_each_node,
     validate_consistency_for_latest_checkpoint,
     validate_generator_output,
@@ -345,6 +347,12 @@ class RayPPOTrainer:
 
         self._metrics_finalized = False
         self._resumed_from_checkpoint = False
+        self._train_dataloader_state_restored = False
+        # Epoch of the dataloader pass that `train_dataloader.state_dict()` is a position in. Saved
+        # with every checkpoint, because the step count does not give it when dynamic sampling uses
+        # several batches for one step.
+        self._train_dataloader_epoch: Optional[int] = None
+        self._restored_train_dataloader_epoch: Optional[int] = None
 
         self._ray_gpu_monitor = RayGpuMonitor() if cfg.trainer.enable_ray_gpu_monitor else None
 
@@ -403,6 +411,22 @@ class RayPPOTrainer:
             self.all_timings.get("policy_train", 0.0),
             passes=self.cfg.trainer.update_epochs_per_batch,
         )
+
+    def training_throughput_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """Returns the throughput and MFU metrics for the critic and policy training of the step just run.
+
+        ``trainer/tokens_per_second_per_gpu`` divides the batch's tokens (its ``attention_mask``: prompt and
+        response tokens of every row, including rows padded in to balance data-parallel ranks) by the driver's
+        ``train_critic_and_policy`` timing and the policy's GPU count. The MFU metrics are
+        :meth:`policy_mfu_metrics`.
+        """
+        metrics: Dict[str, float] = {}
+        train_time = self.all_timings.get("train_critic_and_policy", 0.0)
+        if train_time > 0 and training_input.get("attention_mask") is not None:
+            total_tokens = int(training_input["attention_mask"].sum().item())
+            metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (train_time * self._num_training_gpus)
+        metrics.update(self.policy_mfu_metrics(training_input))
+        return metrics
 
     def add_callback(self, callback: TrainingCallback) -> None:
         """Register a callback. Events fired after this call reach the new callback."""
@@ -536,6 +560,22 @@ class RayPPOTrainer:
         # Compute start_epoch up-front so callback metadata is ready before
         # any event fires (including the baseline eval below).
         start_epoch = self.global_step // len(self.train_dataloader)
+        # Batches left in the dataloader pass a checkpoint was saved in. The first epoch trains on them.
+        restored_batches = None
+        if self._train_dataloader_state_restored:
+            self._train_dataloader_state_restored = False
+            # Checkpoints without a saved epoch keep the epoch from the step count.
+            saved_epoch = self._restored_train_dataloader_epoch
+            if saved_epoch is not None:
+                start_epoch = saved_epoch
+            if start_epoch < self.cfg.trainer.epochs:
+                restored_batches = restored_pass_batches(self.train_dataloader)
+                # A checkpoint saved on the last batch of an epoch has no batches left, so the next
+                # step belongs to the following epoch. An epoch taken from the step count is
+                # already that one.
+                if restored_batches is None and saved_epoch is not None:
+                    start_epoch += 1
+        self._train_dataloader_epoch = start_epoch
         self._current_epoch = start_epoch
         self._training_control.reset()
 
@@ -568,12 +608,16 @@ class RayPPOTrainer:
         try:
             for epoch in range(start_epoch, self.cfg.trainer.epochs):
                 self._current_epoch = epoch
+                self._train_dataloader_epoch = epoch
                 self._fire("on_epoch_start")
                 # ``step_started`` tracks the on_step_start/on_step_end pairing taking
                 # dynamic-sampling into account (which span multiple inner iterations
                 # before completing a logical step).
                 step_started = False
-                for _, rand_prompts in enumerate(self.train_dataloader):
+                train_batches = self.train_dataloader
+                if restored_batches is not None:
+                    train_batches, restored_batches = restored_batches, None
+                for _, rand_prompts in enumerate(train_batches):
                     if not step_started:
                         self._fire("on_step_start")
                         step_started = True
@@ -750,14 +794,7 @@ class RayPPOTrainer:
 
                     # 11. set logs
                     logger.info(status)
-                    # Throughput metrics
-                    train_time = self.all_timings.get("train_critic_and_policy", 0.0)
-                    if train_time > 0 and training_input.get("attention_mask") is not None:
-                        total_tokens = int(training_input["attention_mask"].sum().item())
-                        self.all_metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (
-                            train_time * self._num_training_gpus
-                        )
-                    self.all_metrics.update(self.policy_mfu_metrics(training_input))
+                    self.all_metrics.update(self.training_throughput_metrics(training_input))
                     # log epoch info
                     self.all_metrics.update(
                         {
@@ -834,6 +871,8 @@ class RayPPOTrainer:
 
                 if stop_training:
                     break
+                # The dataloader has finished this pass, so its state belongs to the next epoch.
+                self._train_dataloader_epoch = epoch + 1
         finally:
             self._profiler_stop()
             if self.server_health_manager is not None:
@@ -1437,6 +1476,11 @@ class RayPPOTrainer:
             - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         fwd_keys = ["sequences", "attention_mask"]
+        if (
+            self.cfg.trainer.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+            and self.cfg.trainer.fused_lm_head_block_sparse_forward_only
+        ):
+            fwd_keys.append("loss_mask")
         if training_input.get("rollout_expert_indices") is not None:
             fwd_keys.append("rollout_expert_indices")
         if training_input.get("router_padding_mask") is not None:
@@ -1814,6 +1858,7 @@ class RayPPOTrainer:
         # Save additional trainer state
         trainer_state = {
             "global_step": self.global_step,
+            "train_dataloader_epoch": self._train_dataloader_epoch,
             "config": asdict(self.cfg),
         }
         trainer_state_path = os.path.join(global_step_folder, "trainer_state.pt")
@@ -1951,6 +1996,8 @@ class RayPPOTrainer:
                 with io.open_file(dataloader_state_path, "rb") as f:
                     dataloader_state = torch.load(f, map_location="cpu", weights_only=False)
                 self.train_dataloader.load_state_dict(dataloader_state)
+                self._train_dataloader_state_restored = True
+                self._restored_train_dataloader_epoch = trainer_state.get("train_dataloader_epoch")
                 logger.info("Successfully loaded dataloader state")
             except Exception as e:
                 logger.warning(f"Failed to load dataloader state: {e}. Dataloader will start from beginning.")

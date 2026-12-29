@@ -228,6 +228,39 @@ class FakeTrial:
             history.append(await chat(session, history))
             if script == "timeout":
                 return verified(0.0, "AgentTimeoutError")
+            if script == "verifier_timeout":
+                # The agent finished; its tests outran the verifier's timeout, so Harbor has no verifier result.
+                return verified(1.0, "VerifierTimeoutError")
+            if script in ("submitted", "unsubmitted"):
+                # An agent that reports whether it submitted. Harbor grades the trial either way.
+                result = verified(1.0)
+                result.agent_result = SimpleNamespace(metadata={"submitted": script == "submitted"})
+                return result
+            if script in ("multistep_submitted", "multistep_unsubmitted", "multistep_timed_out"):
+                # A multi-step trial: Harbor keeps each step's context and error on its step result, none at the
+                # top, and still verifies a step whose agent failed.
+                result = verified(1.0)
+                result.agent_result = None
+                last = SimpleNamespace(
+                    agent_result=SimpleNamespace(metadata={"submitted": script == "multistep_submitted"}),
+                    exception_info=None,
+                )
+                if script == "multistep_timed_out":
+                    # Timed out before reporting.
+                    last.agent_result = SimpleNamespace(metadata=None)
+                    last.exception_info = SimpleNamespace(exception_type="AgentTimeoutError")
+                result.step_results = [
+                    SimpleNamespace(agent_result=SimpleNamespace(metadata={"submitted": False}), exception_info=None),
+                    last,
+                ]
+                return result
+            if script == "crashed":
+                # An agent that exited non-zero before reporting anything; Harbor still grades the trial.
+                result = verified(1.0)
+                result.exception_info = SimpleNamespace(
+                    exception_type="NonZeroAgentExitCodeError", exception_message="Command failed (exit 1)"
+                )
+                return result
             if script == "overflow":
                 # mini-swe-agent exiting on skycap's context-length 400: Harbor sees only a non-zero exit, and
                 # still runs the verifier.

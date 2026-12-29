@@ -55,7 +55,7 @@ tinker = [
 ]
 
 ray = [
-    "ray[default]==2.60.1",
+    "ray[default]==2.61.0",
 ]
 
 aws = [
@@ -91,15 +91,7 @@ skyrl-train = [
     "accelerate",
     "torchdata",
     "omegaconf",
-    "ray==2.60.1",
-    # vLLM's Ray metrics (RayPrometheusMetric) need `from ray import serve` to succeed.
-    # Since Ray 2.60, ray.serve imports grpc_reflection at module level, and only the
-    # `ray[serve]` extra installs it. Without it, every vLLM engine fails at start with
-    # "ImportError: RayPrometheusMetric requires Ray to be installed."
-    # Ray fixed this in ray-project/ray#67444 (Ray 2.61); remove this and the protobuf
-    # pin in override-dependencies when SkyRL moves to Ray >= 2.61.
-    # <1.82: 1.81.x is the newest series that declares protobuf<7, matching that pin.
-    "grpcio-reflection<1.82",
+    "ray==2.61.0",
     "peft==0.21.0",
     "debugpy==1.8.0",
     "hf_transfer",
@@ -260,6 +252,10 @@ miniswe = [
 ]
 harbor = [
     "harbor[daytona,modal]==0.14.0",
+    # LiteLLM 1.100.0 through 1.104.x: the hosted_vllm provider removes `reasoning_content` from a replayed
+    # assistant turn. A harness in SkyRL's process that replays a thinking model's parsed replies
+    # (skycap.use_raw_content=false) then forks skycap's graph at every turn. Fixed in LiteLLM 1.105.0.
+    "litellm>=1.105.0",
 ]
 # skycap, capturing each rollout's exact tokens in token mode (examples/train_integrations/harbor_skycap).
 skycap = [
@@ -353,9 +349,6 @@ no-build-isolation-package = [
 # override unnecessary dependencies and pin versions to override Megatron-Bridge
 # unpinned dependencies.
 override-dependencies = [
-    # Pin protobuf for now. Without the pin, adding grpcio-reflection (needed by ray.serve
-    # on Ray 2.60) lets uv move every extra to protobuf 7. Remove with grpcio-reflection.
-    "protobuf==6.33.6",
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
     # vLLM caps transformers <5.26.0. 5.26.0 is the first release with Qwen4 (qwen4_moe).
     "transformers>=5.6.1,<=5.26.0; sys_platform == 'linux'",

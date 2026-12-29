@@ -47,10 +47,7 @@ skyrl-train = [
     "accelerate",
     "torchdata",
     "omegaconf",
-    "ray==2.60.1",
-    # Since Ray 2.60, ray.serve imports grpc_reflection at module level (needed by vLLM's
-    # Ray metrics). Mirrors the root pyproject.toml; remove with Ray >= 2.61.
-    "grpcio-reflection<1.82",
+    "ray==2.61.0",
     "peft==0.21.0",
     "debugpy==1.8.0",
     "hf_transfer",
@@ -124,9 +121,6 @@ environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 override-dependencies = [
-    # Pin protobuf for now. Without the pin, grpcio-reflection (needed by ray.serve on
-    # Ray 2.60) lets uv move to protobuf 7. Mirrors the root pyproject.toml.
-    "protobuf==6.33.6",
     # torch 2.13.0+xpu pins pyzes==0.1.1, whose wheel installs a top-level `examples`
     # package. A regular package takes precedence over the repository's `examples/`
     # namespace package wherever it is on sys.path, so `examples.*` imports fail.

@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The Anyscale job uploads this working dir, so we need the PR head.
           # Fork code only reaches here after a maintainer applies the gating
           # label above; don't leave the base repo token on disk for it.

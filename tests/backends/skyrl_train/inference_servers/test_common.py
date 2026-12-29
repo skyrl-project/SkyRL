@@ -12,7 +12,21 @@ from skyrl.backends.skyrl_train.inference_servers.common import (
     get_node_ip,
     get_open_port,
     is_ipv6_address,
+    server_seed,
 )
+
+
+class TestServerSeed:
+    """Servers of a deployment must not share a seed: vLLM seeds each worker's RNG (and with it every request
+    that carries no seed) from ``--seed``, so equal seeds make servers return identical samples."""
+
+    def test_successive_servers_get_successive_seeds(self):
+        assert [server_seed(42, i) for i in range(4)] == [42, 43, 44, 45]
+
+    def test_stays_in_the_range_vllm_accepts(self):
+        # vLLM validates --seed to [0, 2**32 - 1].
+        assert server_seed(2**32 - 1, 1) == 0
+        assert server_seed(2**32 - 2, 3) == 1
 
 
 class TestGetIp:

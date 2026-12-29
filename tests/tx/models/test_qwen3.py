@@ -177,7 +177,10 @@ def test_qwen3_moe_layer_lora(ep: int, tp: int):
             x_sample = x[sample_idx : sample_idx + 1].numpy()
             output_merged, _ = moe_layer_merged(x_sample, return_router_logits=True)
 
-            assert np.allclose(output_with_lora[sample_idx : sample_idx + 1], output_merged, rtol=1e-3, atol=1e-3)
+            # The random LoRA weights give outputs of ~1e4, so fp32 rounding on a near-zero element can exceed a
+            # fixed 1e-3. Scale the absolute tolerance with the output.
+            atol = 1e-5 * float(np.abs(output_merged).max())
+            assert np.allclose(output_with_lora[sample_idx : sample_idx + 1], output_merged, rtol=1e-3, atol=atol)
 
 
 def test_qwen3_lora():

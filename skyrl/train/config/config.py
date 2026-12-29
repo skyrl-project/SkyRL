@@ -505,6 +505,10 @@ class MegatronOptimizerOffloadToDiskConfig(BaseConfig):
 
 @dataclass
 class MegatronLoraConfig(BaseConfig):
+    """Megatron LoRA settings. LoRA keeps the base model as loaded, MoE routing included: the expert
+    bias that DeepSeek-style routers move for load balancing (``e_score_correction_bias``) is frozen
+    too, with either ``merge_lora`` setting."""
+
     lora_type: str = "lora"
     """``"lora"`` or ``"canonical_lora"``.
     See https://docs.nvidia.com/nemo/megatron-bridge/0.2.0/apidocs/bridge/bridge.peft.lora.html"""
@@ -571,7 +575,9 @@ class MTPLossType(StrEnum):
     draft head's next-token prediction; they differ in the target.
 
     ``DISTRIBUTION``: the policy's own detached next-token distribution at each position (soft labels,
-    distillation). Its teacher is the full main logits, so it requires CP=1, PP=1 and no fused LM head.
+    distillation), untempered; ``mtp_kl_loss`` logs its KL part. It runs with CP (the teacher is rolled across the
+    CP ranks), PP and the fused LM head with a Triton backend (whose kernel takes the policy's hidden states as a
+    soft target).
 
     ``HARD_LABEL``: the token the policy actually generated at that position (one hard label per generated token,
     the heads' pretraining objective), a sample from the same sampler that verifies the drafts. It is scored
@@ -589,6 +595,19 @@ class MTPLossType(StrEnum):
 
 
 MTP_LOSS_TYPES = tuple(loss_type.value for loss_type in MTPLossType)
+# ``trainer.mtp.depth_attention``: see ``MTPConfig.depth_attention``.
+MTP_DEPTH_ATTENTION = ("first_depth_kv", "unrolled")
+
+
+def require_mtp_for_distribution_loss(field_name: str, loss_type: str, mtp_enabled: bool) -> None:
+    """Reject the distribution draft loss when ``trainer.mtp.enabled`` is false: that loss trains the MTP heads, and
+    with MTP off they are not built. ``field_name`` is the config path ``loss_type`` was read from."""
+    if loss_type == MTPLossType.DISTRIBUTION and not mtp_enabled:
+        raise ValueError(
+            f"{field_name}='distribution' needs trainer.mtp.enabled=true: the distribution draft loss trains the "
+            "MTP heads, which are off. Set trainer.mtp.enabled=true and trainer.mtp.loss_type='distribution', or "
+            f"leave {field_name} at 'hard_label' (the default)."
+        )
 
 
 @dataclass
@@ -837,8 +856,11 @@ class MegatronConfig(BaseConfig):
     supports resharding along the data-parallel dimension. See
     https://github.com/NVIDIA/Megatron-LM/blob/core_v0.16.0/megatron/core/optimizer/distrib_optimizer.py"""
     freeze_moe_router: bool = False
-    """If True, freeze MoE router parameters so they are not updated during training. No-op on
-    non-MoE models."""
+    """If True, keep MoE routing fixed during training: the router weights get no gradient, and the
+    expert bias that DeepSeek-style routers use for load balancing (``e_score_correction_bias``) is
+    not updated after each step. Raises with quantile balancing in its ``micro_batch`` estimation
+    scope, whose routing bias Megatron updates regardless. No-op on non-MoE models. With LoRA the
+    expert bias is frozen whether or not this is set."""
     freeze_dsa_indexer: bool = False
     """If True, freeze the dynamic-sparse-attention indexer parameters. The indexer emits top-k
     *indices*, which are not differentiable. With auxiliary indexer loss disabled, these parameters
@@ -858,15 +880,19 @@ class MegatronConfig(BaseConfig):
     mtp_loss_chunk_size: Optional[int] = 1024
     """Sequence-chunk size for the draft loss, to bound peak memory at large vocab (e.g. Qwen3.5's 248K,
     where the full-sequence softmax OOMs). ``"distribution"`` checkpoints each chunk of its full-vocab soft
-    cross-entropy (ignored when ``mtp_loss_topk`` is set); ``"hard_label"`` chunks its log-prob computation.
-    Numerically identical to no chunking. ``None`` disables it."""
+    cross-entropy (ignored when ``mtp_loss_topk`` is set or with the fused LM head, which never builds the
+    logits); ``"hard_label"`` chunks its log-prob computation. Numerically identical to no chunking. ``None``
+    disables it."""
     mtp_loss_topk: Optional[int] = None
     """If set, use a top-k approximation of the soft-CE draft loss: distill only the teacher's top-k
     tokens (renormalized), ``O(seq*k)`` memory instead of ``O(seq*vocab)`` -- fits at large vocab
     without fragmentation. Reconciled across the TP group, so it scales to any parallel size.
-    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``."""
+    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``.
+    Ignored with the fused LM head, whose distribution loss is exact, and with ``trainer.mtp.enabled=false`` (each
+    warns)."""
     mtp_loss_type: str = MTPLossType.HARD_LABEL.value
-    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
+    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``. ``"distribution"``
+    with ``trainer.mtp.enabled=false`` is rejected by ``validate_cfg``, as it is on ``trainer.mtp.loss_type``."""
     async_dist_ckpt_save: bool = False
     """Write the torch_dist checkpoint from a background process so training resumes
     immediately; the pending write is finalized at the next checkpoint and at shutdown.
@@ -1208,10 +1234,19 @@ class DPPOConfig(BaseConfig):
     """Divergence threshold for negative advantages (0.2 for TV, 0.05 for KL recommended)."""
     delta_high: float = 0.2
     """Divergence threshold for positive advantages (0.2 for TV, 0.05 for KL recommended)."""
+    ratio_cap: Optional[float] = None
+    """Cap on the importance weight ``π/μ`` of tokens inside the trust region; ``None`` leaves it uncapped.
+    With a cap ``c`` the loss is ``-A · min(r, c).detach() · log π``. Must be at least 1. See
+    https://docs.skyrl.ai/docs/algorithms/off_policy_correction#dppo-loss-and-ratio-cap."""
 
     def __post_init__(self):
         if self.dppo_type not in ["binary_tv", "binary_kl"]:
             raise ValueError("Invalid DPPO type")
+        if self.ratio_cap is not None and self.ratio_cap < 1.0:
+            raise ValueError(
+                f"ratio_cap must be at least 1 or null, got {self.ratio_cap}: "
+                "a cap below 1 down-weights tokens on which the trainer and the sampler agree."
+            )
 
 
 # see https://docs.skyrl.ai/docs/algorithms/off_policy_correction for more details
@@ -1900,23 +1935,63 @@ class MTPConfig(BaseConfig):
     num_speculative_tokens: int = 1
     """Draft depth vLLM speculates per step, independent of the trained head count. Single-head
     checkpoints (Qwen3.5/Qwen3-Next/DeepSeek-V3) reuse the one head autoregressively at depths > 1;
-    expect acceptance to decay with depth (the head is trained at depth 1)."""
+    expect acceptance to decay with depth (by default the head is trained at depth 1; see train_depths)."""
+    train_depths: int = 1
+    """Draft depths the loss trains (averaged, or weighted by ``depth_loss_gamma``). ``k > 1`` needs a
+    single-MTP-layer checkpoint and unrolls that layer ``k`` times: depth ``j`` takes the layer's depth ``j - 1``
+    output and token ``t + j``. ``depth_attention`` sets what its attention reads, and so whether depth ``j`` is
+    what vLLM computes at draft step ``j``; its default supports GLM-5.x only."""
+    depth_attention: str = "first_depth_kv"
+    """What the attention of an unrolled depth ``j >= 2`` reads (``train_depths > 1``).
+
+    ``"first_depth_kv"``: what vLLM's MTP proposer computes at draft step ``j`` for a DSA layer whose checkpoint sets
+    ``index_share_for_mtp_iteration`` (GLM-5.x). The draft steps share the layer's one KV cache, where the steps' own
+    entries are written but never read: steps ``j >= 2`` reuse step 1's sparse top-k, which indexes depth-1 entries
+    only. So the query at depth ``j``, position ``s`` (RoPE position ``s + j - 1``) attends to depth 1's keys/values
+    through depth 1's top-k for position ``s``, and runs no indexer. Needs the layer's attention to be megatron-core's
+    ``DSAttention``, with top-k index sharing (``dsa_indexer_topk_freq > 1``) under a fused ``dsa_kernel_backend``.
+    Checked at model init.
+
+    ``"unrolled"``: megatron-core's repeated-layer chain: each depth reruns the layer over the whole sequence, its
+    queries attending to its own keys (with a fresh top-k for DSA). No vLLM draft step computes exactly this. Use it
+    for checkpoints that ``"first_depth_kv"`` rejects, such as MiMo."""
+    depth_loss_gamma: Optional[float] = None
+    """Weight depth ``j``'s draft loss by ``exp(-(j - 1) / gamma)``, normalized over the depths to sum to 1.
+    ``None``: the plain mean over depths."""
     loss_weight: float = 0.1
     """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean over
     the whole mini-batch. See ``MegatronConfig.mtp_loss_weight``."""
     loss_type: str = MTPLossType.HARD_LABEL.value
-    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``."""
+    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``. ``"distribution"``
+    needs ``enabled=True``; with MTP off it is rejected when the config is built and by ``validate_cfg``."""
     lr: Optional[float] = None
     """Peak learning rate of the MTP heads, in their own Megatron optimizer parameter group; ``None`` uses the
     policy's ``optimizer_config.lr``. The group follows the policy's schedule, with ``min_lr`` at the policy's
     ``min_lr / lr`` ratio. At an RL lr such as 1e-6 a pretrained head barely moves (Adam moves each weight by
     about the lr per step), so a head that should track the policy usually needs a larger one."""
+    lr_warmup_steps: int = 0
+    """Linear warmup of the heads' own lr (needs ``lr``) over this many optimizer steps: step ``n`` sets it to
+    ``lr * n / lr_warmup_steps``; afterwards the heads follow the policy's schedule. The policy's own lr is unchanged.
+    ``0`` disables it."""
 
     def __post_init__(self) -> None:
         if self.loss_type not in MTP_LOSS_TYPES:
             raise ValueError(f"trainer.mtp.loss_type must be one of {MTP_LOSS_TYPES}, got {self.loss_type!r}.")
+        if self.train_depths < 1:
+            raise ValueError(f"trainer.mtp.train_depths must be >= 1, got {self.train_depths}")
+        if self.depth_attention not in MTP_DEPTH_ATTENTION:
+            raise ValueError(
+                f"trainer.mtp.depth_attention must be one of {MTP_DEPTH_ATTENTION}, got {self.depth_attention!r}"
+            )
+        if self.depth_loss_gamma is not None and self.depth_loss_gamma <= 0:
+            raise ValueError(f"trainer.mtp.depth_loss_gamma must be > 0 or None, got {self.depth_loss_gamma}")
         if self.lr is not None and self.lr <= 0:
             raise ValueError(f"trainer.mtp.lr must be > 0, got {self.lr}")
+        if self.lr_warmup_steps < 0 or (self.lr_warmup_steps and self.lr is None):
+            raise ValueError(
+                f"trainer.mtp.lr_warmup_steps must be >= 0 and needs trainer.mtp.lr, got {self.lr_warmup_steps}"
+            )
+        require_mtp_for_distribution_loss("trainer.mtp.loss_type", self.loss_type, self.enabled)
 
 
 # ---------------------------------------------------------------------------
@@ -2146,9 +2221,17 @@ class TrainerConfig(BaseConfig):
     ``"triton_block_sparse"``. The block-sparse backend preserves token order
     and skips wholly inactive loss-mask row tiles for SFT or RL. It can regress
     near a fully active mask; select it only after benchmarking representative
-    masks and sharding. Sample-support replay is not supported. Triton backends
-    require CUDA + triton and fall back to ``"torch"`` when unavailable.
+    masks and sharding. Under sample-support replay the recorded candidates
+    already supply the sparsity, so the row mask and spans are not built.
+    Triton backends require CUDA + Triton; import and execution errors propagate.
     Ignored unless ``fused_lm_head_logprob`` is true."""
+    fused_lm_head_block_sparse_forward_only: bool = False
+    """Also run forward-only log-prob passes (old/ref policy, Tinker ``forward``)
+    block-sparse under ``"triton_block_sparse"``. Off by default: forward-only
+    passes stay dense so every position gets a real log-prob. When on, positions
+    with ``loss_mask == 0`` return 0.0, which is safe for SkyRL's trainer (its
+    consumers mask by ``loss_mask``) but not for API callers reading every
+    position. Ignored for other backends."""
 
     grafana_annotations: GrafanaAnnotationsConfig = field(default_factory=GrafanaAnnotationsConfig)
     """Optional Grafana run annotation publishing, disabled by default."""

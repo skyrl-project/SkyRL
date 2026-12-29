@@ -78,6 +78,9 @@ def create_inference_servers(
     :class:`ServerGroup` per engine (each with ``data_parallel_size``
     servers).  When ``enable_pd=True``, prefill and decode groups are
     created separately and the router is configured for PD disaggregation.
+    Each server is seeded with ``server_seed(cli_args.seed, index)``, where
+    ``index`` is its position in the deployment: engine groups in order, or
+    prefill groups followed by decode groups when ``enable_pd`` is set.
 
     Args:
         ie_cfg: Inference engine config.
@@ -145,6 +148,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=copy.deepcopy(prefill_cli_args),
                 num_servers=ie_cfg.data_parallel_size,
+                seed_offset=i * servers_per_group,
                 start_port=start_port + i * servers_per_group * SERVER_PORT_STRIDE,
                 placement_group=prefill_pg,
                 placement_group_bundle_offset=i * gpus_per_server * servers_per_group,
@@ -167,6 +171,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=copy.deepcopy(decode_cli_args),
                 num_servers=ie_cfg.data_parallel_size,
+                seed_offset=(num_prefill + i) * servers_per_group,
                 start_port=start_port + (num_prefill + i) * servers_per_group * SERVER_PORT_STRIDE,
                 placement_group=decode_pg,
                 placement_group_bundle_offset=decode_bundle_offset + i * gpus_per_server * servers_per_group,
@@ -241,6 +246,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=cli_args,
                 num_servers=ie_cfg.data_parallel_size,
+                seed_offset=i * ie_cfg.data_parallel_size,
                 placement_group=placement_group,
                 start_port=start_port + i * ie_cfg.data_parallel_size * SERVER_PORT_STRIDE,
                 enable_dp=ie_cfg.data_parallel_size > 1,

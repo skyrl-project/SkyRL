@@ -2,6 +2,7 @@
 Server Group - manages server actors with placement groups.
 """
 
+import copy
 import logging
 from argparse import Namespace
 from typing import Any, List, Optional, Type, Union
@@ -13,6 +14,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from skyrl.backends.skyrl_train.inference_servers.common import (
     SERVER_PORT_STRIDE,
     ServerInfo,
+    server_seed,
 )
 from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     build_engine_runtime_env,
@@ -54,6 +56,7 @@ class ServerGroup:
         start_port: int = 8000,
         placement_group: Optional[ResolvedPlacementGroup] = None,
         placement_group_bundle_offset: int = 0,
+        seed_offset: int = 0,
         enable_dp: bool = False,
         enable_pd: bool = False,
         nixl_side_channel_base: int = 5600,
@@ -75,6 +78,9 @@ class ServerGroup:
             placement_group_bundle_offset: Offset for bundle indices when using
                 external placement group (e.g., if training uses first N
                 bundles).
+            seed_offset: Index of this group's first server in the deployment;
+                server ``j`` of the group is seeded with
+                ``server_seed(cli_args.seed, seed_offset + j)``.
             enable_dp: Enable data parallelism across servers.
             enable_pd: Enable prefill-decode disaggregation.
             nixl_side_channel_base: Base port for NIXL side channels. Each
@@ -113,6 +119,7 @@ class ServerGroup:
         self._num_servers = num_servers
         self._start_port = start_port
         self._bundle_offset = placement_group_bundle_offset
+        self._seed_offset = seed_offset
         self._enable_dp = enable_dp
         self._enable_pd = enable_pd
         self._nixl_side_channel_base = nixl_side_channel_base
@@ -223,8 +230,15 @@ class ServerGroup:
                 **self._server_actor_kwargs,
             )
 
+            # Each server samples with its own seed; a shared seed makes servers return identical samples for
+            # the same prompt. The caller keeps its Namespace unchanged.
+            cli_args = self._cli_args
+            base_seed = getattr(self._cli_args, "seed", None)
+            if base_seed is not None:
+                cli_args = copy.copy(self._cli_args)
+                cli_args.seed = server_seed(base_seed, self._seed_offset + server_idx)
             actor = ServerActorClass.remote(
-                self._cli_args,
+                cli_args,
                 self._start_port + server_idx * SERVER_PORT_STRIDE,
                 server_idx=server_idx,
                 bundle_indices=bundle_indices,

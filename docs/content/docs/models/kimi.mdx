@@ -55,7 +55,8 @@ Every node needs the repo, the venv, the HF cache and the BF16 masters at the sa
 
    ```bash
    export RAY_RUNTIME_ENV_HOOK=ray._private.runtime_env.uv_runtime_env_hook.hook
-   # head
+   # head: create the Ray token, then copy ~/.ray/auth_token to the same path on the worker
+   uv run --no-sync --extra megatron ray get-auth-token --generate > /dev/null
    uv run --no-sync --extra megatron ray start --head --port=6379 --num-gpus=8
    # worker
    uv run --no-sync --extra megatron ray start --address=<head-ip>:6379 --num-gpus=8
