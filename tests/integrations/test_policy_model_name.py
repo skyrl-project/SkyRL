@@ -19,13 +19,6 @@ ENTRYPOINTS = [
         "policy_model_name",
     ),
     (
-        "harbor",
-        "examples.train_integrations.harbor.entrypoints.main_harbor_generate",
-        "HarborGenerateExp",
-        "HarborGenerator",
-        "policy_model_name",
-    ),
-    (
         "verifiers",
         "examples.train_integrations.verifiers.entrypoints.main_verifiers",
         "VerifiersEntrypoint",
@@ -68,6 +61,23 @@ def test_entrypoints_name_the_policy(
     getattr(main, experiment).get_generator(SimpleNamespace(cfg=cfg), cfg, None, None)
 
     assert [kwargs[argument] for kwargs in built] == [expected]
+
+
+def test_harbor_generate_names_the_base_model(monkeypatch) -> None:
+    """It never trains, so with LoRA no adapter is loaded that it could request."""
+    pytest.importorskip("harbor")
+    main = importlib.import_module("examples.train_integrations.harbor.entrypoints.main_harbor_generate")
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.strategy = "fsdp"
+    cfg.trainer.policy.model.lora.rank = 32
+    cfg.generator.inference_engine.served_model_name = "policy"
+    cfg.harbor_trial_config = {}
+    built = []
+    monkeypatch.setattr(main, "HarborGenerator", lambda **kwargs: built.append(kwargs))
+
+    main.HarborGenerateExp.get_generator(SimpleNamespace(cfg=cfg), cfg, None, None)
+
+    assert [kwargs["policy_model_name"] for kwargs in built] == ["policy"]
 
 
 @pytest.mark.parametrize("policy_model_name,expected", [(None, "policy"), ("skyrl-lora", "skyrl-lora")])

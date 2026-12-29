@@ -8,7 +8,6 @@ import ray
 import asyncio
 from loguru import logger
 
-from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
 from skyrl.train.entrypoints.main_base import BasePPOExp
@@ -36,7 +35,8 @@ class HarborGenerateExp(BasePPOExp):
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
             max_seq_len=cfg.trainer.algorithm.max_seq_len,
-            policy_model_name=resolve_policy_model_name(cfg),
+            # Nothing is trained or synced here, so no adapter is ever loaded: sample from the base model.
+            policy_model_name=cfg.generator.inference_engine.served_model_name,
         )
 
     def _setup_generator(self):
