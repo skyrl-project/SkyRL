@@ -37,6 +37,7 @@ skyrl/backends/skyrl_train/weight_sync/
     ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL; warns on a libfabric < 2.6.0amzn1.0 (issue 2850)
     ├── sharded_rdt_trainer.py  # vendored: trainer engine + the _RDTProducerServer sidecar
     ├── sharded_rdt_engine.py   # vendored: consumer engine (runs in the vLLM worker)
+    ├── sharded_rdt_checksum.py # per-blob checksum trailer (SKYRL_RDT_CHECKSUM=1)
     ├── sharded_rdt_common.py   # vendored: RdtRouter, op-chain allowlist, buffer sizing
     └── sharded_rdt_fake.py     # vendored: FakeRDTTensor placeholders for the bake
 ```
@@ -496,7 +497,7 @@ would otherwise block in the inference-side init RPC while the other ranks spin 
 collectives, and the sidecars could not finish NIXL agent creation because libfabric's
 CUDA probe blocks behind the spinning kernels. Consumers **bake** a static pull plan at
 init by driving `model.load_weights` against `FakeRDTTensor` placeholders, so per-sync
-`update_info` is empty.
+`update_info` is empty (with checksums on, it carries the sync id).
 
 Per sync the trainer walks its owned gather groups (`layerwise_groups`, one group per
 decoder layer); each group is gathered, packed into a CUDA-IPC ring slot and published to
@@ -510,7 +511,9 @@ Knobs are `SKYRL_RDT_*` env vars, forwarded to every Ray worker by
 `prepare_runtime_environment`: `SKYRL_RDT_LOOKAHEAD` (gather credit depth, default 1),
 `SKYRL_RDT_NUM_BUFFERS` (ring depth K, default 2), `SKYRL_RDT_STACKED_EXPERTS`,
 `SKYRL_RDT_EXPORT_RING`, `SKYRL_RDT_GC_FREEZE`, `SKYRL_RDT_SHARE_SLOTS`,
-`SKYRL_RDT_STALL_TIMEOUT_S`, `SKYRL_RDT_BUFFER_PRESIZE_GB`, and
+`SKYRL_RDT_STALL_TIMEOUT_S`, `SKYRL_RDT_BUFFER_PRESIZE_GB`,
+`SKYRL_RDT_CHECKSUM=1` (append a GPU checksum and the blob's identity to every packed pull; the
+workers check them and `finish_weight_update` fails on a mismatch; producer -> worker hop only), and
 `SKYRL_RDT_VERIFY_STACKED=1` (a one-off numeric check of the stacked source's
 expert tensors against the bridge's per-expert export, on the first iteration).
 The
