@@ -140,6 +140,61 @@ def test_compute_reinforce_plus_plus_outcome_advantage_gamma():
     assert adv.shape == token_level_rewards.shape
 
 
+def test_masked_mean_ignores_masked_nonfinite_value():
+    """A masked-out non-finite entry must not leak into masked_mean."""
+    values = torch.tensor([[1.0, float("nan"), 2.0]])
+    mask = torch.tensor([[1.0, 0.0, 1.0]])
+    result = masked_mean(values, mask)
+    assert torch.isfinite(result), f"masked_mean is non-finite: {result}"
+    assert torch.allclose(result, torch.tensor(1.5))
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")])
+def test_compute_reinforce_plus_plus_outcome_advantage_quarantines_nonfinite_rewards(bad_value):
+    """A non-finite reward must not poison the advantages of unrelated rows."""
+    mask = torch.ones((4, 2), dtype=torch.float32)
+    rewards = torch.tensor([[0.0, 1.0], [0.0, 2.0], [0.0, 3.0], [0.0, 4.0]])
+    clean_adv, _ = compute_reinforce_plus_plus_outcome_advantage(rewards[1:], mask[1:], gamma=1.0)
+
+    poisoned = rewards.clone()
+    poisoned[0, 1] = bad_value
+    adv, ret = compute_reinforce_plus_plus_outcome_advantage(poisoned, mask, gamma=1.0)
+
+    assert torch.isfinite(adv[1:]).all(), f"unrelated rows became non-finite: {adv}"
+    assert torch.allclose(adv[1:], clean_adv)
+    assert torch.count_nonzero(adv[0]) == 0
+    assert torch.count_nonzero(ret[0]) == 0
+
+
+def test_compute_reinforce_plus_plus_outcome_advantage_ignores_masked_nonfinite_row():
+    """A non-finite entry in a masked-out row must not poison the remaining rows."""
+    mask = torch.ones((4, 2), dtype=torch.float32)
+    mask[0] = 0.0
+    rewards = torch.tensor([[0.0, float("nan")], [0.0, 2.0], [0.0, 3.0], [0.0, 4.0]])
+    clean_adv, _ = compute_reinforce_plus_plus_outcome_advantage(rewards[1:], mask[1:], gamma=1.0)
+
+    adv, _ = compute_reinforce_plus_plus_outcome_advantage(rewards, mask, gamma=1.0)
+
+    assert torch.isfinite(adv[1:]).all(), f"unrelated rows became non-finite: {adv}"
+    assert torch.allclose(adv[1:], clean_adv)
+    assert torch.count_nonzero(adv[0]) == 0
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")])
+def test_compute_reinforce_plus_plus_outcome_advantage_ignores_nonfinite_padding(bad_value):
+    """A non-finite reward in a padding slot after EOS must not poison active positions."""
+    mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
+    rewards = torch.tensor([[0.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 3.0, 0.0]])
+    clean_adv, _ = compute_reinforce_plus_plus_outcome_advantage(rewards, mask, gamma=1.0)
+
+    poisoned = rewards.clone()
+    poisoned[0, 2] = bad_value
+    adv, _ = compute_reinforce_plus_plus_outcome_advantage(poisoned, mask, gamma=1.0)
+
+    assert torch.isfinite(adv).all(), f"padding value leaked into advantages: {adv}"
+    assert torch.allclose(adv, clean_adv)
+
+
 def test_compute_rloo_outcome_advantage_basic():
     """RLOO should produce leave-one-out centered scores per group, broadcast across tokens."""
     # Three groups: [6.0, 3.0] -> [3.0, -3.0], [9.0, 12.0] -> [-3.0, 3.0]

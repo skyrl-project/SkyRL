@@ -1338,17 +1338,34 @@ def compute_reinforce_plus_plus_outcome_advantage(
         - returns: Float[torch.Tensor, "batch_size response_len"]
     """
     with torch.no_grad():
+        # Drop rows carrying a non-finite reward at an active position so a
+        # single bad reward cannot poison the batch-wide whitening. Replace any
+        # non-finite reward with zero before the return loop, including at
+        # inactive positions, so NaN * 0 cannot carry a padding value into
+        # active positions.
+        active_valid = (~response_mask.bool()) | torch.isfinite(token_level_rewards)
+        row_finite = active_valid.all(dim=1, keepdim=True)
+        effective_mask = response_mask * row_finite.to(response_mask.dtype)
+        safe_rewards = torch.where(
+            torch.isfinite(token_level_rewards), token_level_rewards, torch.zeros_like(token_level_rewards)
+        )
+
         returns = torch.zeros_like(token_level_rewards)
         running_return = 0
 
         for t in reversed(range(token_level_rewards.shape[1])):
-            running_return = token_level_rewards[:, t] + gamma * running_return
+            running_return = safe_rewards[:, t] + gamma * running_return
             returns[:, t] = running_return
             # Reset after EOS
-            running_return = running_return * response_mask[:, t]
+            running_return = running_return * effective_mask[:, t]
 
-        advantages = masked_whiten(returns, response_mask)
-        advantages = advantages * response_mask
+        returns = returns * row_finite.to(returns.dtype)
+
+        if effective_mask.sum() <= 1:
+            advantages = torch.zeros_like(returns)
+        else:
+            advantages = masked_whiten(returns, effective_mask)
+            advantages = torch.where(effective_mask.bool(), advantages, torch.zeros_like(advantages))
 
     return advantages, returns
 

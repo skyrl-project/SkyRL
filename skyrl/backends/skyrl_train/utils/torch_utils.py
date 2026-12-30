@@ -158,7 +158,9 @@ def masked_mean(tensor: torch.Tensor, mask: torch.Tensor | None, dim: int | None
     """Compute the mean of tensor elements, optionally masked and reduced along a dimension."""
     if mask is None:
         return tensor.mean(axis=dim)
-    return (tensor * mask).sum(axis=dim) / mask.sum(axis=dim).clamp(min=1.0)
+    # torch.where keeps a masked-out non-finite entry from turning mask * tensor into NaN.
+    masked = torch.where(mask.bool(), tensor * mask, torch.zeros_like(tensor))
+    return masked.sum(axis=dim) / mask.sum(axis=dim).clamp(min=1.0)
 
 
 def safe_exp_delta(delta: torch.Tensor, clip: float = 20.0, out_dtype=None) -> torch.Tensor:
