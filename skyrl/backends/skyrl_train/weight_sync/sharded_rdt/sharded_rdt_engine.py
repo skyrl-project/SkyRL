@@ -1511,11 +1511,19 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._trailer_checks.append((item.chunk, read_trailer(item.blob, item.chunk.pack_bytes)))
 
     def _raise_trailer_mismatches(self) -> None:
-        """Fail the sync if any chunk's trailer was wrong. The chunk is already in
-        the model by then, so this must run before the sync is finalized."""
-        checks, self._trailer_checks = self._trailer_checks, []
-        if not checks:
+        """Fail the sync if any chunk's trailer was wrong, or was not checked. The
+        chunk is already in the model by then, so this must run before the sync is
+        finalized."""
+        if not self._checksum:
             return
+        checks, self._trailer_checks = self._trailer_checks, []
+        planned = sum(1 for c in self._cached_plan.chunks if c.keys)
+        if len(checks) != planned:
+            raise RuntimeError(
+                f"Sharded RDT checksums are on, but sync {self._sync_id} checked {len(checks)} of {planned} chunks."
+            )
+        if not checks:
+            return  # this worker pulls nothing
         errors = []
         for (chunk, _), (checksum, *received) in zip(checks, torch.stack([t for _, t in checks]).tolist()):
             expected = (checksum, self._sync_id, chunk.owner, chunk.seq)

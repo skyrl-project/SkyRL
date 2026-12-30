@@ -4,7 +4,9 @@ No Ray, NIXL or GPU: the blob the producer returns is handed to the consumer dir
 PyTorch reference.
 """
 
+import contextlib
 import gc
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -22,6 +24,7 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum imp
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_engine import (  # noqa: E402
     SkyRLShardedRDTWeightTransferEngine,
     SkyRLShardedRDTWeightTransferUpdateInfo,
+    _CallPlan,
     _Chunk,
     _ProcItem,
 )
@@ -70,10 +73,16 @@ def _consumer(sync_id):
     engine._checksum = True
     engine._sync_id = sync_id
     engine._trailer_checks = []
+    # What drain_pending reads, with the background threads not started.
+    engine._proc_queue = engine._quant_queue = engine._proc_stream = engine._quant_stream = None
+    engine._proc_error = None
+    engine._pending_frees = []
+    engine._completed_syncs = 0
     return engine
 
 
 def _check(engine, blob, chunk):
+    engine._cached_plan = _CallPlan(chunks=[chunk], pre_free=[])
     engine._queue_trailer_check(_ProcItem(chunk=chunk, results={}, slot=0, blob=blob))
     engine._raise_trailer_mismatches()
 
@@ -138,6 +147,58 @@ def test_blob_of_another_producer_fails(make_server):
     chunk.owner = RANK + 1
     with pytest.raises(RuntimeError, match=r"\): owner: expected 4, got 3$"):
         _check(_consumer(7), blob, chunk)
+
+
+@pytest.fixture
+def process_on_cpu(monkeypatch):
+    """Run the real ``_process_item`` without CUDA. Returns the number of queued checks at each slot release."""
+    monkeypatch.setattr(torch.cuda, "device", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda *a: contextlib.nullcontext())
+
+    def process(engine, blob, chunk):
+        released_with = []
+
+        class Event:
+            def record(self, stream):
+                released_with.append(len(engine._trailer_checks))
+
+        engine.device = torch.device("cpu")
+        engine._slot_read_done = [Event()]
+        engine._slot_done = [0]
+        engine._slot_cv = threading.Condition()
+        engine._cached_plan = _CallPlan(chunks=[chunk], pre_free=[])
+        engine._process_item(_ProcItem(chunk=chunk, results={}, slot=0, blob=blob))
+        return released_with
+
+    return process
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_a_sync_runs_the_check(make_server, process_on_cpu, corrupt):
+    """Through the two methods a sync runs. The check is queued before the slot is released for the next read."""
+    server = make_server(checksum=True)
+    server.begin_sync(1, [0], 7)
+    (blob,) = server.rdt_produce_weights_batched(SPECS, consumer_id=0, seq=0)
+    if corrupt:
+        blob[0] ^= 1
+    engine = _consumer(7)
+    assert process_on_cpu(engine, blob, _chunk()) == [1]
+    with pytest.raises(RuntimeError, match="checksum mismatch") if corrupt else contextlib.nullcontext():
+        engine.drain_pending()
+
+
+def test_unchecked_chunks_fail_the_sync():
+    engine = _consumer(7)
+    engine._cached_plan = _CallPlan(chunks=[_chunk(0), _chunk(1)], pre_free=[])
+    with pytest.raises(RuntimeError, match="checked 0 of 2 chunks"):
+        engine.drain_pending()
+
+
+def test_drain_ignores_checks_when_off():
+    engine = _consumer(None)
+    engine._checksum = False
+    engine._cached_plan = _CallPlan(chunks=[_chunk()], pre_free=[])
+    engine.drain_pending()
 
 
 def test_off_by_default(make_server):
