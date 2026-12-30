@@ -11,6 +11,7 @@ from loguru import logger
 from pathlib import Path
 from typing import Any, Dict
 
+from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.entrypoints.main_base import BasePPOExp
 from skyrl.train.config import SkyRLTrainConfig, GeneratorConfig, get_config_as_yaml_str
 from skyrl.train.utils import validate_cfg
@@ -103,6 +104,7 @@ class HarborExp(BasePPOExp):
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
             max_seq_len=cfg.trainer.algorithm.max_seq_len,
+            policy_model_name=resolve_policy_model_name(cfg),
         )
 
     def get_train_dataset(self):

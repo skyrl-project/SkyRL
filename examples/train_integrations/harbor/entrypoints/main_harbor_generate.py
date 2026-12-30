@@ -35,6 +35,8 @@ class HarborGenerateExp(BasePPOExp):
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
             max_seq_len=cfg.trainer.algorithm.max_seq_len,
+            # Nothing is trained or synced here, so no adapter is ever loaded: sample from the base model.
+            policy_model_name=cfg.generator.inference_engine.served_model_name,
         )
 
     def _setup_generator(self):

@@ -86,6 +86,7 @@ class HarborExp(BasePPOExp):
             inference_engine_client=inference_engine_client,
             tokenizer=tokenizer,
             max_seq_len=cfg.trainer.algorithm.max_seq_len,
+            policy_model_name=resolve_policy_model_name(cfg),
         )
 
     def get_train_dataset(self):
@@ -116,7 +117,7 @@ When `HarborGenerator` is created, it:
 
 1. Uses SkyRL's router deployment as the `base_url` for generation requests.
 2. Converts the Harbor YAML config into a Python dict (the **config template**).
-3. Injects the model name (`hosted_vllm/{served_model_name}`) and API base URL (`{base_url}/v1`) into the template. These stay constant across all trials.
+3. Injects the model name (`hosted_vllm/{policy_model_name}`: `served_model_name`, or the adapter when LoRA adapters are synced) and API base URL (`{base_url}/v1`) into the template. These stay constant across all trials.
 4. Creates a rate limiter from the `generator.rate_limit` config (passed via `generator.rate_limit.*` overrides, separate from the Harbor TrialConfig).
 
 ### Per-Batch Generation
