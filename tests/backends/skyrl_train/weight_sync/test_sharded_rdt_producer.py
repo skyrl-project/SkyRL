@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from functools import cached_property
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,6 +37,9 @@ pytest.importorskip("vllm", reason="the SkyRL sharded_rdt trainer imports vllm a
 pytestmark = pytest.mark.vllm
 
 import skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_trainer as trainer_mod  # noqa: E402
+from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.rdt_send import (  # noqa: E402
+    MegatronStackedWeightSource,
+)
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_base import (  # noqa: E402
     GroupedWeightSource,
     ParamMeta,
@@ -900,6 +904,107 @@ class TestExportRingSlotSafety:
             assert (
                 rec["slot"] not in rec["live"].values()
             ), f"slot {rec['slot']} was already held by a live group: {rec}"
+
+    def test_a_stack_buffer_is_never_rewritten_while_its_group_is_still_live(
+        self, server_factory, gather_engine, monkeypatch
+    ):
+        """The Megatron source stacks a layer's experts into its own reused buffers,
+        which are exported directly. Group 1 stays live while groups 2 and 3 are
+        published and freed, so a modular buffer choice gives group 3 its buffer."""
+        monkeypatch.setattr(trainer_mod, "_EXPORT_RING_MAX_BYTES", 0)  # export every storage directly
+        shared: dict[int, torch.Tensor] = {}  # "CUDA IPC": the same memory, found by address
+
+        def _reduce(base):
+            shared[base.data_ptr()] = base
+            return None, (base.data_ptr(), None, None, None, None, None, -1, None)
+
+        monkeypatch.setattr(trainer_mod, "reduce_tensor", _reduce)
+        monkeypatch.setattr(trainer_mod, "rebuild_cuda_tensor", lambda ptr, *_a: shared[ptr])
+
+        n_groups = 5
+        src = MegatronStackedWeightSource.__new__(MegatronStackedWeightSource)
+        src._stack_ring, src._stack_ring_pos, src._stack_ring_depth, src._stack_ring_on = {}, 0, 2, True
+
+        def _iter_groups():
+            for gi in range(n_groups):
+                stack = src._stack_into_ring("fc1", [torch.full((4,), float(gi))] * 2)
+                src._stack_ring_pos += 1
+                yield [f"model.layers.{gi}.w"], [stack]
+
+        src.iter_groups = _iter_groups
+        server = server_factory(gather_lookahead=1)
+        engine = gather_engine(server, n_groups, lookahead=1)
+        engine.source = src
+        served: dict[int, set] = {}
+
+        def _serve(gi):
+            name = f"model.layers.{gi}.w"
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with server._cache_cond:
+                    if name in server._cache:
+                        served[gi] = set(server._cache[name].flatten().tolist())
+                        return
+                time.sleep(0.002)
+
+        def _consumer():
+            _serve(0)
+            server.free_group(0)
+            for gi in (2, 3):
+                _serve(gi)
+                server.free_group(gi)
+            _serve(4)  # group 1 is still live here, and its buffer must be intact
+            _serve(1)
+            server.free_group(1)
+            server.free_group(4)
+
+        consumer = threading.Thread(target=_consumer, daemon=True)
+        consumer.start()
+        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        consumer.join(timeout=15)
+
+        assert served == {gi: {float(gi)} for gi in range(n_groups)}
+
+
+class TestWritesFinishBeforePublish:
+    """The producer reads a published group from another process, so the trainer's
+    GPU writes must be finished first (see `_wait_for_writes`)."""
+
+    @pytest.mark.parametrize("max_ring_bytes", [0, 64 << 20], ids=["direct", "ring"])
+    def test_every_publish_follows_a_wait_on_its_tensors(self, server_factory, monkeypatch, max_ring_bytes):
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
+        monkeypatch.setattr(
+            trainer_mod, "reduce_tensor", lambda base: (None, (base.numel(), None, None, None, None, None, -1, None))
+        )
+        monkeypatch.setattr(trainer_mod, "_EXPORT_RING_MAX_BYTES", max_ring_bytes)
+        server = server_factory(gather_lookahead=1)
+        engine = _loop_engine(server, 3, lookahead=1)
+        events: list[tuple] = []
+        engine._wait_for_writes = lambda refs: events.append(("wait", *refs))
+        publish = engine._publish_async
+
+        def _publish_and_free(gi, entries):
+            events.append(("publish", *entries[1]))
+            out = publish(gi, entries)
+            server.free_group(gi)
+            return out
+
+        engine._publish_async = _publish_and_free
+        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        assert events == [(what, f"model.layers.{gi}.w") for gi in range(3) for what in ("wait", "publish")]
+
+    def test_the_wait_synchronizes_the_current_stream_of_each_device(self, monkeypatch):
+        synced: list[str] = []
+        monkeypatch.setattr(
+            torch.cuda, "current_stream", lambda device: SimpleNamespace(synchronize=lambda: synced.append(device))
+        )
+        refs = {
+            "a": SimpleNamespace(is_cuda=True, device="cuda:0"),
+            "b": SimpleNamespace(is_cuda=True, device="cuda:0"),
+            "c": SimpleNamespace(is_cuda=False, device="cpu"),
+        }
+        SkyRLShardedRDTTrainerWeightTransferEngine._wait_for_writes(refs)
+        assert synced == ["cuda:0"]
 
 
 @pytest.fixture
