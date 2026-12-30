@@ -44,6 +44,8 @@ from vllm.distributed.weight_transfer.base import (
     materialize_full_tensor,
 )
 
+from skyrl.backends.skyrl_train.utils.device import device_module
+
 __all__ = [
     "FsdpWeightSource",
     "LoraAdapterWeightSource",
@@ -127,9 +129,9 @@ class FsdpWeightSource(WeightSource):
         return [ParamMeta(f"{self._prefix}{key}", self._dtype, tuple(param.shape)) for key, param in sd.items()]
 
     def iter_full(self) -> Iterator[Tuple[str, torch.Tensor]]:
-        # The caller selects this rank's CUDA device before iterating; a worker
+        # The caller selects this rank's device before iterating; a worker
         # thread does not inherit it (see Worker._weight_sync_thread).
-        device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        device = device_module().current_device() if device_module().is_available() else None
         for key, param in self._model.state_dict().items():
             if device is not None:
                 param = param.to(device, non_blocking=True)
@@ -193,7 +195,7 @@ class MegatronWeightSource(WeightSource):
 
     def iter_full(self) -> Iterator[Tuple[str, torch.Tensor]]:
         # See FsdpWeightSource.iter_full on the device.
-        device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        device = device_module().current_device() if device_module().is_available() else None
         for name, tensor in self._export():
             dtype = self._wire_dtype(tensor)
             full = tensor.to(device=device, dtype=dtype, non_blocking=True).detach().contiguous()
@@ -447,7 +449,7 @@ class LoraAdapterWeightSource(WeightSource):
     def iter_full(self) -> Iterator[Tuple[str, torch.Tensor]]:
         to_send, _, _ = self._prepared_state()
         # See FsdpWeightSource.iter_full on the device.
-        device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        device = device_module().current_device() if device_module().is_available() else None
         try:
             for name, tensor in to_send.items():
                 # Cast here, so what the receiver stages is already in the wire

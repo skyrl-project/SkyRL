@@ -29,6 +29,7 @@ from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
 )
 
+from skyrl.backends.skyrl_train.utils.device import device_type
 from skyrl.backends.skyrl_train.weight_sync.control_plane import (
     SkyrlWeightSyncClient,
     nccl_init_payloads,
@@ -105,18 +106,22 @@ def _build_skyrl_nccl_trainer() -> "tuple[type, type]":
     refuses a duplicate name, and the factory dispatches on the init info's
     ``backend`` ClassVar, so the subclassed init info carries the new key.
     """
-    from vllm.distributed.weight_transfer.nccl_engine import (
-        NCCLTrainerInitInfo,
-        NCCLTrainerWeightTransferEngine,
-    )
+    from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+    if device_type() == "xpu":
+        from skyrl.backends.skyrl_train.weight_sync.xpu_engines import (
+            XCCLTrainerWeightTransferEngine as BaseEngine,
+        )
+    else:
+        from vllm.distributed.weight_transfer.nccl_engine import (
+            NCCLTrainerWeightTransferEngine as BaseEngine,
+        )
 
     @dataclass
     class SkyrlNCCLTrainerInitInfo(NCCLTrainerInitInfo):
         backend: ClassVar[str] = SKYRL_NCCL_TRAINER_BACKEND
 
-    class SkyrlNCCLTrainerWeightTransferEngine(
-        SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, NCCLTrainerWeightTransferEngine
-    ):
+    class SkyrlNCCLTrainerWeightTransferEngine(SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, BaseEngine):
         init_info_cls = SkyrlNCCLTrainerInitInfo
 
         def send_weights(self) -> None:
@@ -132,18 +137,22 @@ def _build_skyrl_nccl_trainer() -> "tuple[type, type]":
 
 def _build_skyrl_ipc_trainer() -> "tuple[type, type]":
     """vLLM's IPC trainer engine plus the SkyRL capability declarations."""
-    from vllm.distributed.weight_transfer.ipc_engine import (
-        IPCTrainerInitInfo,
-        IPCTrainerWeightTransferEngine,
-    )
+    from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+    if device_type() == "xpu":
+        from skyrl.backends.skyrl_train.weight_sync.xpu_engines import (
+            SharedMemoryTrainerWeightTransferEngine as BaseEngine,
+        )
+    else:
+        from vllm.distributed.weight_transfer.ipc_engine import (
+            IPCTrainerWeightTransferEngine as BaseEngine,
+        )
 
     @dataclass
     class SkyrlIPCTrainerInitInfo(IPCTrainerInitInfo):
         backend: ClassVar[str] = SKYRL_IPC_TRAINER_BACKEND
 
-    class SkyrlIPCTrainerWeightTransferEngine(
-        SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, IPCTrainerWeightTransferEngine
-    ):
+    class SkyrlIPCTrainerWeightTransferEngine(SkyrlDraftSessionMixin, SkyrlTrainerCapabilities, BaseEngine):
         init_info_cls = SkyrlIPCTrainerInitInfo
 
     return SkyrlIPCTrainerInitInfo, SkyrlIPCTrainerWeightTransferEngine

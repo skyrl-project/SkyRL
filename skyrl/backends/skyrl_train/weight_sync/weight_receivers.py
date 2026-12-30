@@ -29,6 +29,8 @@ from typing import Any, Iterator
 
 import torch
 
+from skyrl.backends.skyrl_train.utils.device import device_type
+
 logger = logging.getLogger(__name__)
 
 SKYRL_NCCL_BACKEND = "skyrl_nccl"
@@ -331,18 +333,32 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
 
 
 def _build_skyrl_nccl_engine() -> type:
-    from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+    if device_type() == "xpu":
+        from skyrl.backends.skyrl_train.weight_sync.xpu_engines import (
+            XCCLWeightTransferEngine as BaseEngine,
+        )
+    else:
+        from vllm.distributed.weight_transfer.nccl_engine import (
+            NCCLWeightTransferEngine as BaseEngine,
+        )
 
-    class SkyrlNCCLWeightTransferEngine(SkyrlReceiveLifecycleMixin, NCCLWeightTransferEngine):
+    class SkyrlNCCLWeightTransferEngine(SkyrlReceiveLifecycleMixin, BaseEngine):
         """vLLM's dense NCCL receive engine plus SkyRL receive targets."""
 
     return SkyrlNCCLWeightTransferEngine
 
 
 def _build_skyrl_ipc_engine() -> type:
-    from vllm.distributed.weight_transfer.ipc_engine import IPCWeightTransferEngine
+    if device_type() == "xpu":
+        from skyrl.backends.skyrl_train.weight_sync.xpu_engines import (
+            SharedMemoryWeightTransferEngine as BaseEngine,
+        )
+    else:
+        from vllm.distributed.weight_transfer.ipc_engine import (
+            IPCWeightTransferEngine as BaseEngine,
+        )
 
-    class SkyrlIPCWeightTransferEngine(SkyrlReceiveLifecycleMixin, IPCWeightTransferEngine):
+    class SkyrlIPCWeightTransferEngine(SkyrlReceiveLifecycleMixin, BaseEngine):
         """vLLM's CUDA IPC receive engine plus SkyRL receive targets."""
 
         def skyrl_release_receive_buffers(self) -> None:

@@ -15,7 +15,12 @@ import torch
 
 pytest.importorskip("vllm", reason="native trainer engines require the vLLM wheel")
 
-pytestmark = pytest.mark.vllm
+from skyrl.backends.skyrl_train.utils.device import device_type  # noqa: E402
+
+pytestmark = [
+    pytest.mark.vllm,
+    pytest.mark.skipif(device_type() == "xpu", reason="XPU coverage in test_xpu_engines.py"),
+]
 
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource  # noqa: E402
 from vllm.distributed.weight_transfer.packed_tensor import PackedIpcChunk  # noqa: E402
