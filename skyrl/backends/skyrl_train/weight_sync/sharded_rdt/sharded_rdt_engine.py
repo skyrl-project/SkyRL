@@ -76,8 +76,6 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common impor
     RdtRouter,
     buffer_alloc_bytes,
     check_ray_rdt_version,
-    count_lanes,
-    share_group_of,
 )
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_fake import (
     BakeSink,
@@ -287,11 +285,6 @@ class SkyRLShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     ``sharded_rdt_checksum``). Must match the producer's setting: the trailer is
     part of the blob's size."""
 
-    serve_share_width: int = 0
-    """The producers' ``workers_per_replica``. It fixes the share group they stamp
-    into the trailer. The router cannot supply it: the router carves per
-    deployment even when slot sharing is off."""
-
 
 @dataclass
 class SkyRLShardedRDTWeightTransferUpdateInfo(WeightTransferUpdateInfo):
@@ -342,7 +335,6 @@ class SkyRLShardedRDTWeightTransferEngine(
 
     # Checksum state (see sharded_rdt_checksum), set at init when enabled.
     _checksum = False
-    _serve_share_group = 0  # the group the producers stamp for this worker
     _sync_id: int | None = None
     # This sync's (chunk, ``read_trailer`` result on the GPU), appended by the
     # scatter thread and read once in drain_pending, after that thread is joined.
@@ -495,9 +487,6 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._checksum = bool(init_info.checksum)
         self._trailer_checks = []
         if self._checksum:
-            self._serve_share_group = share_group_of(
-                self._router.consumer_id, int(init_info.serve_share_width), count_lanes(init_info.producer_lane)
-            )
             logger.info("[RDT-CHECKSUM] checking every pulled chunk")
 
         # A pure dry run: the trainer's gather cache is empty at init, so nothing
@@ -1529,7 +1518,7 @@ class SkyRLShardedRDTWeightTransferEngine(
             return
         errors = []
         for (chunk, _), (checksum, *received) in zip(checks, torch.stack([t for _, t in checks]).tolist()):
-            expected = (checksum, self._sync_id, chunk.owner, self._serve_share_group, chunk.seq)
+            expected = (checksum, self._sync_id, chunk.owner, chunk.seq)
             why = describe_mismatch(expected, received)
             if why is not None:
                 errors.append(

@@ -19,9 +19,6 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import (  # noqa: E402
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum import (  # noqa: E402
     wire_bytes,
 )
-from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (  # noqa: E402
-    share_group_of,
-)
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_engine import (  # noqa: E402
     SkyRLShardedRDTWeightTransferEngine,
     SkyRLShardedRDTWeightTransferUpdateInfo,
@@ -68,11 +65,10 @@ def _chunk(seq=0):
     )
 
 
-def _consumer(sync_id, *, consumer_id=0, share_width=0):
+def _consumer(sync_id):
     engine = object.__new__(SkyRLShardedRDTWeightTransferEngine)
     engine._checksum = True
     engine._sync_id = sync_id
-    engine._serve_share_group = share_group_of(consumer_id, share_width, 1)
     engine._trailer_checks = []
     return engine
 
@@ -122,16 +118,26 @@ def test_blob_of_another_chunk_fails(make_server):
 
 
 @pytest.mark.parametrize("share_width", [0, 2, 4])
-def test_share_group_agrees_with_the_producer(make_server, share_width):
-    """Four consumers: slot sharing off (0), two deployments of two (2), one deployment (4). A wrong group would be
-    a false alarm."""
+def test_every_consumer_accepts_its_blob(make_server, share_width):
+    """Four consumers: slot sharing off (0), two deployments of two (2), one deployment (4)."""
     server = make_server(checksum=True, workers_per_replica=share_width)
     server.begin_sync(4, [0, 1, 2, 3], 7)
     with ThreadPoolExecutor(max_workers=4) as pool:  # sharers wait for each other
         pulls = [pool.submit(server.rdt_produce_weights_batched, SPECS, c, 0) for c in range(4)]
         blobs = [p.result(timeout=20)[0] for p in pulls]
-    for c, blob in enumerate(blobs):
-        _check(_consumer(7, consumer_id=c, share_width=share_width), blob, _chunk())
+    for blob in blobs:
+        _check(_consumer(7), blob, _chunk())
+
+
+def test_blob_of_another_producer_fails(make_server):
+    """``seq`` is counted per producer, so only ``owner`` separates their chunks."""
+    server = make_server(checksum=True)
+    server.begin_sync(1, [0], 7)
+    (blob,) = server.rdt_produce_weights_batched(SPECS, consumer_id=0, seq=0)
+    chunk = _chunk()
+    chunk.owner = RANK + 1
+    with pytest.raises(RuntimeError, match=r"\): owner: expected 4, got 3$"):
+        _check(_consumer(7), blob, chunk)
 
 
 def test_off_by_default(make_server):

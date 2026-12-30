@@ -2,7 +2,7 @@
 
 The producer appends a trailer to every packed blob, so it lands in the same NIXL read as the weights::
 
-    [ packed slices | pad to 16 B | checksum, sync_id, owner, share_group, seq ]   (5 x int64)
+    [ packed slices | pad to 16 B | checksum, sync_id, owner, seq ]   (4 x int64)
 
 - ``checksum`` covers the slices and the padding (``kernels/blob_checksum.py``).
 - The other fields are the blob's identity. The consumer knows all of them without reading the blob: ``sync_id``
@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 import torch
 
-TRAILER_FIELDS = ("checksum", "sync_id", "owner", "share_group", "seq")
+TRAILER_FIELDS = ("checksum", "sync_id", "owner", "seq")
 _TRAILER_BYTES = 8 * len(TRAILER_FIELDS)
 
 
@@ -60,7 +60,7 @@ def write_trailer(blob: torch.Tensor, payload_bytes: int, identity: Sequence[int
 
 
 def read_trailer(blob: torch.Tensor, payload_bytes: int) -> torch.Tensor:
-    """Return ``[checksum of the received bytes, *received trailer]``, shape ``[6]``, on ``blob``'s device.
+    """Return ``[checksum of the received bytes, *received trailer]``, shape ``[5]``, on ``blob``'s device.
 
     Queues GPU work on the current stream and does not wait for it. The result does not alias ``blob``.
     """

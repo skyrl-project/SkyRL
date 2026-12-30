@@ -792,7 +792,7 @@ class _RDTProducerServer:
         if self._checksum:
             # After the pack, on the same stream, so it reads the packed bytes. Ray
             # synchronizes the device before it ships the blob's descriptor.
-            write_trailer(blob, pack_cur, (self._sync_id, self._trainer_rank, gen.group, gen.seq))
+            write_trailer(blob, pack_cur, (self._sync_id, self._trainer_rank, gen.seq))
         with self._cache_cond:
             gen.blob = blob
             gen.done = True
@@ -1337,7 +1337,6 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             num_rdt_buffers=self._init_info.num_rdt_buffers,
             buffer_presize_gb=self._init_info.buffer_presize_gb,
             checksum=self._init_info.checksum,
-            serve_share_width=self._init_info.workers_per_replica,
         )
 
     # ---------------- per-round ----------------
