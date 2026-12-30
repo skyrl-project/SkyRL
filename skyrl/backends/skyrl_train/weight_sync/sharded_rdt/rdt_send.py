@@ -665,14 +665,26 @@ class MegatronStackedWeightSource(GroupedWeightSource):
         Every decoder layer has identical stack shapes, so a ring of
         ``lookahead + 1`` buffers serves the whole walk: the trainer then exports
         ONE CUDA-IPC handle per buffer rather than two per layer. Memory-neutral
-        — ``torch.stack`` was allocating this tensor anyway. Falls back to a
-        plain stack on any mismatch: correct-and-slower, never wrong bytes.
+        — ``torch.stack`` was allocating this tensor anyway.
+
+        A buffer that an unfreed group is still served from is skipped. The ring
+        depth alone does not prevent that reuse: groups can be freed out of order,
+        so an old group can outlive newer ones. With no free buffer, this falls
+        back to a plain stack: correct-and-slower, never wrong bytes.
         """
         if not getattr(self, "_stack_ring_on", False) or not src:
             return torch.stack(src)
         shape = (len(src),) + tuple(src[0].shape)
-        key = (kind, getattr(self, "_stack_ring_pos", 0) % max(1, getattr(self, "_stack_ring_depth", 2)))
-        buf = self._stack_ring.get(key)
+        depth = max(1, getattr(self, "_stack_ring_depth", 2))
+        pos = getattr(self, "_stack_ring_pos", 0)
+        for key in ((kind, (pos + i) % depth) for i in range(depth)):
+            buf = self._stack_ring.get(key)
+            if buf is None or self.storage_in_use is None:
+                break
+            if not self.storage_in_use(buf.untyped_storage().data_ptr()):
+                break
+        else:
+            return torch.stack(src)
         if buf is None or tuple(buf.shape) != shape or buf.dtype != src[0].dtype or buf.device != src[0].device:
             buf = torch.empty(shape, dtype=src[0].dtype, device=src[0].device)
             self._stack_ring[key] = buf
