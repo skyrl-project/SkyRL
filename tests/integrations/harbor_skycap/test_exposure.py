@@ -9,13 +9,13 @@ import pytest
 pytest.importorskip("skycap")
 pytest.importorskip("harbor")
 
-from examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap import (  # noqa: E402
-    HarborSkycapConfig,
-    _exposure,
-    _require_api_key,
-)
 from skycap import CaptureService  # noqa: E402
 from skycap.exposure import Exposure  # noqa: E402
+from skyrl.integration.harbor_skycap.config import (  # noqa: E402
+    HarborSkycapConfig,
+    check_exposure,
+    require_api_key,
+)
 from skyrl.integration.harbor_skycap.engine import SkyRLEngine  # noqa: E402
 from skyrl.integration.harbor_skycap.harbor_generator import (  # noqa: E402
     PLACEHOLDER_API_KEY,
@@ -85,7 +85,7 @@ def agent_cfg(name: str | None, import_path: str | None = None) -> dict:
 # -- config ------------------------------------------------------------------------
 def test_nothing_is_exposed_by_default() -> None:
     cfg = HarborSkycapConfig.from_cli_overrides([])
-    assert cfg.skycap.exposure.type == "none" and _exposure(cfg) is None
+    assert cfg.skycap.exposure.type == "none" and check_exposure(cfg) is None
 
 
 def test_limit_scoring_is_off_by_default_and_set_from_the_command_line() -> None:
@@ -101,7 +101,7 @@ def test_the_exposure_is_configured_by_name_and_kwargs() -> None:
     cfg = HarborSkycapConfig.from_cli_overrides(
         ["skycap.exposure.type=external_host", "skycap.exposure.kwargs.host=203.0.113.7"]
     )
-    assert _exposure(cfg) == "external_host"
+    assert check_exposure(cfg) == "external_host"
     assert cfg.skycap.exposure.kwargs == {"host": "203.0.113.7"}
 
 
@@ -116,12 +116,12 @@ def test_the_exposure_is_configured_by_name_and_kwargs() -> None:
 )
 def test_a_bad_exposure_is_refused_before_anything_starts(overrides, match) -> None:
     with pytest.raises(ValueError, match=match):
-        _exposure(HarborSkycapConfig.from_cli_overrides(overrides))
+        check_exposure(HarborSkycapConfig.from_cli_overrides(overrides))
 
 
 def test_keys_are_required_whenever_the_servers_are_exposed() -> None:
     def required(*overrides: str) -> bool:
-        return _require_api_key(HarborSkycapConfig.from_cli_overrides(list(overrides)))
+        return require_api_key(HarborSkycapConfig.from_cli_overrides(list(overrides)))
 
     assert not required()
     assert required("skycap.exposure.type=cloudflare")

@@ -171,9 +171,7 @@ def test_servers_reserve_the_controller_resources(local_ray, tmp_path) -> None:
 
 
 def test_controller_resources_parse_from_the_command_line() -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap import (
-        HarborSkycapConfig,
-    )
+    from skyrl.integration.harbor_skycap.config import HarborSkycapConfig
 
     assert HarborSkycapConfig.from_cli_overrides([]).controller_resources == {}
     cfg = HarborSkycapConfig.from_cli_overrides(["controller_resources.trainer=0.001"])

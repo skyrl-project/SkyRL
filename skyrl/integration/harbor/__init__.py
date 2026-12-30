@@ -2,6 +2,8 @@
 
     from skyrl.integration.harbor import HarborGenerator, HarborTaskDataset
 
+The config classes (``skyrl.integration.harbor.config``) import without it.
+
 Entrypoints, run scripts and dataset preparation live in examples/train_integrations/harbor.
 """
 
@@ -9,17 +11,28 @@ import importlib
 from typing import TYPE_CHECKING, Any, List
 
 if TYPE_CHECKING:
+    from skyrl.integration.harbor.config import (
+        HarborGeneratorConfig,
+        HarborSkyRLConfig,
+        load_harbor_trial_config,
+    )
     from skyrl.integration.harbor.dataset import HarborTaskDataset
     from skyrl.integration.harbor.harbor_generator import HarborGenerator
 
 
 # Imported on first use, so that importing a submodule doesn't pull in Harbor.
 _EXPORTS = {
+    "HarborGeneratorConfig": "skyrl.integration.harbor.config",
+    "HarborSkyRLConfig": "skyrl.integration.harbor.config",
+    "load_harbor_trial_config": "skyrl.integration.harbor.config",
     "HarborGenerator": "skyrl.integration.harbor.harbor_generator",
     "HarborTaskDataset": "skyrl.integration.harbor.dataset",
 }
 
 __all__ = [
+    "HarborGeneratorConfig",
+    "HarborSkyRLConfig",
+    "load_harbor_trial_config",
     "HarborGenerator",
     "HarborTaskDataset",
 ]

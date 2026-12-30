@@ -14,8 +14,9 @@ import ray
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
+from skyrl.integration.harbor.config import HarborSkyRLConfig, load_harbor_trial_config
 
-from .main_harbor import HarborExp, HarborSkyRLConfig, load_harbor_trial_config
+from .main_harbor import HarborExp
 
 
 class HarborFullyAsyncExp(HarborExp):

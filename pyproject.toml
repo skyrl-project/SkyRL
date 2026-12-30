@@ -300,6 +300,8 @@ include-package-data = true
 "*" = ["*.patch"]
 # Compiled at runtime with nvcc and loaded with ctypes (kernels/nvfp4_quant/fused_rt.py).
 "skyrl.backends.skyrl_train.kernels.nvfp4_quant" = ["csrc/*.cu"]
+# Harbor's trial config defaults, read by skyrl/integration/harbor/config.py.
+"skyrl.integration.harbor" = ["trial_config/*.yaml"]
 
 [tool.setuptools.dynamic]
 version = {attr = "skyrl.__version__"}

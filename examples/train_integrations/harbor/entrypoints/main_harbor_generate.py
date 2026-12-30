@@ -12,12 +12,9 @@ from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
 from skyrl.train.entrypoints.main_base import BasePPOExp
 from skyrl.train.generators.base import GeneratorInput, TrajectoryID
+from skyrl.integration.harbor.config import HarborSkyRLConfig, load_harbor_trial_config
 from skyrl.integration.harbor.harbor_generator import HarborGenerator
 from skyrl.integration.harbor.dataset import HarborTaskDataset
-from .main_harbor import (
-    HarborSkyRLConfig,
-    load_harbor_trial_config,
-)
 
 
 # For debugging purposes, we only generate a few samples.

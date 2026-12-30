@@ -46,6 +46,31 @@ def test_record_index_imports_without_harbor():
     assert result.returncode == 0, result.stderr
 
 
+def test_configs_import_without_harbor_or_skycap():
+    """The config modules import, and the trial config loads, in a fresh process that refuses any Harbor or
+    skycap import."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in ('harbor', 'skycap'):\n"
+        "            raise ImportError(f'{name} is blocked')\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "from skyrl.integration.harbor import HarborSkyRLConfig, load_harbor_trial_config\n"
+        "from skyrl.integration.harbor_skycap import HarborSkycapConfig\n"
+        "from skyrl.integration.harbor_skycap.config import require_api_key\n"
+        "cfg = HarborSkycapConfig.from_cli_overrides(['skycap.exposure.type=external_host'])\n"
+        "assert isinstance(cfg, HarborSkyRLConfig) and require_api_key(cfg)\n"
+        "assert load_harbor_trial_config({'agent': {'name': 'oracle'}})['agent']['name'] == 'oracle'\n"
+        "assert not any(m.split('.')[0] in ('harbor', 'skycap') for m in sys.modules)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_all_matches_exports():
     import skyrl.integration.harbor as harbor
     import skyrl.integration.harbor_skycap as harbor_skycap

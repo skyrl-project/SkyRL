@@ -2,6 +2,8 @@
 
     from skyrl.integration.harbor_skycap import HarborSkycapGenerator, SkycapRecordIndex, start_servers
 
+The config classes (``skyrl.integration.harbor_skycap.config``) import without either.
+
 Entrypoints and run scripts live in examples/train_integrations/harbor_skycap.
 """
 
@@ -9,6 +11,11 @@ import importlib
 from typing import TYPE_CHECKING, Any, List
 
 if TYPE_CHECKING:
+    from skyrl.integration.harbor_skycap.config import (
+        HarborSkycapConfig,
+        HarborSkycapGeneratorConfig,
+        SkycapConfig,
+    )
     from skyrl.integration.harbor_skycap.harbor_generator import HarborSkycapGenerator
     from skyrl.integration.harbor_skycap.record_index import (
         RecordLog,
@@ -24,6 +31,9 @@ if TYPE_CHECKING:
 # Imported on first use, so that `python -m skyrl.integration.harbor_skycap.record_index pull`
 # doesn't import Harbor.
 _EXPORTS = {
+    "HarborSkycapConfig": "skyrl.integration.harbor_skycap.config",
+    "HarborSkycapGeneratorConfig": "skyrl.integration.harbor_skycap.config",
+    "SkycapConfig": "skyrl.integration.harbor_skycap.config",
     "HarborSkycapGenerator": "skyrl.integration.harbor_skycap.harbor_generator",
     "RecordLog": "skyrl.integration.harbor_skycap.record_index",
     "SkycapRecordIndex": "skyrl.integration.harbor_skycap.record_index",
@@ -33,6 +43,9 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "HarborSkycapConfig",
+    "HarborSkycapGeneratorConfig",
+    "SkycapConfig",
     "HarborSkycapGenerator",
     "RecordLog",
     "SkycapRecordIndex",

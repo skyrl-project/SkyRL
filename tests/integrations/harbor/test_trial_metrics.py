@@ -12,10 +12,8 @@ from omegaconf import OmegaConf
 
 pytest.importorskip("harbor")
 
-from examples.train_integrations.harbor.entrypoints.main_harbor import (  # noqa: E402
-    HARBOR_DEFAULT_CONFIG,
-)
 from skyrl.integration.harbor import harbor_generator  # noqa: E402
+from skyrl.integration.harbor.config import HARBOR_DEFAULT_CONFIG  # noqa: E402
 from skyrl.integration.harbor.harbor_generator import (  # noqa: E402
     HarborGenerator,
 )

@@ -18,9 +18,6 @@ import aiohttp  # noqa: E402
 import pytest_asyncio  # noqa: E402
 from aiohttp.test_utils import TestServer  # noqa: E402
 
-from examples.train_integrations.harbor.entrypoints.main_harbor import (
-    HARBOR_DEFAULT_CONFIG,  # noqa: E402
-)
 from skycap import CaptureService, Sample, record  # noqa: E402
 from skycap.graph import MessageGraph  # noqa: E402
 from skycap.paths import Row, final_path  # noqa: E402
@@ -30,6 +27,7 @@ from skyrl.backends.skyrl_train.inference_servers.generate_wire import (
     pack_sample_support,  # noqa: E402
     pack_sample_support_logprobs,  # noqa: E402
 )
+from skyrl.integration.harbor.config import HARBOR_DEFAULT_CONFIG  # noqa: E402
 from skyrl.integration.harbor.masking import (  # noqa: E402
     TIMEOUT_MASK_INSTANCE_FRACTION,
 )
@@ -536,14 +534,17 @@ async def test_the_phase_picks_the_trials_directory_and_whether_groups_are_maske
     ids=["defaults", "eval-off", "matching", "top-p-differs"],
 )
 def test_eval_must_sample_with_the_settings_skycap_applies(overrides, error) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.integration.harbor_skycap.config import (
+        HarborSkycapConfig,
+        check_eval_sampling,
+    )
 
-    cfg = main_harbor_skycap.HarborSkycapConfig.from_cli_overrides(overrides)
+    cfg = HarborSkycapConfig.from_cli_overrides(overrides)
     if error is None:
-        main_harbor_skycap._check_eval_sampling(cfg)
+        check_eval_sampling(cfg)
     else:
         with pytest.raises(ValueError, match=error):
-            main_harbor_skycap._check_eval_sampling(cfg)
+            check_eval_sampling(cfg)
 
 
 @pytest.mark.asyncio

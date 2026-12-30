@@ -9,12 +9,13 @@ skyrl/integration/harbor/
   harbor_generator.py              # HarborGenerator: bridges SkyRL <-> Harbor
   dataset.py                       # HarborTaskDataset: loads task directory paths
   trial_metrics.py                 # Per-step trial phase and retry metrics
+  config.py                        # HarborSkyRLConfig, HarborGeneratorConfig, load_harbor_trial_config
+  trial_config/
+    default.yaml                   # Harbor TrialConfig template
 
 examples/train_integrations/harbor/
   prepare_harbor_dataset.py        # Downloads + extracts datasets from HuggingFace
   split_tasks.py                   # Seeded split of prepared tasks into training and held-out sets
-  harbor_trial_config/
-    default.yaml                   # Harbor TrialConfig template
   entrypoints/
     main_harbor.py                 # Full training entrypoint
     main_harbor_generate.py        # Generation-only debug entrypoint

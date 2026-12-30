@@ -21,11 +21,9 @@ import pytest_asyncio  # noqa: E402
 import torch  # noqa: E402
 from loguru import logger  # noqa: E402
 
-from examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap import (  # noqa: E402
-    HarborSkycapConfig,
-)
 from skycap import record as skycap_record  # noqa: E402
 from skyrl.integration.harbor_skycap import record_index  # noqa: E402
+from skyrl.integration.harbor_skycap.config import HarborSkycapConfig  # noqa: E402
 from skyrl.integration.harbor_skycap.harbor_generator import (  # noqa: E402
     HarborSkycapGenerator,
 )
