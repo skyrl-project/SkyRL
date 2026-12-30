@@ -17,7 +17,6 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import (  # noqa: E402
     sharded_rdt_trainer as trainer_mod,
 )
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum import (  # noqa: E402
-    layout_hash,
     wire_bytes,
 )
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (  # noqa: E402
@@ -55,18 +54,17 @@ def make_server(monkeypatch):
     return make
 
 
-def _chunk(seq=0, layout=LAYOUT):
+def _chunk(seq=0):
     return _Chunk(
         scatters=[],
         keys=list(SPECS),
-        pack_layout=layout,
+        pack_layout=LAYOUT,
         pack_bytes=PAYLOAD,
         materialize=[],
         quant=[],
         free=[],
         owner=RANK,
         seq=seq,
-        layout_hash=layout_hash((off, dt, shape) for off, dt, _n, shape in layout),
     )
 
 
@@ -121,15 +119,6 @@ def test_blob_of_another_chunk_fails(make_server):
     server.rdt_produce_weights_batched(SPECS, consumer_id=0, seq=2)
     with pytest.raises(RuntimeError, match=r"\): seq: expected 0, got 2$"):
         _check(_consumer(7), blob, _chunk(seq=0))
-
-
-def test_layout_disagreement_fails(make_server):
-    server = make_server(checksum=True)
-    server.begin_sync(1, [0], 7)
-    (blob,) = server.rdt_produce_weights_batched(SPECS, consumer_id=0, seq=0)
-    transposed = [(0, torch.float32, 6, (3, 2)), LAYOUT[1]]
-    with pytest.raises(RuntimeError, match=r"\): layout_hash: expected"):
-        _check(_consumer(7), blob, _chunk(layout=transposed))
 
 
 @pytest.mark.parametrize("share_width", [0, 2, 4])

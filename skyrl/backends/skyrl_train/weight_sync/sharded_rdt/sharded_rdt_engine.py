@@ -68,9 +68,8 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.logger import init_logger
 
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum import (
-    compare_trailer,
     describe_mismatch,
-    layout_hash,
+    read_trailer,
     wire_bytes,
 )
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (
@@ -128,8 +127,6 @@ class _Chunk:
     # predecessor is still being read, because Ray may start a consumer's
     # concurrent produce calls in any order. Static, since the plan is.
     seq: int = 0
-    # Hash of ``pack_layout``, compared with the producer's when checksums are on.
-    layout_hash: int = 0
 
 
 @dataclass
@@ -347,7 +344,7 @@ class SkyRLShardedRDTWeightTransferEngine(
     _checksum = False
     _serve_share_group = 0  # the group the producers stamp for this worker
     _sync_id: int | None = None
-    # This sync's (chunk, [expected, received] trailers on the GPU), appended by the
+    # This sync's (chunk, ``read_trailer`` result on the GPU), appended by the
     # scatter thread and read once in drain_pending, after that thread is joined.
     _trailer_checks: "list[tuple[_Chunk, torch.Tensor]]" = []
 
@@ -1374,7 +1371,6 @@ class SkyRLShardedRDTWeightTransferEngine(
                     # Every name of a chunk shares an owner class and a group,
                     # so any of them resolves the same producer.
                     owner=owner,
-                    layout_hash=layout_hash((off, dt, shape) for off, dt, _n, shape in pack_layout),
                 )
             )
             per_owner_seq[owner] += 1
@@ -1523,9 +1519,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         scatters. Runs there because the slot's read-done event then covers it, so
         the next read cannot overwrite the bytes first. Does not wait: the results
         are read once per sync, in ``_raise_trailer_mismatches``."""
-        chunk = item.chunk
-        identity = (self._sync_id, chunk.owner, self._serve_share_group, chunk.seq, chunk.layout_hash)
-        self._trailer_checks.append((chunk, compare_trailer(item.blob, chunk.pack_bytes, identity)))
+        self._trailer_checks.append((item.chunk, read_trailer(item.blob, item.chunk.pack_bytes)))
 
     def _raise_trailer_mismatches(self) -> None:
         """Fail the sync if any chunk's trailer was wrong. The chunk is already in
@@ -1534,7 +1528,8 @@ class SkyRLShardedRDTWeightTransferEngine(
         if not checks:
             return
         errors = []
-        for (chunk, _), (expected, received) in zip(checks, torch.stack([t for _, t in checks]).tolist()):
+        for (chunk, _), (checksum, *received) in zip(checks, torch.stack([t for _, t in checks]).tolist()):
+            expected = (checksum, self._sync_id, chunk.owner, self._serve_share_group, chunk.seq)
             why = describe_mismatch(expected, received)
             if why is not None:
                 errors.append(

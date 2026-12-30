@@ -53,7 +53,6 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_base import 
 )
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum import (
     first_sync_id,
-    layout_hash,
     wire_bytes,
     write_trailer,
 )
@@ -315,7 +314,6 @@ class _RDTProducerServer:
         self._checksum = bool(checksum)
         self._trainer_rank = int(trainer_rank)
         self._sync_id = 0
-        self._layout_hashes: dict[tuple, int] = {}  # packed layout -> hash
 
         # Freeze the static post-init object graph so gen-2 GC never stops the
         # world mid-serve, which shows up as serve stragglers.
@@ -794,11 +792,7 @@ class _RDTProducerServer:
         if self._checksum:
             # After the pack, on the same stream, so it reads the packed bytes. Ray
             # synchronizes the device before it ships the blob's descriptor.
-            layout = dst_key[2]
-            digest = self._layout_hashes.get(layout)
-            if digest is None:
-                digest = self._layout_hashes[layout] = layout_hash(layout)
-            write_trailer(blob, pack_cur, (self._sync_id, self._trainer_rank, gen.group, gen.seq, digest))
+            write_trailer(blob, pack_cur, (self._sync_id, self._trainer_rank, gen.group, gen.seq))
         with self._cache_cond:
             gen.blob = blob
             gen.done = True
