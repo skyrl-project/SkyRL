@@ -13,12 +13,13 @@ skyrl/integration/harbor/
   trial_config/
     default.yaml                   # Harbor TrialConfig template
 
+skyrl/train/entrypoints/
+  main_harbor.py                   # Full training entrypoint
+  main_harbor_generate.py          # Generation-only debug entrypoint
+
 examples/train_integrations/harbor/
   prepare_harbor_dataset.py        # Downloads + extracts datasets from HuggingFace
   split_tasks.py                   # Seeded split of prepared tasks into training and held-out sets
-  entrypoints/
-    main_harbor.py                 # Full training entrypoint
-    main_harbor_generate.py        # Generation-only debug entrypoint
   run_codecontest.sh               # Code contest training (Qwen3-8B)
   run_harbor_gen.sh                # Debug generation-only
 ```

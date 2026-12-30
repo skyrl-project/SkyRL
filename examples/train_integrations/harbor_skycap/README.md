@@ -16,7 +16,7 @@ training row, unless `skycap.train_paths` says otherwise (below).
 
 ```bash
 uv run --isolated --extra fsdp --extra harbor --extra skycap \
-  -m examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap \
+  -m skyrl.train.entrypoints.main_harbor_skycap \
   trainer.policy.model.path=Qwen/Qwen3-8B \
   generator.inference_engine.served_model_name=policy \
   generator.step_wise_trajectories=true generator.merge_stepwise_output=false \
@@ -340,7 +340,7 @@ non-zero only when it pulled nothing.
 
 | Piece | What it does |
 | --- | --- |
-| `entrypoints/main_harbor_skycap.py` | Starts the skycap servers in token mode, in front of the router, from the run's config. Stops them at the end, which writes every trajectory still in memory. |
+| `skyrl/train/entrypoints/main_harbor_skycap.py` | Starts the skycap servers in token mode, in front of the router, from the run's config. Stops them at the end, which writes every trajectory still in memory. |
 | `skyrl/integration/harbor_skycap/config.py` | `HarborSkycapConfig`: the sibling's config plus the `skycap` section (`SkycapConfig`) and the generator's `train_timeouts` and `require_submission`, and the checks run on them before the servers start. |
 | `skyrl/integration/harbor_skycap/servers.py` | The server pool: one Ray actor per server, each running a `skycap.CaptureService` on a port of its own. skycap builds how calls reach the model from the options; the integration supplies only its engine wire. |
 | `skyrl/integration/harbor_skycap/engine.py` | `SkyRLEngine`: skycap's vLLM wire on `/skyrl/v1/generate`, with packed routed experts and sampler support decoded by SkyRL's own `generate_wire`, and sessions released at `/finish_session`. |

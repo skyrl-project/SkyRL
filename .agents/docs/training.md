@@ -5,6 +5,8 @@
 - **`skyrl/train/entrypoints/main_base.py`** — Primary training entrypoint. Handles inference server setup, training loop, weight sync.
 - **`skyrl/train/entrypoints/main_generate.py`** — Generation-only entrypoint (no training).
 - **`skyrl/train/entrypoints/main_opd.py`** — On-policy distillation entrypoint: a frozen teacher on an inference engine scores the student's rollouts (library code in `skyrl/train/opd/`, run scripts in `examples/train/on_policy_distillation/`).
+- **`skyrl/train/entrypoints/main_harbor.py`** — Training on Harbor tasks; needs the `harbor` extra. `trainer.fully_async.enabled=true` selects the fully-async trainer. `main_harbor_generate.py` is its generation-only counterpart (library code in `skyrl/integration/harbor/`, run scripts in `examples/train_integrations/harbor/`).
+- **`skyrl/train/entrypoints/main_harbor_skycap.py`** — Harbor training with skycap capturing each rollout's tokens; needs the `harbor` and `skycap` extras (library code in `skyrl/integration/harbor_skycap/`, run scripts in `examples/train_integrations/harbor_skycap/`).
 
 ## Running Training
 

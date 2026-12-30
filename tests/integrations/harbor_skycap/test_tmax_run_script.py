@@ -4,7 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+from skyrl.train.entrypoints import main_harbor_skycap
 
 REPO = Path(__file__).parents[3]
 SCRIPT = REPO / "examples/train_integrations/harbor_skycap/tmax/run_tmax.sh"

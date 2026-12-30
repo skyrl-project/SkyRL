@@ -249,7 +249,7 @@ fi
 echo "==> experiment $EXPERIMENT in $RUN_DIR"
 
 uv run --isolated --extra "$STRATEGY" --extra harbor --extra skycap \
-  -m examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap \
+  -m skyrl.train.entrypoints.main_harbor_skycap \
   data.train_data="['$SUBSET_DIR']" \
   trainer.policy.model.path="$MODEL" \
   generator.inference_engine.served_model_name="$SERVED_MODEL_NAME" \

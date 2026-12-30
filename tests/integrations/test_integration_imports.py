@@ -71,6 +71,33 @@ def test_configs_import_without_harbor_or_skycap():
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    "entrypoint, blocked, extras",
+    [
+        ("main_harbor", "harbor", "the harbor extra"),
+        ("main_harbor_generate", "harbor", "the harbor extra"),
+        ("main_harbor_skycap", "skycap", "the harbor and skycap extras"),
+    ],
+)
+def test_entrypoints_name_the_extras_they_miss(entrypoint, blocked, extras):
+    """Importing a Harbor entrypoint where its extra isn't installed fails with the extra's name."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        f"        if name.split('.')[0] == {blocked!r}:\n"
+        "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
+        "sys.meta_path.insert(0, Block())\n"
+        f"import skyrl.train.entrypoints.{entrypoint}\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert f"ModuleNotFoundError: {entrypoint} needs {extras}" in result.stderr
+
+
 def test_all_matches_exports():
     import skyrl.integration.harbor as harbor
     import skyrl.integration.harbor_skycap as harbor_skycap

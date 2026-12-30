@@ -36,7 +36,7 @@ ENABLE_RATE_LIMITING=true  # Enable rate/concurrency limiting for trajectory sub
 TRAJECTORIES_PER_SECOND=5  # Maximum trajectories per second (must be >= 1.0, fractional values like 1.5 are supported). null or omit to disable rate limiting
 MAX_CONCURRENCY=512        # Maximum concurrent trial.run() calls allowed (must be >= 1). null or omit to disable concurrency limiting
 
-uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.harbor.entrypoints.main_harbor_generate \
+uv run --isolated --extra fsdp --extra harbor -m skyrl.train.entrypoints.main_harbor_generate \
   data.train_data=$TRAIN_DATA \
   data.val_data=$TRAIN_DATA \
   harbor_trial_config.trials_dir=$TRIALS_DIR \

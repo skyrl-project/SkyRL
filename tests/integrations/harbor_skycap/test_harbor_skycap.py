@@ -892,7 +892,7 @@ def test_the_generator_refuses_configs_it_cannot_serve() -> None:
 
 
 def test_the_servers_are_started_with_a_custom_rule_and_without_a_built_in_one(monkeypatch) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     started = []
     monkeypatch.setattr(main_harbor_skycap, "start_servers", lambda settings, **_: started.append(settings))
@@ -911,7 +911,7 @@ def test_the_servers_are_started_with_a_custom_rule_and_without_a_built_in_one(m
 
 
 def test_rollouts_ask_for_the_synced_adapter_not_the_base_model(monkeypatch) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     started = []
     monkeypatch.setattr(main_harbor_skycap, "start_servers", lambda settings, **_: started.append(settings))
@@ -927,7 +927,7 @@ def test_rollouts_ask_for_the_synced_adapter_not_the_base_model(monkeypatch) -> 
 
 
 def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     started = []
     monkeypatch.setattr(main_harbor_skycap, "start_servers", lambda settings, **_: started.append(settings))
@@ -941,8 +941,8 @@ def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch
 
 @pytest.mark.parametrize("fully_async", [False, True], ids=["sync", "fully async"])
 def test_the_flag_picks_the_trainer_and_both_keep_skycaps_wiring(monkeypatch, fully_async) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
     from skyrl.integration.harbor_skycap.record_index import SkycapRecordIndex
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     class Trainer:
         def __init__(self, **kwargs) -> None:
@@ -981,7 +981,7 @@ def test_the_flag_picks_the_trainer_and_both_keep_skycaps_wiring(monkeypatch, fu
 
 
 def test_fully_async_refuses_images_a_failed_group_cannot_carry(monkeypatch) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     monkeypatch.setattr(main_harbor_skycap, "FullyAsyncRayPPOTrainer", lambda **kwargs: pytest.fail("built"))
     cfg = main_harbor_skycap.HarborSkycapConfig()
@@ -1001,7 +1001,7 @@ def test_fully_async_refuses_images_a_failed_group_cannot_carry(monkeypatch) -> 
     ids=["below-hard", "at-hard", "unlimited-hard"],
 )
 def test_the_driver_raises_its_open_file_limit_for_the_trials(monkeypatch, soft, hard, raised_to) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     calls = []
     monkeypatch.setattr(resource, "getrlimit", lambda _: (soft, hard))
@@ -1016,7 +1016,7 @@ def test_the_driver_raises_its_open_file_limit_for_the_trials(monkeypatch, soft,
     ids=["the policy path by default", "skycap.tokenizer when set"],
 )
 def test_the_servers_render_with_skycap_tokenizer_over_the_policy_path(monkeypatch, tokenizer, rendered_with) -> None:
-    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+    from skyrl.train.entrypoints import main_harbor_skycap
 
     started = []
     monkeypatch.setattr(main_harbor_skycap, "start_servers", lambda settings, **_: started.append(settings))

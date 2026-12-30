@@ -4,7 +4,8 @@
 
 The config classes (``skyrl.integration.harbor_skycap.config``) import without either.
 
-Entrypoints and run scripts live in examples/train_integrations/harbor_skycap.
+The entrypoint is ``skyrl.train.entrypoints.main_harbor_skycap``. Run scripts live in
+examples/train_integrations/harbor_skycap.
 """
 
 import importlib

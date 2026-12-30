@@ -4,7 +4,8 @@
 
 The config classes (``skyrl.integration.harbor.config``) import without it.
 
-Entrypoints, run scripts and dataset preparation live in examples/train_integrations/harbor.
+The entrypoints are ``skyrl.train.entrypoints.main_harbor`` and ``main_harbor_generate``. Run scripts and
+dataset preparation live in examples/train_integrations/harbor.
 """
 
 import importlib

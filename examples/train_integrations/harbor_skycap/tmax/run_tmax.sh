@@ -66,7 +66,7 @@ TMAX_COMMIT=2c7f55e0e879cb16a21fe8cd6edbd08a976e43d3
 HARNESS=(--with "git+https://github.com/hamishivi/tmax@$TMAX_COMMIT" --with "harbor[daytona,modal]==0.14.0")
 
 uv run --isolated --extra megatron --extra harbor --extra skycap "${HARNESS[@]}" --env-file "$ENV_FILE" \
-  -m examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap \
+  -m skyrl.train.entrypoints.main_harbor_skycap \
   data.train_data="['$DATA_DIR/tmax']" \
   trainer.strategy=megatron \
   trainer.policy.model.path="$MODEL_NAME" \

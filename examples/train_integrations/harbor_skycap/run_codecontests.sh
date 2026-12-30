@@ -156,7 +156,7 @@ RUN_DIR="$OUTPUT_ROOT/$RUN_NAME"
 
 case "$GENERATOR" in
   skycap)
-    ENTRYPOINT=examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap
+    ENTRYPOINT=skyrl.train.entrypoints.main_harbor_skycap
     EXTRAS=(--extra harbor --extra skycap)
     # Each row is already a complete path; merging could fuse two paths. Thinking stays in
     # history the way it does for the baseline because skycap answers with raw content
@@ -168,7 +168,7 @@ case "$GENERATOR" in
     )
     ;;
   baseline)
-    ENTRYPOINT=examples.train_integrations.harbor.entrypoints.main_harbor
+    ENTRYPOINT=skyrl.train.entrypoints.main_harbor
     EXTRAS=(--extra harbor)
     # Its recommended setting: per-turn rows merged back into whole sequences where they align.
     ARM_ARGS=(generator.merge_stepwise_output=true)
