@@ -509,8 +509,7 @@ gather the next one — so the loop self-paces to the consumers' pull rate with 
 Two rules keep the CUDA IPC step correct when a buffer is reused. The trainer finishes its GPU
 writes (`_wait_for_writes`) before every publish, because PyTorch only orders the first use of an
 IPC handle. A buffer is written again only when no unfreed group uses it: groups can be freed out
-of order, so a source that reuses buffers must check `storage_in_use`. The checksum does not catch
-a break of these rules, because the producer computes it from the bytes it packed.
+of order, so a source that reuses buffers must check `storage_in_use`.
 
 Knobs are `SKYRL_RDT_*` env vars, forwarded to every Ray worker by
 `prepare_runtime_environment`: `SKYRL_RDT_LOOKAHEAD` (gather credit depth, default 1),

@@ -1517,6 +1517,7 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             # Keep the slots, drop the handles: the sidecar's base cache is
             # cleared per sync, so a handle must not outlive the sync either.
             self._export_ring_args = [None] * len(getattr(self, "_export_ring", []))
+            self.source.storage_in_use = None
 
     def _drop_inflight(self, freed_keys: list) -> None:
         """Release a freed group's refs and return its export-ring slot."""
