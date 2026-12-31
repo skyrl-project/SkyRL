@@ -133,6 +133,7 @@ class FakeRenderer:
         new_messages: Sequence[Mapping[str, Any]],
         tools: Any,
         previous_media: Sequence[Media] = (),
+        previous_tool_call_ids: Sequence[str | None] = (),
     ) -> Rendered | None:
         if not previous_completion or previous_completion[-1] != END or self.corrupt or self.no_bridge:
             return None

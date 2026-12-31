@@ -11,6 +11,7 @@ from skyrl.train.config.config import (
     DPPOConfig,
     DynamicSamplingConfig,
     EnvironmentConfig,
+    FaultToleranceConfig,
     FSDPConfig,
     FullyAsyncConfig,
     GeneratorConfig,
@@ -41,6 +42,7 @@ from skyrl.train.config.config import (
     make_config,
 )
 from skyrl.train.config.sft_config import (
+    DatasetWeightUnit,
     SFTConfig,
     SFTPlacementConfig,
     TrainOnWhat,
@@ -70,6 +72,7 @@ __all__ = [
     "PlacementConfig",
     "SamplingParams",
     "ChatTemplateConfig",
+    "FaultToleranceConfig",
     "FullyAsyncConfig",
     "SkyRLGymConfig",
     "SAPOConfig",
@@ -88,6 +91,7 @@ __all__ = [
     "make_config",
     "get_config_as_dict",
     "get_config_as_yaml_str",
+    "DatasetWeightUnit",
     "SFTConfig",
     "SFTPlacementConfig",
     "TrainOnWhat",

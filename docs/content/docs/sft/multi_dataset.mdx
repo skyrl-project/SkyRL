@@ -35,11 +35,37 @@ weighted per-source sampling via
 
 ### How weights work
 
-`train_dataset_weights` is the approximate **per-batch ratio of samples drawn
-from each source, independent of the dataset sizes**. A 1k-example dataset with
-weight `0.5` contributes half of every batch even when mixed with a 1M-example
-one. Weights need not sum to 1 (relative scale is what matters) and default to
-equal mixing (`1/N` each).
+By default (`train_dataset_weight_unit=samples`), the sampler chooses a source
+for each example in proportion to `train_dataset_weights`, independent of
+dataset sizes. With weights `[0.5, 0.5]`, each source has a 50% chance on
+each draw, even if one has 1,000 examples and the other has a million.
+Weights default to equal mixing and need not sum to 1.
+
+#### Token-level mixing (`train_dataset_weight_unit=total_tokens`)
+
+When mixing datasets with very different sequence lengths (for example, short
+instruction-following examples alongside long chain-of-thought or multi-turn
+agent trajectories), sample-level mixing lets the longer source dominate total
+training tokens. Set `train_dataset_weight_unit=total_tokens` to interpret
+`train_dataset_weights` as **target shares of non-padding tokens over many draws**.
+
+```bash
+bash examples/train/sft/run_sft_megatron.sh \
+    train_datasets="['allenai/tulu-3-sft-mixture','yahma/alpaca-cleaned']" \
+    train_dataset_splits="['train[:50000]','train[:10000]']" \
+    train_dataset_weights="[0.5,0.5]" \
+    train_dataset_weight_unit=total_tokens
+```
+
+SkyRL computes each source's mean sequence length after tokenization,
+truncation, and filtering, counting both prompt and response tokens. It divides
+each configured weight by that mean and samples sources in proportion to the
+adjusted weights. Examples within each source remain equally likely.
+
+For example, if the two sources average 100 and 1,000 tokens per example,
+the equal weights above make the sampler draw from the shorter source ten
+times as often. Over many draws, each source contributes about half the
+tokens. Individual batches can vary widely, especially with small batch sizes.
 
 The sampler draws a fresh weighted plan every epoch and stores its RNG state in
 the checkpoint, so `resume_from` reproduces the exact sample stream: a mid-epoch
@@ -93,5 +119,6 @@ is now `eval/{name}/loss`, even with a single eval dataset.
 See [`SFTConfig` in the API reference](/docs/api-ref/skyrl/sft/sft_config)
 for the full documentation of the dataset and evaluation fields:
 `train_datasets`, `train_dataset_splits`, `train_dataset_weights`,
-`eval_datasets`, `eval_dataset_splits`, `eval_dataset_names`, `eval_interval`,
-`eval_before_train`, and `messages_key` / `tools_key` / `system_key`.
+`train_dataset_weight_unit`, `eval_datasets`, `eval_dataset_splits`,
+`eval_dataset_names`, `eval_interval`, `eval_before_train`, and
+`messages_key` / `tools_key` / `system_key`.

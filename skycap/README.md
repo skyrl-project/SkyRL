@@ -48,9 +48,10 @@ when the harness was written against a vLLM server with no reasoning or tool
 parser. Replies then match that server's: the completion's own text as
 `content`, with thinking inline and tool calls unparsed, and
 `reasoning_content: null`. A harness that replays `content` and drops
-`reasoning_content` (Terminus-2 through LiteLLM, for example) then sends each
+`reasoning_content` (Terminus-2 by default, for example) then sends each
 turn back unchanged, and a thinking model's history stays one path. With parsed
-replies, every replayed turn would lose its thinking and fork the graph.
+replies, every turn such a harness replays would lose its thinking and fork the
+graph.
 
 `--chat-template-kwargs` (a JSON object) passes options to the model's chat
 template on every render, the same ones `apply_chat_template` takes, e.g.
@@ -108,6 +109,15 @@ no vLLM counterpart. The model's call goes back as a `custom_tool_call`, and
 arguments that aren't `{"input": "<text>"}` go back as they are, for the client
 to answer with its own error. Other tool types (`web_search`, namespaces) are
 refused.
+
+Token mode samples a whole turn before it answers. A streamed Responses call is
+answered at once anyway: its headers and an SSE comment go out immediately, then
+a comment every `SKYCAP_STREAM_KEEPALIVE_SECONDS` (15) while the turn samples,
+then the reply's events. A long turn would otherwise send nothing for minutes,
+and whatever sits in between can give up first, such as a quick tunnel (524).
+The status is sent before the call has an outcome, so a failure arrives as a
+`response.failed` event. A retry still gets the original reply. Chat Completions
+streams are unchanged: one body, sent once the turn is sampled.
 
 A reply cut off at its token limit goes back as the API defines it,
 `status: "incomplete"` with reason `max_output_tokens`, and is recorded with
@@ -212,7 +222,7 @@ service.stop()                   # closes the tunnel, then writes what is still 
 
 | `--expose` | Reached at | Limits |
 | --- | --- | --- |
-| `cloudflare` | a random `https://*.trycloudflare.com` URL | development only: at most 200 requests in flight per tunnel (more get 429), a response that hasn't started within ~125 s gets 524, no SLA. Adds ~20 ms per call. |
+| `cloudflare` | a random `https://*.trycloudflare.com` URL | development only: at most 200 requests in flight per tunnel (more get 429), a response that hasn't started within ~125 s gets 524 (a streamed Responses call starts at once; a Chat Completions call doesn't), no SLA. Adds ~20 ms per call. |
 | `external_host` | `http://{host}:{port}` | plain HTTP; the address has to route to this node |
 | `pkg.module:Class` | whatever the class returns | an `skycap.exposure.Exposure` subclass, built with `--expose-kwargs` |
 
@@ -310,6 +320,12 @@ for another one. A rule that raises fails the `finish` with `PathRuleError`
 written, without samples, and a later `finish` runs the rule again.
 `pool.trajectory(meta, paths=...)` sets the rule a trajectory is finished
 with, including when its block raises before finishing.
+
+In tokens mode, a `cache_salt` in a request body is sent with that call. A call
+without one gets the `cache_salt` in its trajectory's `meta`, so the engine's
+prefix cache is keyed on it whether or not the harness forwards any body
+fields. Text mode forwards the request body as it is, salt included, and
+doesn't apply the `meta`'s.
 
 ## The record
 

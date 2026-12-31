@@ -65,7 +65,9 @@ class FakeRenderer:
         prompt = [START, *encode("assistant"), NL]
         return Rendered(token_ids=tokens + prompt, tail_indices=indices + [-1] * len(prompt))
 
-    def bridge(self, previous_prompt, previous_completion, new_messages, tools, previous_media=()) -> Rendered | None:
+    def bridge(
+        self, previous_prompt, previous_completion, new_messages, tools, previous_media=(), previous_tool_call_ids=()
+    ) -> Rendered | None:
         if not previous_completion or previous_completion[-1] != END:
             return None
         if any(m.get("role") == "assistant" for m in new_messages):
@@ -196,7 +198,13 @@ class FakeTrial:
         # As the agent finds its endpoint: an installed one in the sandbox's environment, Terminus-2 in its kwargs.
         # Harbor's Codex reads only OPENAI_BASE_URL (it writes it into Codex's config.toml) and ignores api_base.
         env = self.config["agent"].get("env") or {}
-        if self.config["agent"]["name"] == "codex":
+        from harbor.agents.installed.codex import Codex
+
+        from skyrl.integration.harbor_skycap.harbor_generator import (
+            agent_class,
+        )
+
+        if issubclass(agent_class(self.config["agent"]) or object, Codex):
             base_url = env.get("OPENAI_BASE_URL")
         else:
             base_url = env.get("OPENAI_API_BASE") or kwargs["api_base"]
@@ -228,6 +236,39 @@ class FakeTrial:
             history.append(await chat(session, history))
             if script == "timeout":
                 return verified(0.0, "AgentTimeoutError")
+            if script == "verifier_timeout":
+                # The agent finished; its tests outran the verifier's timeout, so Harbor has no verifier result.
+                return verified(1.0, "VerifierTimeoutError")
+            if script in ("submitted", "unsubmitted"):
+                # An agent that reports whether it submitted. Harbor grades the trial either way.
+                result = verified(1.0)
+                result.agent_result = SimpleNamespace(metadata={"submitted": script == "submitted"})
+                return result
+            if script in ("multistep_submitted", "multistep_unsubmitted", "multistep_timed_out"):
+                # A multi-step trial: Harbor keeps each step's context and error on its step result, none at the
+                # top, and still verifies a step whose agent failed.
+                result = verified(1.0)
+                result.agent_result = None
+                last = SimpleNamespace(
+                    agent_result=SimpleNamespace(metadata={"submitted": script == "multistep_submitted"}),
+                    exception_info=None,
+                )
+                if script == "multistep_timed_out":
+                    # Timed out before reporting.
+                    last.agent_result = SimpleNamespace(metadata=None)
+                    last.exception_info = SimpleNamespace(exception_type="AgentTimeoutError")
+                result.step_results = [
+                    SimpleNamespace(agent_result=SimpleNamespace(metadata={"submitted": False}), exception_info=None),
+                    last,
+                ]
+                return result
+            if script == "crashed":
+                # An agent that exited non-zero before reporting anything; Harbor still grades the trial.
+                result = verified(1.0)
+                result.exception_info = SimpleNamespace(
+                    exception_type="NonZeroAgentExitCodeError", exception_message="Command failed (exit 1)"
+                )
+                return result
             if script == "overflow":
                 # mini-swe-agent exiting on skycap's context-length 400: Harbor sees only a non-zero exit, and
                 # still runs the verifier.

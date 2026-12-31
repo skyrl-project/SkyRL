@@ -16,6 +16,8 @@ workdir:
 # Set secrets
 secrets:
   WANDB_API_KEY: null
+  # Ray token that all nodes share. Pass it at launch: --secret RAY_AUTH_TOKEN=$(openssl rand -hex 32)
+  RAY_AUTH_TOKEN: null
 
 envs:
   LOGGER: "wandb"  # change to "console" to print to stdout

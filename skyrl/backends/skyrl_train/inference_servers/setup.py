@@ -9,6 +9,7 @@ from ray.util.placement_group import placement_group as ray_placement_group
 
 from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
 from skyrl.train.config import (
+    FaultToleranceConfig,
     InferenceEngineConfig,
     SkyRLTrainConfig,
     get_config_as_dict,
@@ -53,6 +54,14 @@ class InferenceServerSetup:
     decode_server_groups: List[ServerGroup] = field(default_factory=list)
 
 
+def _start_server_groups(groups, on_servers_launched):
+    """Start all groups in parallel, run ``on_servers_launched``, then wait for every server."""
+    refs = [ref for group in groups for ref in group.start(blocking=False)]
+    if on_servers_launched is not None:
+        on_servers_launched()
+    ray.get(refs)
+
+
 def create_inference_servers(
     ie_cfg: InferenceEngineConfig,
     cli_args: Namespace,
@@ -60,6 +69,8 @@ def create_inference_servers(
     placement_group=None,
     *,
     start_port: int = VLLM_START_PORT,
+    on_servers_launched: Optional[Callable[[], None]] = None,
+    fault_tolerant: bool = False,
 ) -> InferenceServerSetup:
     """Build server groups and router from config.
 
@@ -67,18 +78,27 @@ def create_inference_servers(
     :class:`ServerGroup` per engine (each with ``data_parallel_size``
     servers).  When ``enable_pd=True``, prefill and decode groups are
     created separately and the router is configured for PD disaggregation.
+    Each server is seeded with ``server_seed(cli_args.seed, index)``, where
+    ``index`` is its position in the deployment: engine groups in order, or
+    prefill groups followed by decode groups when ``enable_pd`` is set.
 
     Args:
         ie_cfg: Inference engine config.
         cli_args: vLLM CLI args from :func:`build_vllm_cli_args` (the policy)
             or :func:`build_frozen_vllm_cli_args` (a frozen model).
         log_path: Log path for SkyRL logs
+        on_servers_launched: Optional driver work to submit after all start RPCs are in flight.
         placement_group: Optional resolved placement group for colocated
             training.  ``None`` when not colocated.
         start_port: Base of the first server's port window. Each server owns
             ``SERVER_PORT_STRIDE`` ports from its base, so a second deployment
             on the same nodes must start past the first one's
             ``num_engines * data_parallel_size`` windows.
+        fault_tolerant: Set up for fault-tolerant rollouts (non-colocated,
+            non-PD only): each server group gets its own placement group, so a
+            failed group can be torn down and recreated independently, and the
+            router uses ``sticky_least_loaded``, which keeps the session-to-server
+            mapping of healthy servers when servers are removed or added.
 
     Returns:
         An :class:`InferenceServerSetup` with the router, URLs, and
@@ -89,6 +109,9 @@ def create_inference_servers(
 
     gpus_per_server = ie_cfg.tensor_parallel_size * ie_cfg.pipeline_parallel_size
     is_colocated = placement_group is not None
+
+    if fault_tolerant and (placement_group is not None or ie_cfg.enable_pd):
+        raise ValueError("Per-group placement groups require non-colocated, non-PD inference servers.")
 
     if ie_cfg.enable_pd:
         # Role-specific engine kwargs (mutually exclusive with engine_init_kwargs;
@@ -125,6 +148,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=copy.deepcopy(prefill_cli_args),
                 num_servers=ie_cfg.data_parallel_size,
+                seed_offset=i * servers_per_group,
                 start_port=start_port + i * servers_per_group * SERVER_PORT_STRIDE,
                 placement_group=prefill_pg,
                 placement_group_bundle_offset=i * gpus_per_server * servers_per_group,
@@ -147,6 +171,7 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=copy.deepcopy(decode_cli_args),
                 num_servers=ie_cfg.data_parallel_size,
+                seed_offset=(num_prefill + i) * servers_per_group,
                 start_port=start_port + (num_prefill + i) * servers_per_group * SERVER_PORT_STRIDE,
                 placement_group=decode_pg,
                 placement_group_bundle_offset=decode_bundle_offset + i * gpus_per_server * servers_per_group,
@@ -164,16 +189,7 @@ def create_inference_servers(
             for i in range(num_decode)
         ]
 
-        # Start all prefill and decode groups in parallel (non-blocking)
-        all_refs = []
-        for g in prefill_server_groups:
-            all_refs.extend(g.start(blocking=False))
-
-        for g in decode_server_groups:
-            all_refs.extend(g.start(blocking=False))
-
-        # Wait for all servers to be ready in one shot
-        ray.get(all_refs)
+        _start_server_groups(prefill_server_groups + decode_server_groups, on_servers_launched)
 
         # Collect URLs — refs are already resolved so lazy property returns immediately
         prefill_urls = [info.url for g in prefill_server_groups for info in g.server_infos]
@@ -219,7 +235,7 @@ def create_inference_servers(
     else:
         # When not colocated, create a shared PG for all engine groups so
         # that bundle offsets index into a valid range.
-        if placement_group is None:
+        if placement_group is None and not fault_tolerant:
             total_gpus = ie_cfg.num_engines * gpus_per_server * ie_cfg.data_parallel_size
             bundles = [{"GPU": 1, "CPU": 1} for _ in range(total_gpus)]
             raw_pg = ray_placement_group(bundles, strategy="PACK")
@@ -230,29 +246,37 @@ def create_inference_servers(
             ServerGroup(
                 cli_args=cli_args,
                 num_servers=ie_cfg.data_parallel_size,
+                seed_offset=i * ie_cfg.data_parallel_size,
                 placement_group=placement_group,
                 start_port=start_port + i * ie_cfg.data_parallel_size * SERVER_PORT_STRIDE,
                 enable_dp=ie_cfg.data_parallel_size > 1,
                 distributed_executor_backend=ie_cfg.distributed_executor_backend,
-                placement_group_bundle_offset=i * gpus_per_server * ie_cfg.data_parallel_size,
+                placement_group_bundle_offset=(
+                    0 if fault_tolerant else i * gpus_per_server * ie_cfg.data_parallel_size
+                ),
+                # Bounds the per-group placement group of fault-tolerant rollouts.
+                placement_group_timeout_s=SKYRL_RAY_PG_TIMEOUT_IN_S,
                 enable_ray_prometheus_stats=ie_cfg.enable_ray_prometheus_stats,
                 use_expandable_segments=ie_cfg.use_expandable_segments,
             )
             for i in range(ie_cfg.num_engines)
         ]
 
-        # Start all engine groups in parallel (non-blocking)
-        all_refs = []
-        for g in server_groups:
-            all_refs.extend(g.start(blocking=False))
-
-        # Wait for all servers to be ready in one shot
-        ray.get(all_refs)
+        _start_server_groups(server_groups, on_servers_launched)
 
         # Collect URLs — refs are already resolved so lazy property returns immediately
         server_urls = [info.url for g in server_groups for info in g.server_infos]
 
-        router_args = build_router_args(ie_cfg, server_urls=server_urls)
+        router_args = build_router_args(
+            ie_cfg,
+            server_urls=server_urls,
+            policy=FAULT_TOLERANT_ROUTER_POLICY if fault_tolerant else "consistent_hash",
+        )
+        if fault_tolerant and router_args.policy != FAULT_TOLERANT_ROUTER_POLICY:
+            raise ValueError(
+                f"Fault-tolerant rollouts need router policy {FAULT_TOLERANT_ROUTER_POLICY!r}, but "
+                f"generator.inference_engine.router_init_kwargs sets {router_args.policy!r}."
+            )
         router = VLLMRouter(router_args, log_path=log_path)
         proxy_url = router.start()
         logger.info(f"HTTP Inference: proxy_url={proxy_url}, server_urls={server_urls}, " f"colocated={is_colocated}")
@@ -264,15 +288,27 @@ def create_inference_servers(
         )
 
 
+# Keeps the session-to-server mapping of healthy servers when a failed group is removed
+# from or re-added to the router, so only sessions of the failed group lose their KV cache.
+FAULT_TOLERANT_ROUTER_POLICY = "sticky_least_loaded"
+
+
+def inference_ft_enabled(ft_cfg: FaultToleranceConfig) -> bool:
+    """Whether fault-tolerant rollouts (``ServerHealthManager``) are enabled."""
+    return ft_cfg.enabled and ft_cfg.enable_inference_ft
+
+
 def build_new_inference_client(
     cfg: SkyRLTrainConfig,
     tokenizer,
     placement_group: Optional[ResolvedPlacementGroup] = None,
+    *,
+    on_servers_launched: Optional[Callable[[], None]] = None,
 ) -> Tuple[RemoteInferenceClient, InferenceServerSetup]:
     """Build the new HTTP-based inference client and supporting state for the policy.
 
     :func:`build_new_inference_client_impl` with the policy's engine block, model path and vLLM args,
-    plus the policy-only client fields (tokenizer, capture, score centering, LoRA sync).
+    plus the policy-only client fields (tokenizer, capture and its width, score centering, LoRA sync).
 
     Args:
         cfg: SkyRL train config.
@@ -290,10 +326,20 @@ def build_new_inference_client(
         make_cli_args=lambda: build_vllm_cli_args(cfg),
         placement_group=placement_group,
         tokenizer=tokenizer,
+        on_servers_launched=on_servers_launched,
         enable_return_routed_experts=ie_cfg.enable_return_routed_experts,
         enable_return_sample_support_set=ie_cfg.enable_return_sample_support_set,
-        enable_return_sample_support_logprobs=cfg.trainer.algorithm.enable_score_centering,
+        candidate_top_k=ie_cfg.candidate_top_k,
+        enable_return_sample_support_logprobs=(
+            ie_cfg.enable_return_sample_support_logprobs or cfg.trainer.algorithm.enable_score_centering
+        ),
         uses_lora_weight_sync=_uses_lora_weight_sync(cfg),
+        fault_tolerant=inference_ft_enabled(cfg.trainer.fault_tolerance),
+        server_error_retry_window_s=(
+            cfg.trainer.fault_tolerance.server_error_retry_window_s
+            if inference_ft_enabled(cfg.trainer.fault_tolerance)
+            else 0.0
+        ),
     )
 
 
@@ -305,6 +351,8 @@ def build_new_inference_client_impl(
     make_cli_args: Callable[[], Namespace],
     placement_group: Optional[ResolvedPlacementGroup] = None,
     start_port: int = VLLM_START_PORT,
+    on_servers_launched: Optional[Callable[[], None]] = None,
+    fault_tolerant: bool = False,
     **client_kwargs: Any,
 ) -> Tuple[RemoteInferenceClient, InferenceServerSetup]:
     """Resolve a model's servers from its engine config and build the client that drives them.
@@ -331,6 +379,8 @@ def build_new_inference_client_impl(
             otherwise. Passed through to ``create_inference_servers`` in
             the internal-servers branch; ignored on external branches.
         start_port: Base of the first launched server's port window; see
+            :func:`create_inference_servers`.
+        fault_tolerant: Set up servers and router for fault-tolerant rollouts; see
             :func:`create_inference_servers`.
         **client_kwargs: Role-specific :class:`RemoteInferenceClient` fields.
 
@@ -379,6 +429,8 @@ def build_new_inference_client_impl(
             log_path=log_path,
             placement_group=placement_group,
             start_port=start_port,
+            on_servers_launched=on_servers_launched,
+            fault_tolerant=fault_tolerant,
         )
 
     client = RemoteInferenceClient(

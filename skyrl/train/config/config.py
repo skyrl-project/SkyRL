@@ -258,7 +258,10 @@ class OptimizerConfig(BaseConfig):
     """Number of mini-batch steps to warmup the optimizer."""
     scheduler: str = "constant_with_warmup"
     """Learning rate scheduler. Intended to align with ``transformers.SchedulerType``:
-    https://huggingface.co/docs/transformers/main/en/main_classes/optimizer_schedules#transformers.SchedulerType"""
+    https://huggingface.co/docs/transformers/main/en/main_classes/optimizer_schedules#transformers.SchedulerType
+
+    The Megatron backend runs it on Megatron-Core's ``OptimizerParamScheduler`` and supports
+    ``constant_with_warmup`` and ``cosine``. ``cosine`` decays to 0 over the run's training steps after the warmup."""
 
 
 @dataclass
@@ -502,6 +505,10 @@ class MegatronOptimizerOffloadToDiskConfig(BaseConfig):
 
 @dataclass
 class MegatronLoraConfig(BaseConfig):
+    """Megatron LoRA settings. LoRA keeps the base model as loaded, MoE routing included: the expert
+    bias that DeepSeek-style routers move for load balancing (``e_score_correction_bias``) is frozen
+    too, with either ``merge_lora`` setting."""
+
     lora_type: str = "lora"
     """``"lora"`` or ``"canonical_lora"``.
     See https://docs.nvidia.com/nemo/megatron-bridge/0.2.0/apidocs/bridge/bridge.peft.lora.html"""
@@ -568,11 +575,15 @@ class MTPLossType(StrEnum):
     draft head's next-token prediction; they differ in the target.
 
     ``DISTRIBUTION``: the policy's own detached next-token distribution at each position (soft labels,
-    distillation). Its teacher is the full main logits, so it requires CP=1, PP=1 and no fused LM head.
+    distillation), untempered; ``mtp_kl_loss`` logs its KL part. It scores the hard-label loss's positions: by
+    default those whose target is a generated token, else every real position whose target is a real token
+    (``trainer.mtp.train_on_generations_only``). It runs with CP (the teacher is rolled across the CP ranks), PP
+    and the fused LM head with a Triton backend (whose kernel takes the policy's hidden states as a soft target).
 
     ``HARD_LABEL``: the token the policy actually generated at that position (one hard label per generated token,
-    the heads' pretraining objective), a sample from the same sampler that verifies the drafts. It is scored
-    through the detached output layer on the policy's packed / CP-aware / fused-LM-head log-prob path, so it also
+    the heads' pretraining objective), a sample from the same sampler that verifies the drafts; on the prompt too
+    (``trainer.mtp.train_on_generations_only=false``), the prompt's real token there. It is scored through the
+    detached output layer on the policy's packed / CP-aware / fused-LM-head log-prob path, so it also
     runs with CP, PP and the fused LM head (on a GPTModel and on a HybridModel).
 
     Both are a token mean over the whole mini-batch (see ``MegatronConfig.mtp_loss_weight``). For now both train
@@ -586,6 +597,19 @@ class MTPLossType(StrEnum):
 
 
 MTP_LOSS_TYPES = tuple(loss_type.value for loss_type in MTPLossType)
+# ``trainer.mtp.depth_attention``: see ``MTPConfig.depth_attention``.
+MTP_DEPTH_ATTENTION = ("first_depth_kv", "unrolled")
+
+
+def require_mtp_for_distribution_loss(field_name: str, loss_type: str, mtp_enabled: bool) -> None:
+    """Reject the distribution draft loss when ``trainer.mtp.enabled`` is false: that loss trains the MTP heads, and
+    with MTP off they are not built. ``field_name`` is the config path ``loss_type`` was read from."""
+    if loss_type == MTPLossType.DISTRIBUTION and not mtp_enabled:
+        raise ValueError(
+            f"{field_name}='distribution' needs trainer.mtp.enabled=true: the distribution draft loss trains the "
+            "MTP heads, which are off. Set trainer.mtp.enabled=true and trainer.mtp.loss_type='distribution', or "
+            f"leave {field_name} at 'hard_label' (the default)."
+        )
 
 
 @dataclass
@@ -834,8 +858,11 @@ class MegatronConfig(BaseConfig):
     supports resharding along the data-parallel dimension. See
     https://github.com/NVIDIA/Megatron-LM/blob/core_v0.16.0/megatron/core/optimizer/distrib_optimizer.py"""
     freeze_moe_router: bool = False
-    """If True, freeze MoE router parameters so they are not updated during training. No-op on
-    non-MoE models."""
+    """If True, keep MoE routing fixed during training: the router weights get no gradient, and the
+    expert bias that DeepSeek-style routers use for load balancing (``e_score_correction_bias``) is
+    not updated after each step. Raises with quantile balancing in its ``micro_batch`` estimation
+    scope, whose routing bias Megatron updates regardless. No-op on non-MoE models. With LoRA the
+    expert bias is frozen whether or not this is set."""
     freeze_dsa_indexer: bool = False
     """If True, freeze the dynamic-sparse-attention indexer parameters. The indexer emits top-k
     *indices*, which are not differentiable. With auxiliary indexer loss disabled, these parameters
@@ -855,18 +882,27 @@ class MegatronConfig(BaseConfig):
     mtp_loss_chunk_size: Optional[int] = 1024
     """Sequence-chunk size for the draft loss, to bound peak memory at large vocab (e.g. Qwen3.5's 248K,
     where the full-sequence softmax OOMs). ``"distribution"`` checkpoints each chunk of its full-vocab soft
-    cross-entropy (ignored when ``mtp_loss_topk`` is set); ``"hard_label"`` chunks its log-prob computation.
-    Numerically identical to no chunking. ``None`` disables it."""
+    cross-entropy (ignored when ``mtp_loss_topk`` is set or with the fused LM head, which never builds the
+    logits); ``"hard_label"`` chunks its log-prob computation. Numerically identical to no chunking. ``None``
+    disables it."""
     mtp_loss_topk: Optional[int] = None
     """If set, use a top-k approximation of the soft-CE draft loss: distill only the teacher's top-k
     tokens (renormalized), ``O(seq*k)`` memory instead of ``O(seq*vocab)`` -- fits at large vocab
     without fragmentation. Reconciled across the TP group, so it scales to any parallel size.
-    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``."""
+    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``.
+    Ignored with the fused LM head, whose distribution loss is exact, and with ``trainer.mtp.enabled=false`` (each
+    warns)."""
     mtp_loss_type: str = MTPLossType.HARD_LABEL.value
-    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
+    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``. ``"distribution"``
+    with ``trainer.mtp.enabled=false`` is rejected by ``validate_cfg``, as it is on ``trainer.mtp.loss_type``."""
+    mtp_train_on_generations_only: bool = True
+    """Set from ``trainer.mtp.train_on_generations_only``: both draft losses train only the positions whose target is
+    a generated token."""
     async_dist_ckpt_save: bool = False
     """Write the torch_dist checkpoint from a background process so training resumes
     immediately; the pending write is finalized at the next checkpoint and at shutdown.
+    ``latest_ckpt_global_step.txt`` only advances to a checkpoint once its write is finalized,
+    so a crash mid-write resumes from the previous checkpoint.
     The on-disk format is identical to a synchronous save. Only the sharded
     model/optimizer state is async -- the rank-0 HF config/tokenizer write stays inline.
     Falls back to synchronous for cloud paths."""
@@ -1203,10 +1239,19 @@ class DPPOConfig(BaseConfig):
     """Divergence threshold for negative advantages (0.2 for TV, 0.05 for KL recommended)."""
     delta_high: float = 0.2
     """Divergence threshold for positive advantages (0.2 for TV, 0.05 for KL recommended)."""
+    ratio_cap: Optional[float] = None
+    """Cap on the importance weight ``π/μ`` of tokens inside the trust region; ``None`` leaves it uncapped.
+    With a cap ``c`` the loss is ``-A · min(r, c).detach() · log π``. Must be at least 1. See
+    https://docs.skyrl.ai/docs/algorithms/off_policy_correction#dppo-loss-and-ratio-cap."""
 
     def __post_init__(self):
         if self.dppo_type not in ["binary_tv", "binary_kl"]:
             raise ValueError("Invalid DPPO type")
+        if self.ratio_cap is not None and self.ratio_cap < 1.0:
+            raise ValueError(
+                f"ratio_cap must be at least 1 or null, got {self.ratio_cap}: "
+                "a cap below 1 down-weights tokens on which the trainer and the sampler agree."
+            )
 
 
 # see https://docs.skyrl.ai/docs/algorithms/off_policy_correction for more details
@@ -1451,10 +1496,48 @@ class FullyAsyncConfig(BaseConfig):
     """Wall-clock seconds generation stays paused to stand in for the (skipped) weight broadcast.
     0.0 = pause then immediately resume."""
 
+    overlap_model_startup: bool = True
+    """Start training models while managed inference servers warm up on separate GPUs.
+    Disable for custom trainer factories that own model initialization or use a custom optimizer schedule."""
+
 
 # ---------------------------------------------------------------------------
 # Sampling / Chat Template
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class FaultToleranceConfig(BaseConfig):
+    """Fault tolerance for inference server failures (non-colocated only)."""
+
+    enabled: bool = False
+    """Enable fault tolerance features."""
+    enable_inference_ft: bool = False
+    """Monitor inference server groups, replace unhealthy ones and keep training going."""
+    timeout_to_restore_servers_in_s: float = 1800.0
+    """Timeout for one attempt at bringing a replacement server group up.
+
+    A timed-out attempt counts as a failure and is retried."""
+    max_failures_to_handle: int = 3
+    """Server group failures (including failed restore attempts) to handle before failing the run."""
+    server_poll_interval_s: float = 10.0
+    """Seconds between health polls of every inference server."""
+    health_generate_timeout_s: float = 20.0
+    """Seconds vLLM waits for each engine rank before answering ``probe_timeout``.
+
+    Sent as ``/health_generate``'s ``timeout_s``."""
+    health_check_timeout_s: float = 45.0
+    """HTTP timeout for one ``/health_generate`` probe. Must exceed ``health_generate_timeout_s``."""
+    unhealthy_threshold: int = 2
+    """Consecutive probe timeouts before a server group is replaced.
+
+    Counts our own HTTP timeouts and vLLM's ``probe_timeout`` outside a weight sync. Conclusive failures (engine
+    dead, probe failed, connection refused) replace the group on the first poll."""
+    server_error_retry_window_s: float = 600.0
+    """Seconds a request keeps retrying 5xx responses and connection errors after its first failure.
+
+    Must cover detection and deregistration of a failed group, about
+    ``unhealthy_threshold * (server_poll_interval_s + health_generate_timeout_s)`` for a hang."""
 
 
 @dataclass
@@ -1659,6 +1742,15 @@ class InferenceEngineConfig(BaseConfig):
     Used together with ``trainer.policy.megatron_config.moe_enable_routing_replay``."""
     enable_return_sample_support_set: bool = False
     """Return the bounded sampler support used to renormalize rollout logprobs."""
+    candidate_top_k: Optional[int] = None
+    """Capture each response position's top ``candidate_top_k`` tokens instead of the sampler's support.
+    Requires a width greater than 1 and an untruncated sampler (``sampling_params.top_k=-1``, ``top_p=1.0``,
+    ``min_p=0.0``). Rows are the plain top-k, so the sampled token may be outside its row. Member logprobs are
+    the sampler's processed ones, which are the policy's own at temperature 1. ``None`` records the sampler's
+    own support, bounded by ``sampling_params.top_k``, for sample-support replay."""
+    enable_return_sample_support_logprobs: bool = False
+    """Also return each captured member's sampler logprob. Requires ``enable_return_sample_support_set``.
+    Score centering turns it on regardless."""
     max_num_batched_tokens: int = 8192
     """vLLM continuous-batching parameter: maximum number of tokens to pack into a batch."""
     enforce_eager: bool = False
@@ -1848,23 +1940,70 @@ class MTPConfig(BaseConfig):
     num_speculative_tokens: int = 1
     """Draft depth vLLM speculates per step, independent of the trained head count. Single-head
     checkpoints (Qwen3.5/Qwen3-Next/DeepSeek-V3) reuse the one head autoregressively at depths > 1;
-    expect acceptance to decay with depth (the head is trained at depth 1)."""
+    expect acceptance to decay with depth (by default the head is trained at depth 1; see train_depths)."""
+    train_depths: int = 1
+    """Draft depths the loss trains (averaged, or weighted by ``depth_loss_gamma``). ``k > 1`` needs a
+    single-MTP-layer checkpoint and unrolls that layer ``k`` times: depth ``j`` takes the layer's depth ``j - 1``
+    output and token ``t + j``. ``depth_attention`` sets what its attention reads, and so whether depth ``j`` is
+    what vLLM computes at draft step ``j``; its default supports GLM-5.x only."""
+    depth_attention: str = "first_depth_kv"
+    """What the attention of an unrolled depth ``j >= 2`` reads (``train_depths > 1``).
+
+    ``"first_depth_kv"``: what vLLM's MTP proposer computes at draft step ``j`` for a DSA layer whose checkpoint sets
+    ``index_share_for_mtp_iteration`` (GLM-5.x). The draft steps share the layer's one KV cache, where the steps' own
+    entries are written but never read: steps ``j >= 2`` reuse step 1's sparse top-k, which indexes depth-1 entries
+    only. So the query at depth ``j``, position ``s`` (RoPE position ``s + j - 1``) attends to depth 1's keys/values
+    through depth 1's top-k for position ``s``, and runs no indexer. Needs the layer's attention to be megatron-core's
+    ``DSAttention``, with top-k index sharing (``dsa_indexer_topk_freq > 1``) under a fused ``dsa_kernel_backend``.
+    Checked at model init.
+
+    ``"unrolled"``: megatron-core's repeated-layer chain: each depth reruns the layer over the whole sequence, its
+    queries attending to its own keys (with a fresh top-k for DSA). No vLLM draft step computes exactly this. Use it
+    for checkpoints that ``"first_depth_kv"`` rejects, such as MiMo."""
+    depth_loss_gamma: Optional[float] = None
+    """Weight depth ``j``'s draft loss by ``exp(-(j - 1) / gamma)``, normalized over the depths to sum to 1.
+    ``None``: the plain mean over depths."""
     loss_weight: float = 0.1
     """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean over
     the whole mini-batch. See ``MegatronConfig.mtp_loss_weight``."""
     loss_type: str = MTPLossType.HARD_LABEL.value
-    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``."""
+    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``. ``"distribution"``
+    needs ``enabled=True``; with MTP off it is rejected when the config is built and by ``validate_cfg``."""
+    train_on_generations_only: bool = True
+    """Train the draft heads only at positions whose target is a generated (loss-mask) token, the tokens speculative
+    decoding drafts. Both losses train the same positions: depth ``d``'s position ``t`` when ``t`` and its target
+    ``t + d + 2`` are real tokens of the same row (packed sub-sequence) and, with ``true``, the target is a generated
+    token. ``false`` also trains on the prompt, every such position: the ``"hard_label"`` loss is then cross-entropy on
+    the prompt's real next tokens too, as in LM pretraining, and the ``"distribution"`` loss distills the policy's
+    distribution there."""
     lr: Optional[float] = None
     """Peak learning rate of the MTP heads, in their own Megatron optimizer parameter group; ``None`` uses the
     policy's ``optimizer_config.lr``. The group follows the policy's schedule, with ``min_lr`` at the policy's
     ``min_lr / lr`` ratio. At an RL lr such as 1e-6 a pretrained head barely moves (Adam moves each weight by
     about the lr per step), so a head that should track the policy usually needs a larger one."""
+    lr_warmup_steps: int = 0
+    """Linear warmup of the heads' own lr (needs ``lr``) over this many optimizer steps: step ``n`` sets it to
+    ``lr * n / lr_warmup_steps``; afterwards the heads follow the policy's schedule. The policy's own lr is unchanged.
+    ``0`` disables it."""
 
     def __post_init__(self) -> None:
         if self.loss_type not in MTP_LOSS_TYPES:
             raise ValueError(f"trainer.mtp.loss_type must be one of {MTP_LOSS_TYPES}, got {self.loss_type!r}.")
+        if self.train_depths < 1:
+            raise ValueError(f"trainer.mtp.train_depths must be >= 1, got {self.train_depths}")
+        if self.depth_attention not in MTP_DEPTH_ATTENTION:
+            raise ValueError(
+                f"trainer.mtp.depth_attention must be one of {MTP_DEPTH_ATTENTION}, got {self.depth_attention!r}"
+            )
+        if self.depth_loss_gamma is not None and self.depth_loss_gamma <= 0:
+            raise ValueError(f"trainer.mtp.depth_loss_gamma must be > 0 or None, got {self.depth_loss_gamma}")
         if self.lr is not None and self.lr <= 0:
             raise ValueError(f"trainer.mtp.lr must be > 0, got {self.lr}")
+        if self.lr_warmup_steps < 0 or (self.lr_warmup_steps and self.lr is None):
+            raise ValueError(
+                f"trainer.mtp.lr_warmup_steps must be >= 0 and needs trainer.mtp.lr, got {self.lr_warmup_steps}"
+            )
+        require_mtp_for_distribution_loss("trainer.mtp.loss_type", self.loss_type, self.enabled)
 
 
 # ---------------------------------------------------------------------------
@@ -1910,6 +2049,7 @@ class TrainerConfig(BaseConfig):
     algorithm: AlgorithmConfig = field(default_factory=AlgorithmConfig)
     mtp: MTPConfig = field(default_factory=MTPConfig)
     fully_async: FullyAsyncConfig = field(default_factory=FullyAsyncConfig)
+    fault_tolerance: FaultToleranceConfig = field(default_factory=FaultToleranceConfig)
     gradient_checkpointing: bool = True
     """Use gradient checkpointing (activation recomputation) to trade compute for memory."""
     gradient_checkpointing_use_reentrant: bool = False
@@ -2093,9 +2233,17 @@ class TrainerConfig(BaseConfig):
     ``"triton_block_sparse"``. The block-sparse backend preserves token order
     and skips wholly inactive loss-mask row tiles for SFT or RL. It can regress
     near a fully active mask; select it only after benchmarking representative
-    masks and sharding. Sample-support replay is not supported. Triton backends
-    require CUDA + triton and fall back to ``"torch"`` when unavailable.
+    masks and sharding. Under sample-support replay the recorded candidates
+    already supply the sparsity, so the row mask and spans are not built.
+    Triton backends require CUDA + Triton; import and execution errors propagate.
     Ignored unless ``fused_lm_head_logprob`` is true."""
+    fused_lm_head_block_sparse_forward_only: bool = False
+    """Also run forward-only log-prob passes (old/ref policy, Tinker ``forward``)
+    block-sparse under ``"triton_block_sparse"``. Off by default: forward-only
+    passes stay dense so every position gets a real log-prob. When on, positions
+    with ``loss_mask == 0`` return 0.0, which is safe for SkyRL's trainer (its
+    consumers mask by ``loss_mask``) but not for API callers reading every
+    position. Ignored for other backends."""
 
     grafana_annotations: GrafanaAnnotationsConfig = field(default_factory=GrafanaAnnotationsConfig)
     """Optional Grafana run annotation publishing, disabled by default."""
@@ -2408,13 +2556,41 @@ class SkyRLTrainConfig(BaseConfig):
                 raise ValueError(reason)
             algorithm.enable_score_centering = reason is None
 
+        if (
+            self.generator.inference_engine.enable_return_sample_support_logprobs
+            and not self.generator.inference_engine.enable_return_sample_support_set
+        ):
+            raise ValueError(
+                "generator.inference_engine.enable_return_sample_support_logprobs requires "
+                "enable_return_sample_support_set"
+            )
+
         # Eval requests opt out of capture and do not use these constraints.
         if self.generator.inference_engine.enable_return_sample_support_set:
             sampling_params = self.generator.sampling_params
             if sampling_params.temperature <= 0:
                 raise ValueError("sample-support capture requires generator.sampling_params.temperature > 0")
-            if sampling_params.top_k <= 1:
+            # An explicit candidate_top_k sets the width; otherwise the support is the sampler's own.
+            candidate_top_k = self.generator.inference_engine.candidate_top_k
+            if sampling_params.top_k <= 1 and candidate_top_k is None:
                 raise ValueError("sample-support capture requires generator.sampling_params.top_k > 1")
+            if candidate_top_k is not None and candidate_top_k <= 1:
+                raise ValueError(
+                    f"generator.inference_engine.candidate_top_k must be greater than 1, got {candidate_top_k}"
+                )
+            if candidate_top_k is not None and self.trainer.algorithm.enable_sample_support_replay:
+                raise ValueError(
+                    "sample-support replay renormalizes over the sampler's own support; unset candidate_top_k"
+                )
+            # A truncated sampler would mask candidates to -inf and renormalize the rest, so the rows would no
+            # longer be the policy's top-k.
+            if candidate_top_k is not None and (
+                sampling_params.top_k > 0 or sampling_params.top_p < 1.0 or sampling_params.min_p > 0.0
+            ):
+                raise ValueError(
+                    "generator.inference_engine.candidate_top_k needs an untruncated sampler: set "
+                    "generator.sampling_params.top_k=-1, top_p=1.0 and min_p=0.0"
+                )
             if sampling_params.repetition_penalty != 1.0:
                 raise ValueError("sample-support capture requires repetition_penalty=1.0")
             if sampling_params.additional_kwargs:

@@ -34,7 +34,7 @@ skyrl/backends/skyrl_train/weight_sync/
 └── sharded_rdt/            # the sharded_rdt (NIXL pull) backend; __init__ is import-free
     ├── rdt_send.py             # its WeightSources + build_rdt_trainer_init_info
     ├── sharded_rdt_base.py     # GroupedWeightSource + layerwise_groups (the two RDT-only channels)
-    ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL
+    ├── rdt_libfabric_shim.py   # LIBFABRIC provider shim for NIXL; warns on a libfabric < 2.6.0amzn1.0 (issue 2850)
     ├── sharded_rdt_trainer.py  # vendored: trainer engine + the _RDTProducerServer sidecar
     ├── sharded_rdt_engine.py   # vendored: consumer engine (runs in the vLLM worker)
     ├── sharded_rdt_common.py   # vendored: RdtRouter, op-chain allowlist, buffer sizing

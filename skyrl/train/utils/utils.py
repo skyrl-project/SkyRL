@@ -55,7 +55,9 @@ from skyrl.train.config.config import (
     MTPLossType,
     SkyRLTrainConfig,
     get_config_as_dict,
+    require_mtp_for_distribution_loss,
 )
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils import deadline
 from skyrl.utils.tok import check_is_vlm
 
@@ -293,29 +295,21 @@ def validate_megatron_cfg(cfg: SkyRLTrainConfig):
             cfg.generator.inference_engine.enable_return_routed_experts
         ), "rollout router replay (r3) is only supported when enable_return_routed_experts is True"
 
-    # The MTP draft loss's parallelism limits, per loss type. Read trainer.mtp.loss_type: validate_cfg runs this
-    # before _apply_mtp_config copies it to megatron_config.mtp_loss_type.
+    # Under the fused LM head the distribution draft loss scores hidden states through the Triton kernel, which
+    # takes the policy's as a soft target. Read trainer.mtp.loss_type: validate_cfg runs this before
+    # _apply_mtp_config copies it to megatron_config.mtp_loss_type.
     mtp = cfg.trainer.mtp
-    mcfg = policy_cfg.megatron_config
-    if mtp.enabled and mtp.loss_type == MTPLossType.DISTRIBUTION:
-        # It distills the full main logits: its teacher / label rolls are CP-unaware, the MTP block's ids are laid
-        # out per stage, and the fused LM head never builds those logits.
-        if mcfg.context_parallel_size > 1:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support context_parallel_size > 1: its teacher / "
-                "label roll is CP-unaware. Use trainer.mtp.loss_type='hard_label'."
-            )
-        if mcfg.pipeline_model_parallel_size > 1:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support pipeline_model_parallel_size > 1. "
-                "Use trainer.mtp.loss_type='hard_label'."
-            )
-        if cfg.trainer.fused_lm_head_logprob:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support trainer.fused_lm_head_logprob=true: the fused "
-                "path skips the output-layer matmul, so there are no main logits to use as the draft teacher. Use "
-                "trainer.mtp.loss_type='hard_label', or disable fused_lm_head_logprob."
-            )
+    if (
+        mtp.enabled
+        and mtp.loss_type == MTPLossType.DISTRIBUTION
+        and cfg.trainer.fused_lm_head_logprob
+        and cfg.trainer.fused_lm_head_logprob_backend == FusedLmHeadBackend.TORCH
+    ):
+        raise ValueError(
+            "trainer.mtp.loss_type='distribution' with trainer.fused_lm_head_logprob=true needs "
+            "trainer.fused_lm_head_logprob_backend='triton' or 'triton_block_sparse' (the torch backend has no soft "
+            "target). Or use trainer.mtp.loss_type='hard_label'."
+        )
 
     worker_configs = [(cfg.trainer.policy, "policy"), (cfg.trainer.ref, "ref")]
     for config, worker_type in worker_configs:
@@ -356,9 +350,18 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     """
     mtp = cfg.trainer.mtp
     mcfg = cfg.trainer.policy.megatron_config
+    # MTPConfig rejects loss_type='distribution' with MTP off when it is built; check again for fields set after
+    # that, and for the Megatron-side field, which this function overwrites only when MTP is on.
+    require_mtp_for_distribution_loss("trainer.mtp.loss_type", mtp.loss_type, mtp.enabled)
+    require_mtp_for_distribution_loss("trainer.policy.megatron_config.mtp_loss_type", mcfg.mtp_loss_type, mtp.enabled)
     if not mtp.enabled:
         if mtp.lr is not None:
             logger.warning("trainer.mtp.lr is ignored: trainer.mtp.enabled=false, so no MTP heads are trained.")
+        if mcfg.mtp_loss_topk is not None:
+            logger.warning(
+                "trainer.policy.megatron_config.mtp_loss_topk is ignored: trainer.mtp.enabled=false, so no MTP heads "
+                "are trained."
+            )
         # Explicit 0 force-disables MTP even on MTP-capable models.
         mcfg.mtp_num_layers = 0
         return
@@ -379,11 +382,18 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     # model's HF config; MegatronWorker fails loud if it resolves to zero while MTP is enabled).
     mcfg.mtp_loss_weight = mtp.loss_weight
     mcfg.mtp_loss_type = mtp.loss_type
+    mcfg.mtp_train_on_generations_only = mtp.train_on_generations_only
     # The hard-label loss has no teacher distribution for mtp_loss_topk to truncate.
     if mtp.loss_type == MTPLossType.HARD_LABEL and mcfg.mtp_loss_topk is not None:
         raise ValueError(
             f"trainer.policy.megatron_config.mtp_loss_topk={mcfg.mtp_loss_topk} has no effect with "
             "trainer.mtp.loss_type='hard_label'. Remove mtp_loss_topk or set trainer.mtp.loss_type='distribution'."
+        )
+    # The fused-LM-head distribution loss is exact without materializing the logits, so it ignores mtp_loss_topk.
+    if mcfg.mtp_loss_topk is not None and cfg.trainer.fused_lm_head_logprob:
+        logger.warning(
+            "trainer.policy.megatron_config.mtp_loss_topk is ignored with trainer.fused_lm_head_logprob=true: the "
+            "fused-LM-head distribution draft loss is exact."
         )
 
     # SKYRL_DISABLE_SPEC=1: train the MTP heads, but keep the vLLM rollout plain autoregressive.
@@ -1232,6 +1242,12 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     if os.environ.get("CUDA_HOME"):
         env_vars["CUDA_HOME"] = os.environ["CUDA_HOME"]
 
+    # libfabric before 2.6.0amzn1.0 completes a same-host GPU read early, and a sharded_rdt engine then loads wrong
+    # weights (issue 2850). FI_EFA_ENABLE_SHM_TRANSFER=0 is the workaround. libfabric reads it in each process that
+    # creates a NIXL agent (the trainer ranks and the vLLM workers), so forward the driver's value to them.
+    if os.environ.get("FI_EFA_ENABLE_SHM_TRANSFER"):
+        env_vars["FI_EFA_ENABLE_SHM_TRANSFER"] = os.environ["FI_EFA_ENABLE_SHM_TRANSFER"]
+
     # NOTE (erictang000): This should no longer be required since this has been removed in vllm
     # and fixed in NCCL (https://github.com/vllm-project/vllm/pull/24141, https://github.com/NVIDIA/nccl/issues/1234), but empirically seeing OOMs for
     # that previously ran successfully, so keeping this to maintain backwards compatibility.
@@ -1250,10 +1266,12 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
         # useful when tp > 1 (and thus megatron sequence_parallel is enabled)
         # see: https://github.com/NVIDIA/Megatron-LM/issues/533#issuecomment-1760193239
         env_vars["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
-        # Propagate fla's GDN backend choice to Ray workers. Default 1 keeps fla's
-        # TileLang default (works on Hopper); export FLA_TILELANG=0 on Blackwell (B200),
-        # where the TileLang packed backward aborts, to fall back to the Triton kernels.
-        env_vars["FLA_TILELANG"] = os.environ.get("FLA_TILELANG", "1")
+        # fla runs the GatedDeltaNet backward (Qwen-3.5/3.6) on TileLang or Triton kernels. With FLA_TILELANG unset,
+        # it chooses in each worker from that worker's GPU: TileLang on Hopper, Triton elsewhere. 0 turns every fla
+        # TileLang backend off; any other value turns them all on, and the TileLang packed backward aborts on
+        # Blackwell (B200). Forward the variable only when it is set on the driver, so that an unset one stays unset.
+        if "FLA_TILELANG" in os.environ:
+            env_vars["FLA_TILELANG"] = os.environ["FLA_TILELANG"]
         if cfg.trainer.flash_attn:
             # disable fused attention for megatron with flash_attn
             # (otherwise flash_attn choice is overridden in TransformerEngine for Hopper+ devices)
@@ -1375,6 +1393,8 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     # driver-only `UV_PROJECT_ENVIRONMENT` (e.g. from a local `.env`) would otherwise be lost and the
     # worker's `uv run` would fall back to the empty project `.venv` (-> `No module named 'megatron'`).
     for var_name in (
+        # The W&B team: without it a worker logs to the API key's default entity.
+        "WANDB_ENTITY",
         "UV_PROJECT_ENVIRONMENT",
         "UV_CACHE_DIR",
         "UV_LINK_MODE",

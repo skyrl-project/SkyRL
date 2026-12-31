@@ -41,6 +41,11 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub-hosted runners cap a job at 6h, and that includes the wait for GPUs. Keep each shard well under it.
+        shard: [engines, other]
     defaults:
       run:
         shell: bash
@@ -49,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The Anyscale job uploads this working dir, so we need the PR head.
           # Fork code only reaches here after a maintainer applies the gating
           # label above; don't leave the base repo token on disk for it.
@@ -84,10 +89,12 @@ jobs:
           ANYSCALE_CLI_TOKEN: ${{ secrets.ANYSCALE_CLI_TOKEN }}
           ANYSCALE_HOST: https://console.anyscale.com
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SKYRL_CI_SHARD: ${{ matrix.shard }}
         run: |
           envsubst < ci/anyscale_gpu_ci_skyrl.yaml > ci/anyscale_gpu_ci_skyrl_envsubst.yaml
+          sed -i "s|^entrypoint:.*|entrypoint: bash ci/gpu_ci_run_skyrl.sh $SKYRL_CI_SHARD|" ci/anyscale_gpu_ci_skyrl_envsubst.yaml
           COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-          JOB_NAME="skyrl-gpu-ci-${COMMIT_SHA:0:7}-${{ github.run_id }}-${{ github.run_attempt }}"
+          JOB_NAME="skyrl-gpu-ci-${SKYRL_CI_SHARD}-${COMMIT_SHA:0:7}-${{ github.run_id }}-${{ github.run_attempt }}"
           bash ci/submit_anyscale_job.sh ci/anyscale_gpu_ci_skyrl_envsubst.yaml "$JOB_NAME" 14400
           rm -f ci/anyscale_gpu_ci_skyrl_envsubst.yaml
       # Cancelling the run stops the runner, not the cluster. GitHub still runs

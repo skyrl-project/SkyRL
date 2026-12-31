@@ -26,11 +26,10 @@ trainable generated tokens (the RL loss mask on its own token; the prompt is 0).
   in lockstep, so depth 1 has ``mtp_labels[t] = x_{t+2}`` and ``mask[t] = g_{t+2}`` for ``t <= L-3``,
   and zero-filled ``mask[L-2] = mask[L-1] = 0``: the targets ``j in [2, L-1]`` with ``g_j = 1``. Packed
   rolls run per segment over ``cu_seqlens_q_padded``.
-* SkyRL, ``target_shift = 2``: column ``s`` scores ``x_{s+2}``, and ``mtp_action_aligned`` stops at
-  ``end = cols - 1``, dropping the two columns whose targets wrap (Megatron's zero-filled slots). Action
-  token ``j`` counts iff ``g_j = 1`` and position ``j - 2`` is a real token of the same row: the same
-  target set and denominator. ``j = 1`` (after a 1-token prompt, row 2 below) has no head position on
-  either side.
+* SkyRL, ``target_shift = 2``: column ``s`` scores ``x_{s+2}``, and ``mtp_draft_mask`` has no head in the
+  two columns whose targets wrap (Megatron's zero-filled slots). Token ``j`` counts iff ``g_j = 1`` and
+  position ``j - 2`` is a real token of the same row: the same target set and denominator. ``j = 1``
+  (after a 1-token prompt, row 2 below) has no head position on either side.
 
 A caller that passes ``labels`` (the SFT convention) must pass the mask already in label coordinates.
 SkyRL's production forward passes neither, so the native loss, were it not disabled, would score every
@@ -87,7 +86,6 @@ from skyrl.backends.skyrl_train.mtp.native_loss_patch import (
     _skyrl_skip_native_mtp_loss,
     disable_native_mtp_loss,
 )
-from skyrl.train.config.config import MTPLossType
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils import get_ray_pg_ready_with_timeout
 
@@ -384,19 +382,18 @@ def compare_hard_label_vs_native(
                 )
             ],
             len(student_hidden),
-            loss_type=MTPLossType.HARD_LABEL,
-            packed=inp["psp"] is not None,
         )
 
         aligned = []
-        orig_align = draft_loss.mtp_action_aligned
+        orig_align = draft_loss.mtp_target_aligned
 
         def align_spy(*args, **kwargs):
             lp, valid = orig_align(*args, **kwargs)
-            aligned.append((lp.detach().clone(), valid.detach().clone()))
+            # The action tokens' scores: the last num_actions columns.
+            aligned.append((lp[:, -num_actions:].detach().clone(), valid[:, -num_actions:].detach().clone()))
             return lp, valid
 
-        draft_loss.mtp_action_aligned = align_spy
+        draft_loss.mtp_target_aligned = align_spy
         try:
             loss = draft_loss.mtp_hard_label_draft_loss(
                 hidden_list if fused else logits_list,
@@ -417,7 +414,7 @@ def compare_hard_label_vs_native(
                 token_counts=token_counts,
             )
         finally:
-            draft_loss.mtp_action_aligned = orig_align
+            draft_loss.mtp_target_aligned = orig_align
         loss.backward()
         del hidden_list, logits_list, student_hidden
         tracker = mtp_mod.MTPLossLoggingHelper.tracker
@@ -518,10 +515,21 @@ def compare_hard_label_vs_native(
     return out
 
 
-def _build_tiny_mtp_gpt(device, attention_backend=AttnBackend.unfused, num_layers=2, vp_stage=None):
-    """This rank's part of the model (its ``vp_stage`` chunk under VPP) for the current TP / PP / CP / VPP layout."""
+def _build_tiny_mtp_gpt(
+    device,
+    attention_backend=AttnBackend.unfused,
+    num_layers=2,
+    vp_stage=None,
+    mtp_num_layers=1,
+    repeated_mtp=False,
+    **config_kwargs,
+):
+    """This rank's part of the model (its ``vp_stage`` chunk under VPP) for the current TP / PP / CP / VPP layout.
+    ``repeated_mtp`` builds one MTP layer that megatron-core applies ``mtp_num_layers`` times. ``config_kwargs`` add
+    ``TransformerConfig`` fields (e.g. MoE or selective recompute)."""
     tp = mpu.get_tensor_model_parallel_world_size()
     cfg = TransformerConfig(
+        **config_kwargs,
         num_layers=num_layers,
         hidden_size=HIDDEN,
         ffn_hidden_size=256,
@@ -542,7 +550,8 @@ def _build_tiny_mtp_gpt(device, attention_backend=AttnBackend.unfused, num_layer
         # fp32 attention runs on TE's unfused backend (flash / fused need bf16 or fp16), the default here; say
         # so, since megatron-core pins the NVTE_* backend env vars from this field.
         attention_backend=attention_backend,
-        mtp_num_layers=1,
+        mtp_num_layers=mtp_num_layers,
+        mtp_use_repeated_layer=repeated_mtp,
         mtp_loss_scaling_factor=MTP_LOSS_SCALING_FACTOR,
         tensor_model_parallel_size=tp,
         pipeline_model_parallel_size=mpu.get_pipeline_model_parallel_world_size(),
@@ -553,7 +562,7 @@ def _build_tiny_mtp_gpt(device, attention_backend=AttnBackend.unfused, num_layer
         pipeline_dtype=torch.float32,
         variable_seq_lengths=True,
     )
-    layer_spec = get_gpt_layer_with_transformer_engine_spec()
+    layer_spec = get_gpt_layer_with_transformer_engine_spec(cfg.num_moe_experts, cfg.moe_grouped_gemm)
     torch.manual_seed(0)
     model = GPTModel(
         config=cfg,
@@ -649,9 +658,11 @@ def test_mtp_hard_label_loss_matches_process_mtp_loss(parity, layout, head, chun
     # Same per-token CE and loss, in fp32.
     assert r["per_token_ce_max_abs_diff"] < 1e-5, r
     assert r["loss_abs_diff"] < 1e-5 and r["loss_rel_diff"] < 1e-6, r
-    # Same gradient on the MTP layer's own parameters, once Megatron's scale is divided out. At TP>1 the
-    # cross-rank reductions reorder fp32 sums: the worst tensor's max diff reaches ~1.4e-5 (L2 ~2.6e-6).
-    grad_tol = 1e-5 if parity["tp"] == 1 else 5e-5
+    # Same gradient on the MTP layer's own parameters, once Megatron's scale is divided out. The loss is bitwise
+    # equal; the gradient differs by fp32 summation order, which depends on the GPU type and, at TP>1, on the
+    # cross-rank reductions. Worst tensor's max diff seen: 4.2e-5 on H100 (TP=1), 2.9e-4 on L4 (TP=2), with a
+    # global L2 diff of at most 3.5e-5. A wrong mask, target shift or scale moves it by O(1).
+    grad_tol = 1e-3
     assert r["mtp_grad_max_rel_diff"] < grad_tol, r
     assert r["mtp_grad_max_rel_diff_vs_detach"] < grad_tol, r
 

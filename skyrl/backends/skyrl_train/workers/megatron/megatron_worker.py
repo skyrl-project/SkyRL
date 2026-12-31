@@ -39,6 +39,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     _clear_mtp_hybrid_pattern,
     _convert_moe_experts_lora_to_vllm,
     freeze_dsa_indexer,
+    freeze_moe_expert_bias,
     freeze_moe_router,
     gdn_in_proj_lora_is_safe,
     get_model_config,
@@ -81,6 +82,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dist_optim_te_load_state_
 )
 from skyrl.backends.skyrl_train.patches.megatron.patch_distopt_mixed_dtype_group_index import (
     apply_distopt_mixed_dtype_group_index_patch,
+)
+from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_cudnn_causal_offsets import (
+    apply_dsa_cudnn_causal_offsets_patch,
 )
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_head_full import (
     apply_dsa_head_full_patch,
@@ -158,6 +162,7 @@ from skyrl.env_vars import SKYRL_MEGATRON_RANDOM_INIT, SKYRL_WORKER_NCCL_TIMEOUT
 from skyrl.tinker import types
 from skyrl.train.config.config import MegatronDDPConfig, get_config_as_dict
 from skyrl.train.dataset.replay_buffer import Experience
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils.utils import update_model_config
 from skyrl.utils.tok import get_tokenizer
 
@@ -179,6 +184,7 @@ from skyrl.backends.skyrl_train.workers.megatron.model_flops import (
 
 apply_shared_expert_lora_tp_patch()
 apply_dsa_hybrid_indexer_patch()
+apply_dsa_cudnn_causal_offsets_patch()
 apply_dist_ckpt_exchange_wait_patch()
 apply_dist_optim_te_load_state_dict_patch()
 apply_dsa_head_full_patch()
@@ -390,10 +396,10 @@ class MegatronWorker:
                 "generator.inference_engine.language_model_only=true "
                 "(the vision tower stays frozen in the inference engine)."
             )
-        if self.is_vlm and getattr(hf_config_original, "model_type", None) == "qwen4_exp":
-            # Qwen4ExpBridge only builds the language model (see patches/megatron/qwen4_exp).
+        if self.is_vlm and getattr(hf_config_original, "model_type", None) in ("qwen4_exp", "qwen4_moe"):
+            # Qwen4ExpBridge / Qwen4MoeBridge only build the language model (see patches/megatron/qwen4_exp).
             raise ValueError(
-                "Qwen3.8-Flash-Next (qwen4_exp) is supported text-only on the Megatron backend: "
+                "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 (qwen4_moe) are supported text-only on the Megatron backend: "
                 "set trainer.policy.language_model_only=true and "
                 "generator.inference_engine.language_model_only=true."
             )
@@ -605,6 +611,15 @@ class MegatronWorker:
                 "policy.megatron_config.mtp_num_layers to force-build fresh heads."
             )
         if getattr(provider, "mtp_num_layers", None):
+            if self.cfg.mtp.enabled:
+                from skyrl.backends.skyrl_train.mtp.hidden_capture import (
+                    validate_depth_attention,
+                    validate_train_depths,
+                )
+
+                # Reject a train_depths the head count can't unroll now, not at the first training step.
+                validate_train_depths(provider.mtp_num_layers, self.cfg.mtp.train_depths)
+                validate_depth_attention(hf_config, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention)
             # Disable Megatron's native in-forward MTP loss (must run before any forward)
             # or it back-props into the policy trunk and collapses entropy. See native_loss_patch.py.
             from skyrl.backends.skyrl_train.mtp.native_loss_patch import (
@@ -866,10 +881,16 @@ class MegatronWorker:
                 # GPTModel reads/writes gather_output and sequence_parallel on its
                 # output_layer; an adapter-wrapped one must answer for its base linear.
                 enable_output_layer_attr_passthrough(lora_model)
+                # LoRA trains adapters only. The expert bias is base-model state that the
+                # adapter-only sync never sends to vLLM and LoRA checkpoints never save, so
+                # letting it move would make training and rollouts route differently.
+                freeze_moe_expert_bias(lora_model)
 
                 return lora_model
 
             self.provider.register_pre_wrap_hook(lora_pre_wrap_hook)
+            if self._rank == 0 and getattr(self.provider, "moe_router_enable_expert_bias", False):
+                logger.info("LoRA: freezing the MoE expert bias, so routing stays as loaded")
 
         default_ddp_config = DistributedDataParallelConfig()
         if wrap_with_ddp:
@@ -1010,8 +1031,13 @@ class MegatronWorker:
         # host: build_rank_microbatch selects this rank's rows/slots, and the upload widens to int32.
         routes = experience.rollout_expert_indices if self.enable_router_replay else None
         if scores_only:
-            # Sample-support replay validates loss-active targets against the captured support.
-            loss = LossTensors(loss_mask=experience.loss_mask if self.enable_sample_support_replay else None)
+            # Sparse scoring and sample-support replay both derive active rows from this mask.
+            # Forward-only sparse scoring is opt-in: without the mask the pass stays dense.
+            reads_loss_mask = self.enable_sample_support_replay or (
+                self.cfg.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+                and self.cfg.fused_lm_head_block_sparse_forward_only
+            )
+            loss = LossTensors(loss_mask=experience.loss_mask if reads_loss_mask else None)
         else:
             loss = LossTensors(
                 old_action_log_probs=experience.action_log_probs,
@@ -1211,6 +1237,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             experts_shared_outer_loras=self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras,
             bf16=self.cfg.bf16,
         )
+        if self.cfg.mtp.enabled:
+            from skyrl.backends.skyrl_train.mtp.hidden_capture import validate_mtp_layer
+
+            for chunk in self.actor_module:
+                validate_mtp_layer(chunk, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention)
         self._maybe_setup_expert_nvfp4()
         self._maybe_setup_kv_cache_qat()
 
@@ -1260,6 +1291,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 optimizer=self.optimizer,
                 config=self.cfg.policy.optimizer_config,
                 num_training_steps=num_training_steps,
+                mtp_max_lr=mtp_lr,
+                mtp_lr_warmup_steps=self.cfg.mtp.lr_warmup_steps if mtp_lr is not None else 0,
             )
 
             if getattr(self.provider, "mtp_num_layers", None):

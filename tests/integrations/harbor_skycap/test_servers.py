@@ -29,6 +29,7 @@ def local_ray():
     ray.init(
         address="local",
         num_cpus=4,
+        resources={"trainer": 1},
         include_dashboard=False,
         object_store_memory=200 * 1024**2,
         runtime_env={"env_vars": {"PYTHONPATH": str(REPO)}},
@@ -148,3 +149,32 @@ def test_a_failed_exposure_fails_the_start_and_releases_the_pool(local_ray, tmp_
     while ray.available_resources().get("CPU") != total and time.monotonic() < deadline:
         time.sleep(0.5)
     assert ray.available_resources().get("CPU") == total
+
+
+def test_servers_reserve_the_controller_resources(local_ray, tmp_path) -> None:
+    from ray.util.placement_group import placement_group_table
+
+    servers = start_servers(
+        {"upstream_url": "http://127.0.0.1:1", "renderer": FakeRenderer(), "model": "policy"},
+        num_servers=2,
+        num_cpus_per_server=1,
+        placement_strategy="SPREAD",
+        resources_per_server={"trainer": 0.25},
+        record_dir=str(tmp_path),
+        ttl=60.0,
+    )
+    try:
+        bundles = placement_group_table(servers.pg)["bundles"]
+        assert list(bundles.values()) == [{"CPU": 1.0, "trainer": 0.25}] * 2
+    finally:
+        servers.stop()
+
+
+def test_controller_resources_parse_from_the_command_line() -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints.main_harbor_skycap import (
+        HarborSkycapConfig,
+    )
+
+    assert HarborSkycapConfig.from_cli_overrides([]).controller_resources == {}
+    cfg = HarborSkycapConfig.from_cli_overrides(["controller_resources.trainer=0.001"])
+    assert dict(cfg.controller_resources) == {"trainer": 0.001}

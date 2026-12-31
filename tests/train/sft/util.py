@@ -9,4 +9,5 @@ def attach_mock_sft_deps(trainer: SFTTrainer, dispatch_mock: MagicMock) -> None:
     tokenizer.pad_token_id = 0
     trainer.tokenizer = tokenizer
     trainer.collator = trainer._build_collator(tokenizer)
+    trainer._setup_training_steps()
     trainer.dispatch = dispatch_mock

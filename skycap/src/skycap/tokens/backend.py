@@ -41,6 +41,9 @@ def _error(message: str, status: int, *, kind: str = "invalid_request_error", co
 
 
 class TokensBackend:
+    # A turn is sampled whole before it is answered, so a stream is one body sent at the end.
+    buffers_streams = True
+
     def __init__(
         self,
         engine_url: str,
@@ -251,6 +254,10 @@ class TokensBackend:
         self, trajectory: Trajectory, request: web.Request, chat: CallRequest, raw: bytes
     ) -> web.StreamResponse:
         dialect = chat.dialect.get_dialect()
+        # Before the lock: a refusal mustn't wait behind another turn of the trajectory.
+        refused = dialect.unsupported_in_token_mode(chat)
+        if refused is not None:
+            return dialect.error(chat, refused, 400)
         lock = self._locks.setdefault(trajectory.id, asyncio.Lock())
         async with lock:
             if not trajectory.is_open:
@@ -262,9 +269,6 @@ class TokensBackend:
     ) -> web.StreamResponse:
         started = time.time()
         raw_content = self.use_raw_content and dialect.raw_content
-        refused = dialect.unsupported_in_token_mode(chat)
-        if refused is not None:
-            return dialect.error(chat, refused, 400)
         # The turns as the template renders them: matched, rendered and committed in this form.
         messages = fold_developer(chat.messages, self.chat_template)
         model = self.model or chat.model
@@ -317,7 +321,9 @@ class TokensBackend:
             prompt_ids=planned.prompt_ids,
             sampling=sampling,
             model=model,
-            cache_salt=chat.body.get("cache_salt"),
+            # A request body's `cache_salt` wins; otherwise the salt the trajectory was created with, which covers
+            # harnesses that forward no body fields.
+            cache_salt=chat.body.get("cache_salt") or trajectory.meta.get("cache_salt"),
             sampling_mask=self.sampling_mask,
             routes_from=routes_from,
             features=features,

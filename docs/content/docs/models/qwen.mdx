@@ -58,6 +58,6 @@ FP8 (Hopper) and MXFP8 (Blackwell) scripts for 9B and 35B-A3B are in [`examples/
 
 ## Notes
 
-- Qwen-3.5/3.6 on Blackwell: set `FLA_TILELANG=0` (fla's TileLang GDN backend aborts in the packed backward). Leave it unset on Hopper, where Triton's GDN backward is broken.
+- Qwen-3.5/3.6: leave `FLA_TILELANG` unset. fla then picks the kernels for its GDN backward per GPU: TileLang on Hopper, Triton elsewhere. `FLA_TILELANG=1` forces TileLang, which aborts in the packed backward on Blackwell.
 - Qwen-3.5 VL trains the vision tower and supports sequence packing and context parallelism. Set `language_model_only=true` to train text-only.
 - Qwen3-235B-A22B: max TP is 4 (it has 4 KV groups).

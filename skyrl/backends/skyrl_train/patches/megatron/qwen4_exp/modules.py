@@ -406,12 +406,15 @@ QSA_FLEX_PAD = 2048
 _QSA_FLEX = os.environ.get("SKYRL_QWEN4_QSA_FLEX", "1") != "0"
 _flex_attention = None
 # Blackwell fast path: cuDNN frontend's QSA kernels (NVIDIA/cudnn-frontend#1765; SM100/SM103, BF16,
-# head dim 256, 24Q/2KV or 12Q/1KV, 4-token blocks), 1.7-3.5x FlexAttention fwd+bwd at 8-10K
+# head dim 256, 24Q/2KV, 12Q/1KV, 16Q/2KV or 8Q/1KV, 4-token blocks), 1.7-3.5x FlexAttention fwd+bwd at 8-10K
 # tokens. Needs a cudnn-frontend with ``cudnn.ops.qsa_forward`` (>= 1.32; until it is on PyPI,
 # the GitHub dev wheel via ``uv run --with``); without it, or elsewhere, FlexAttention runs.
 # SKYRL_QWEN4_QSA_CUDNN=0 forces FlexAttention.
 _QSA_CUDNN = os.environ.get("SKYRL_QWEN4_QSA_CUDNN", "1") != "0"
-_CUDNN_QSA_HEADS = {(24, 2), (12, 1)}
+# Per-rank (query heads, KV heads): Qwen3.8 24/2 (TP1) and 12/1 (TP2); Qwen4 16/2 (TP1) and 8/1 (TP2),
+# which cudnn-frontend 1.35.0 added for packed bitmap and indexed QSA training on Blackwell
+# (NVIDIA/cudnn-frontend#3300).
+_CUDNN_QSA_HEADS = {(24, 2), (12, 1), (16, 2), (8, 1)}
 _cudnn_qsa_ops = None
 
 
@@ -612,8 +615,24 @@ def _qsa_token_mask(block_mask: Optional[Tensor], c0: int, c1: int, r: int, devi
 
 
 def _masked_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, scale: float) -> Tensor:
-    """Softmax attention of q ([Q, np, d]) over k / v ([np, K, d]) under ``mask`` ([Q, K])."""
-    out = F.scaled_dot_product_attention(q.transpose(0, 1), k, v, attn_mask=mask, scale=scale)
+    """Softmax attention of q ([Q, np, d]) over k / v ([np, K, d]) under ``mask`` ([Q, K]).
+
+    The cuDNN SDPA backend is excluded: with torch 2.14.0 and cuDNN 9.24 on B200 it returns wrong
+    values (up to inf / NaN, different on every run) for bf16 at head dim 256 with at most 16 heads,
+    256 or 512 queries and 4096 or more keys, with or without a mask and with or without grad. That
+    covers a 512-query chunk of a long sequence for Qwen4 (16 or 8 heads per rank) and for Qwen3.8
+    at TP=2 (12 heads). H100 is correct. The other backends are correct there, at 1.0-1.6x the time
+    of this call.
+
+    Trainer workers do not reach the bug today even without this: they import vLLM, and
+    ``vllm.platforms.cuda`` turns the cuDNN SDPA backend off for the whole process
+    (``torch.backends.cuda.enable_cudnn_sdp(False)``). The exclusion keeps the call correct in a
+    process that does not import vLLM (tests, standalone scripts) and if vLLM drops that line.
+    """
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+        out = F.scaled_dot_product_attention(q.transpose(0, 1), k, v, attn_mask=mask, scale=scale)
     return out.transpose(0, 1)
 
 
@@ -629,6 +648,26 @@ def _compiled_flex_attention():
     return _flex_attention
 
 
+def _pack_block_mask(block_mask: Tensor, rows: int, cols: int) -> Tensor:
+    """``block_mask`` ([n, nb] bool) zero-padded to [rows, cols] and bit-packed into int32 words
+    ([rows, cols / 32]; bit ``b % 32`` of word ``b // 32``). FlexAttention indexes a mask_mod's
+    captured tensors with int32 offsets, so a [rows, cols] bool lookup past 2**31 elements (e.g. a
+    128K-token sequence at CP=1) reads out of bounds; packed it is 32x smaller."""
+    n, words = block_mask.shape[0], -(-cols // 32)
+    packed = torch.zeros(rows, words, dtype=torch.int32, device=block_mask.device)
+    weights = torch.ones(32, dtype=torch.int64, device=block_mask.device) << torch.arange(32, device=block_mask.device)
+    for c0 in range(0, n, 4096):  # by rows: the int64 expansion of a whole long mask is tens of GB
+        bits = F.pad(block_mask[c0 : c0 + 4096], (0, words * 32 - block_mask.shape[1]))
+        w = (bits.view(bits.shape[0], words, 32).to(torch.int64) * weights).sum(-1)
+        packed[c0 : c0 + bits.shape[0]] = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
+    return packed
+
+
+def _packed_mask_bit(packed: Tensor, qi: Tensor, block: Tensor) -> Tensor:
+    """mask_mod lookup of ``_pack_block_mask``'s bit (``qi``, ``block``)."""
+    return ((packed[qi, block >> 5] >> (block & 31)) & 1) == 1
+
+
 def _flex_sequence_attention(q: Tensor, k: Tensor, v: Tensor, block_mask: Tensor, r: int, scale: float) -> Tensor:
     """``qsa_sparse_attention`` of one sequence (q [L, np, d], k / v [L, ng, d]) with FlexAttention."""
     from torch.nn.attention.flex_attention import create_block_mask
@@ -637,7 +676,7 @@ def _flex_sequence_attention(q: Tensor, k: Tensor, v: Tensor, block_mask: Tensor
     padded = -(-length // QSA_FLEX_PAD) * QSA_FLEX_PAD
     pad = padded - length
     # Padded queries keep key 0 (so no softmax row is empty); their outputs are dropped.
-    bm = F.pad(block_mask, (0, padded // r - nb, 0, pad))
+    bm = _pack_block_mask(block_mask, padded, padded // r)
     # Per-sequence sizes enter the mask as tensors, not Python ints: torch.compile would guard on
     # (and recompile for) every distinct int captured by mask_mod.
     real_len = torch.tensor(length, device=q.device)
@@ -645,7 +684,7 @@ def _flex_sequence_attention(q: Tensor, k: Tensor, v: Tensor, block_mask: Tensor
 
     def mask_mod(b, h, qi, kv):
         tail = (kv >= (qi + 1) // r * r) & (kv < real_len)
-        in_block = bm[qi, kv // r] & (kv < block_end)
+        in_block = _packed_mask_bit(bm, qi, kv // r) & (kv < block_end)
         return ((kv <= qi) & (in_block | tail)) | ((qi >= real_len) & (kv == 0))
 
     # _compile=True builds the block mask tile by tile; eager materializes the full [padded, padded] mask.
@@ -658,7 +697,7 @@ def _flex_sequence_attention(q: Tensor, k: Tensor, v: Tensor, block_mask: Tensor
 def cudnn_qsa_supported(device=None) -> bool:
     """Whether ``device`` (default: the current CUDA device) can run cuDNN QSA: a Blackwell
     (SM10x) GPU, cudnn-frontend with ``cudnn.ops.qsa_forward`` / ``qsa_backward``, and
-    SKYRL_QWEN4_QSA_CUDNN not set to 0. Context parallelism requires it."""
+    SKYRL_QWEN4_QSA_CUDNN not set to 0. Without it, context parallelism runs FlexAttention."""
     global _cudnn_qsa_ops
     if not (_QSA_CUDNN and torch.cuda.is_available()):
         return False
@@ -918,16 +957,76 @@ class _CudnnQSAContextParallel(torch.autograd.Function):
         return dq.to(query.dtype), dk.to(key.dtype), dv.to(value.dtype), None, None
 
 
-def _cp_qsa_attention(query: Tensor, key: Tensor, value: Tensor, selection: "QSASelection", scale: float) -> Tensor:
-    """``qsa_sparse_attention`` under context parallelism: local queries against gathered keys."""
-    if not _cudnn_qsa_usable(query, key, value, selection.compress_ratio):
-        raise NotImplementedError(
-            "Qwen4Exp QSA sparse attention under context parallelism needs the cuDNN QSA kernels "
-            "(Blackwell, cudnn-frontend >= 1.32)."
+def _flex_cp_sequence_attention(
+    q: Tensor, k: Tensor, v: Tensor, qpos: Tensor, block_mask: Optional[Tensor], r: int, scale: float
+) -> Tensor:
+    """QSA attention of one sequence's local CP rows with FlexAttention (Tq != Tk).
+
+    ``q`` ([n, np, d]) holds this rank's rows of the sequence, at sequence positions ``qpos`` ([n]);
+    ``k`` / ``v`` ([L, ng, d]) the whole (CP-gathered) sequence; ``block_mask`` ([n, L // r]) the
+    local rows' selection over all of its blocks, or None for causal dense.
+    """
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    n, length = q.shape[0], k.shape[0]
+    q_padded = -(-n // QSA_FLEX_PAD) * QSA_FLEX_PAD
+    kv_padded = -(-length // QSA_FLEX_PAD) * QSA_FLEX_PAD
+    # Padded queries (position -1) keep key 0, so no softmax row is empty; their outputs are dropped.
+    qp = F.pad(qpos.long(), (0, q_padded - n), value=-1)
+    if block_mask is None:
+
+        def mask_mod(b, h, qi, kv):
+            p = qp[qi]
+            return (kv <= p) | ((p < 0) & (kv == 0))
+
+    else:
+        bm = _pack_block_mask(block_mask, q_padded, kv_padded // r)
+
+        def mask_mod(b, h, qi, kv):
+            p = qp[qi]
+            tail = kv >= (p + 1) // r * r
+            return ((kv <= p) & (_packed_mask_bit(bm, qi, kv // r) | tail)) | ((p < 0) & (kv == 0))
+
+    mask = create_block_mask(mask_mod, None, None, q_padded, kv_padded, device=q.device, _compile=True)
+    q = F.pad(q, (0, 0, 0, 0, 0, q_padded - n)).transpose(0, 1).unsqueeze(0)
+    k, v = (F.pad(t, (0, 0, 0, 0, 0, kv_padded - length)).transpose(0, 1).unsqueeze(0) for t in (k, v))
+    out = _compiled_flex_attention()(q, k, v, block_mask=mask, scale=scale, enable_gqa=True)
+    return out[0, :, :n].transpose(0, 1)
+
+
+def _flex_cp_qsa_attention(query: Tensor, key_all: Tensor, value_all: Tensor, selection: "QSASelection", scale: float):
+    """``_cp_qsa_attention`` without cuDNN QSA (e.g. Hopper): per sequence, FlexAttention of the
+    local rows against the gathered keys. Returns [T_local, np, d]."""
+    layout, r = selection.cp_layout, selection.compress_ratio
+    cu = layout.cu_seqlens_padded.long().tolist()
+    pieces, pos = [], 0
+    for seq, seq_start in zip(selection.sequences, cu[:-1]):
+        if seq.start > pos:
+            pieces.append(query.new_zeros((seq.start - pos,) + tuple(query.shape[1:])))
+        lo, n = seq.start, seq.length
+        length = n * layout.size
+        qpos = layout.positions[lo : lo + n] - seq_start
+        kv = slice(seq_start, seq_start + length)
+        pieces.append(
+            _flex_cp_sequence_attention(query[lo : lo + n], key_all[kv], value_all[kv], qpos, seq.block_mask, r, scale)
         )
+        pos = lo + n
+    if pos < query.shape[0]:
+        pieces.append(query.new_zeros((query.shape[0] - pos,) + tuple(query.shape[1:])))
+    return torch.cat(pieces)
+
+
+def _cp_qsa_attention(query: Tensor, key: Tensor, value: Tensor, selection: "QSASelection", scale: float) -> Tensor:
+    """``qsa_sparse_attention`` under context parallelism: local queries against gathered keys.
+
+    Split-K cuDNN QSA on Blackwell; FlexAttention elsewhere (it takes Tq != Tk directly)."""
     layout = selection.cp_layout
     key_all, value_all = layout.gather(key), layout.gather(value)
-    return _CudnnQSAContextParallel.apply(query.contiguous(), key_all, value_all, scale, selection)
+    if _cudnn_qsa_usable(query, key, value, selection.compress_ratio):
+        return _CudnnQSAContextParallel.apply(query.contiguous(), key_all, value_all, scale, selection)
+    if not query.is_cuda:
+        raise NotImplementedError("Qwen4Exp QSA sparse attention under context parallelism needs CUDA.")
+    return _flex_cp_qsa_attention(query, key_all, value_all, selection, scale)
 
 
 def qsa_sparse_attention(query: Tensor, key: Tensor, value: Tensor, selection: QSASelection, scale: float) -> Tensor:

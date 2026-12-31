@@ -25,6 +25,7 @@ Tests for this folder mirror its layout, so they are found and deleted together 
 | `gpu_ci/patches/megatron/test_dsa_index_share_recompute.py` | `patch_dsa_index_share.py` |
 | `gpu_ci/patches/megatron/test_shared_expert_lora_tp.py` | `patch_shared_expert_lora_tp.py` |
 | `gpu_ci/patches/megatron/test_dsa_head_full.py` | `patch_dsa_head_full.py` all-to-alls vs megatron-core's and an all-gather reference (TP 2 and 4) |
+| `gpu_ci/patches/megatron/test_dsa_cudnn_causal_offsets.py` | `patch_dsa_cudnn_causal_offsets.py`: cuDNN indexer top-k under packed CP (2 and 4) vs brute force |
 | `patches/megatron/test_dsa_hybrid_indexer.py` (CPU) | `patch_dsa_hybrid_indexer.py` hook resolution, fake backends |
 | `patches/megatron/test_distopt_mixed_dtype_group_index.py` (CPU) | `patch_distopt_mixed_dtype_group_index.py` index rebuild |
 | `patches/megatron/test_clip_grads_mixed_dtype.py` (CPU) | `patch_clip_grads_mixed_dtype.py` dtype split and the `multi_tensor_applier` wrapper |
@@ -367,6 +368,19 @@ dist-checkpoint saving raises `TypeError`.
 - **Remove:** the `apply_packed_per_expert_sharded_state_dict_patch()` call and import in
   `megatron_worker.py`, and the module.
 
+### `patch_dsa_cudnn_causal_offsets.py`: NVIDIA/Megatron-LM#8539
+
+With `dsa_kernel_backend="cudnn"` and CP > 1, megatron-core calls cuDNN's `indexer_forward_wrapper` without
+`q_causal_offsets` and expects bottom-right causal alignment. cuDNN frontend >= 1.26 aligns top-left by
+default, so most rows silently got a wrong top-k. The patch fills in the offsets.
+`SKYRL_DSA_INDEXER_BACKEND=tilelang` does not avoid the bug without index sharing (`dsa_indexer_topk_freq=1`):
+that path uses cuDNN's own indexer.
+- **Landed?** Self-checking: a no-op with a warning once `dsa_cudnn_kernels.py` contains `q_causal_offsets`.
+  Then check that both packed CP scorers pass it (`_indexer_topk_multi_packed_cp_thd` and
+  `_indexer_topk_single_packed_cp_segments`).
+- **Remove:** the `apply_dsa_cudnn_causal_offsets_patch()` call and import in `megatron_worker.py`, the
+  module, and the test's line in `ci/gpu_ci_run_h100.sh`. Run its GPU test without the patch call before you delete the test.
+
 ### `patch_dsa_hybrid_indexer.py`: SkyRL-only, no upstream counterpart
 
 Opt-in (`SKYRL_DSA_INDEXER_BACKEND=tilelang` with `dsa_kernel_backend="cudnn"`): resolves the
@@ -482,18 +496,18 @@ Mean |logprob diff| over the response tokens, as the tests print them. Compare a
 newest column on the same GPU type and add a column for it. A column changes one pin at a time
 where possible, so a shift can be pinned on Megatron or on vLLM.
 
-| row / metric (threshold) | before 2026-10 | main 86c0bd69 | megatron bump | bump rebased on 7d4b02fe | vLLM 0.33 bump (#2604) | megatron bump (#2849) |
-|---|---|---|---|---|---|---|
-| megatron-core / Megatron-Bridge | not recorded | 07147d69 / c4067f50 | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | 73c11cf6 / 52eccef3 |
-| vLLM | not recorded | 0.32.0 | 0.32.0 | 0.32.0 | 0.33.0 | 0.33.0 |
-| GPU | not recorded | 4x B200 | 4x B200 | 4x B200 | 4x H100 | 8x H100 |
-| `glm-5.3-flash-4layer_h100_tp2_ep4`: Megatron vs vLLM (< 0.1) | 0.0651 | 0.0634 | 0.0702, 0.0731 | 0.0654 | 0.0650 | 0.0643 |
-| ... vLLM before vs after weight sync (< 0.3) | - | 0.1321 | 0.1459, 0.1257 | 0.1338 | 0.1295 | 0.1338 |
-| `..._kpool_beyond_topk`: Megatron vs vLLM (< 0.1) | 0.0527 | 0.0553 | 0.0536 | 0.0583 | 0.0541 | 0.0542 |
-| ... vLLM before vs after weight sync (< 0.5) | 0.351 | 0.2867 | 0.2906 | 0.2835 | 0.2897 | 0.2926 |
-| `..._adapter` (`test_megatron_lora_models.py`): zero adapter (< 0.1) | 0.0620 | 0.0656 | 0.0632 | 0.0650 | 0.0659 | 0.0656 |
-| ... stale sampler vs perturbed Megatron (> 0.1) | - | 0.1532 | 0.1561 | 0.1532 | 0.1583 | 0.1572 |
-| ... updated adapter (< 0.1) | - | 0.0653 | 0.0618 | 0.0661 | 0.0651 | 0.0672 |
+| row / metric (threshold) | before 2026-10 | main 86c0bd69 | megatron bump | bump rebased on 7d4b02fe | vLLM 0.33 bump (#2604) | megatron bump (#2849) | vLLM 0.35 bump (#2930) | main ee6b2c39, B200 | vLLM 0.35 bump (#2930), B200 |
+|---|---|---|---|---|---|---|---|---|---|
+| megatron-core / Megatron-Bridge | not recorded | 07147d69 / c4067f50 | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | ed9c2c8c / 7171584b | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 | 73c11cf6 / 52eccef3 |
+| vLLM | not recorded | 0.32.0 | 0.32.0 | 0.32.0 | 0.33.0 | 0.33.0 | 0.35.0 | 0.33.0 | 0.35.0 |
+| GPU | not recorded | 4x B200 | 4x B200 | 4x B200 | 4x H100 | 8x H100 | 8x H100 | 8x B200 | 8x B200 |
+| `glm-5.3-flash-4layer_h100_tp2_ep4`: Megatron vs vLLM (< 0.1) | 0.0651 | 0.0634 | 0.0702, 0.0731 | 0.0654 | 0.0650 | 0.0643 | 0.0627, 0.0654 | 0.0894 | 0.0861, 0.0841 |
+| ... vLLM before vs after weight sync (< 0.3) | - | 0.1321 | 0.1459, 0.1257 | 0.1338 | 0.1295 | 0.1338 | 0.1413, 0.1278 | 0.1642 | 0.1560, 0.1580 |
+| `..._kpool_beyond_topk`: Megatron vs vLLM (< 0.1) | 0.0527 | 0.0553 | 0.0536 | 0.0583 | 0.0541 | 0.0542 | 0.0525 | 0.0753 | 0.0735 |
+| ... vLLM before vs after weight sync (< 0.5) | 0.351 | 0.2867 | 0.2906 | 0.2835 | 0.2897 | 0.2926 | 0.2877 | 0.2829 | 0.2817 |
+| `..._adapter` (`test_megatron_lora_models.py`): zero adapter (< 0.1) | 0.0620 | 0.0656 | 0.0632 | 0.0650 | 0.0659 | 0.0656 | 0.0657 | - | 0.0830 |
+| ... stale sampler vs perturbed Megatron (> 0.1) | - | 0.1532 | 0.1561 | 0.1532 | 0.1583 | 0.1572 | 0.1601 | - | 0.1681 |
+| ... updated adapter (< 0.1) | - | 0.0653 | 0.0618 | 0.0661 | 0.0651 | 0.0672 | 0.0664 | - | 0.0828 |
 
 Two values in a cell are two runs. The megatron bump sits about 0.008 above main on `tp2_ep4`
 (reproduced, not investigated, well inside 0.1); the same pins with vLLM 0.31.0 gave 0.0630 there.
@@ -510,3 +524,17 @@ chunking in place of the vendored ones) sits within 0.004 of the vLLM 0.33 colum
 same run gave, for the rows that have no column here: `tp2_cp2_ep4` 0.0629 / 0.1276 and
 `tp2_cp2_ep4_kpool_beyond_topk` 0.0534 / 0.2946 (Megatron vs vLLM / before vs after weight sync).
 It has no B200 column either.
+
+The vLLM 0.35 bump (#2930: vLLM 0.35.0, transformers 5.26.0, flashinfer 0.7.6.post1, cudnn-frontend 1.35.1;
+Megatron pins unchanged) sits within 0.003 of the #2849 column on every Megatron vs vLLM and adapter value,
+and within 0.011 on vLLM before vs after weight sync. Two values in the `tp2_ep4` cells are a solo run and a run
+next to another test on the same node. The same run gave `tp2_cp2_ep4` 0.0620 / 0.1381 and
+`tp2_cp2_ep4_kpool_beyond_topk` 0.0544 / 0.2872. The bump removes four of the five parts of
+`patches/vllm/patch_glm5next_lora_packing.py`, because vLLM 0.35.0 ships them; the `_adapter` row is the GPU check
+for that. 
+The two B200 columns are the first on B200 with the #2849 Megatron pins: main `ee6b2c39` (vLLM 0.33.0) and
+the vLLM 0.35 bump, on the same node with the same model files. They agree within 0.004 on Megatron vs vLLM,
+so the bump does not move GLM-5.3-Flash on B200. Both sit about 0.02 above the H100 columns on Megatron vs
+vLLM and on the adapter checks; that offset is older than this bump (the last B200 column before these,
+`bump rebased on 7d4b02fe`, has vLLM 0.32 and the older Megatron pins). On B200 the bump also gave
+`tp2_cp2_ep4` 0.0878 / 0.1422 and `tp2_cp2_ep4_kpool_beyond_topk` 0.0744 / 0.2862.

@@ -2,6 +2,7 @@
 Server Group - manages server actors with placement groups.
 """
 
+import copy
 import logging
 from argparse import Namespace
 from typing import Any, List, Optional, Type, Union
@@ -13,13 +14,17 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from skyrl.backends.skyrl_train.inference_servers.common import (
     SERVER_PORT_STRIDE,
     ServerInfo,
+    server_seed,
 )
 from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     build_engine_runtime_env,
 )
 from skyrl.backends.skyrl_train.inference_servers.protocols import ServerActorProtocol
 from skyrl.backends.skyrl_train.inference_servers.server_pool import ServerActorPool
-from skyrl.train.utils.utils import ResolvedPlacementGroup
+from skyrl.train.utils.utils import (
+    ResolvedPlacementGroup,
+    get_ray_pg_ready_with_timeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,12 +56,14 @@ class ServerGroup:
         start_port: int = 8000,
         placement_group: Optional[ResolvedPlacementGroup] = None,
         placement_group_bundle_offset: int = 0,
+        seed_offset: int = 0,
         enable_dp: bool = False,
         enable_pd: bool = False,
         nixl_side_channel_base: int = 5600,
         mooncake_bootstrap_base_port: int = 50052,
         server_actor_cls: Optional[Type[ServerActorProtocol]] = None,
         use_expandable_segments: bool = False,
+        placement_group_timeout_s: Optional[float] = None,
         **server_actor_kwargs: Any,
     ):
         """
@@ -71,6 +78,9 @@ class ServerGroup:
             placement_group_bundle_offset: Offset for bundle indices when using
                 external placement group (e.g., if training uses first N
                 bundles).
+            seed_offset: Index of this group's first server in the deployment;
+                server ``j`` of the group is seeded with
+                ``server_seed(cli_args.seed, seed_offset + j)``.
             enable_dp: Enable data parallelism across servers.
             enable_pd: Enable prefill-decode disaggregation.
             nixl_side_channel_base: Base port for NIXL side channels. Each
@@ -81,23 +91,43 @@ class ServerGroup:
                 server_idx to start searching for a free port.
             server_actor_cls: Server actor class implementing
                 ServerActorProtocol. Defaults to VLLMServerActor.
+            placement_group_timeout_s: Fail ``start`` if the internal placement
+                group is not ready within this many seconds. None waits indefinitely.
             **server_actor_kwargs: Additional keyword arguments to pass to the server actor class.
         """
         from skyrl.backends.skyrl_train.inference_servers.vllm_server_actor import (
             VLLMServerActor,
         )
 
+        # Kept so a failed group can be replaced by an identical one (see recreate()).
+        self._init_kwargs = dict(
+            cli_args=cli_args,
+            num_servers=num_servers,
+            start_port=start_port,
+            placement_group=placement_group,
+            placement_group_bundle_offset=placement_group_bundle_offset,
+            seed_offset=seed_offset,
+            enable_dp=enable_dp,
+            enable_pd=enable_pd,
+            nixl_side_channel_base=nixl_side_channel_base,
+            mooncake_bootstrap_base_port=mooncake_bootstrap_base_port,
+            server_actor_cls=server_actor_cls,
+            use_expandable_segments=use_expandable_segments,
+            **server_actor_kwargs,
+        )
         self._server_actor_cls = server_actor_cls or VLLMServerActor
         self._cli_args = cli_args
         self._num_servers = num_servers
         self._start_port = start_port
         self._bundle_offset = placement_group_bundle_offset
+        self._seed_offset = seed_offset
         self._enable_dp = enable_dp
         self._enable_pd = enable_pd
         self._nixl_side_channel_base = nixl_side_channel_base
         self._mooncake_bootstrap_base_port = mooncake_bootstrap_base_port
         self._pool: Optional[ServerActorPool] = None
         self._internal_pg: Optional[PlacementGroup] = None
+        self._placement_group_timeout_s = placement_group_timeout_s
         self._server_actor_kwargs = server_actor_kwargs
         self._use_expandable_segments = use_expandable_segments
         self._external_pg = placement_group
@@ -128,7 +158,10 @@ class ServerGroup:
         total_bundles = self._num_servers * self._num_gpus_per_server
         logger.info(f"Creating placement group with {total_bundles} bundles...")
         pg = placement_group([{"CPU": 1, "GPU": 1} for _ in range(total_bundles)])
-        ray.get(pg.ready())
+        if self._placement_group_timeout_s is None:
+            ray.get(pg.ready())
+        else:
+            get_ray_pg_ready_with_timeout(pg, timeout=self._placement_group_timeout_s)
         skyrl_pg = ResolvedPlacementGroup(pg)
         self._reordered_bundle_indices = skyrl_pg.reordered_bundle_indices
         self._bundle_gpu_ids = skyrl_pg.bundle_gpu_ids
@@ -198,8 +231,15 @@ class ServerGroup:
                 **self._server_actor_kwargs,
             )
 
+            # Each server samples with its own seed; a shared seed makes servers return identical samples for
+            # the same prompt. The caller keeps its Namespace unchanged.
+            cli_args = self._cli_args
+            base_seed = getattr(self._cli_args, "seed", None)
+            if base_seed is not None:
+                cli_args = copy.copy(self._cli_args)
+                cli_args.seed = server_seed(base_seed, self._seed_offset + server_idx)
             actor = ServerActorClass.remote(
-                self._cli_args,
+                cli_args,
                 self._start_port + server_idx * SERVER_PORT_STRIDE,
                 server_idx=server_idx,
                 bundle_indices=bundle_indices,
@@ -262,12 +302,27 @@ class ServerGroup:
         """Get the list of actor handles."""
         return self._pool.get_actors() if self._pool else []
 
-    def shutdown(self) -> None:
-        """Shutdown all servers."""
-        if self._pool:
-            logger.info("Shutting down servers...")
-            self._pool.shutdown()
+    def recreate(self, placement_group_timeout_s: Optional[float] = None) -> "ServerGroup":
+        """Return an unstarted copy of this group for fault-tolerant replacement.
 
-        if self._internal_pg:
-            # created pg internally, teardown
-            ray.util.remove_placement_group(self._internal_pg)
+        Only groups with an internal placement group can be recreated: the copy
+        allocates a fresh placement group, so Ray can place it on healthy nodes.
+
+        Args:
+            placement_group_timeout_s: Fail the copy's start if its placement group
+                is not ready within this many seconds.
+        """
+        if self._external_pg is not None:
+            raise ValueError("Only server groups with an internal placement group can be recreated.")
+        return ServerGroup(**self._init_kwargs, placement_group_timeout_s=placement_group_timeout_s)
+
+    def shutdown(self, timeout_s: Optional[float] = None) -> None:
+        """Shutdown all servers; see :meth:`ServerActorPool.shutdown` for ``timeout_s``."""
+        try:
+            if self._pool:
+                logger.info("Shutting down servers...")
+                self._pool.shutdown(timeout_s)
+        finally:
+            if self._internal_pg:
+                # created pg internally, teardown
+                ray.util.remove_placement_group(self._internal_pg)

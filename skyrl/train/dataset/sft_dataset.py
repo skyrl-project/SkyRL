@@ -76,6 +76,21 @@ class ConcatSFTDataset(SFTDataset, torch.utils.data.ConcatDataset):
         """Size of each source, in order (configures weighted mixing)."""
         return [len(dataset) for dataset in self.datasets]
 
+    @property
+    def dataset_mean_tokens(self) -> list[float]:
+        """Mean tokenized sequence length of each source, in order."""
+        means: list[float] = []
+        for dataset in self.datasets:
+            seq_lens = dataset.sequence_lengths
+            n = len(seq_lens)
+            if n == 0:
+                means.append(0.0)
+            else:
+                # Prefer vectorized `.sum()` for array-backed sequence_lengths (e.g. PretokenizedDataset's np.ndarray).
+                total = int(seq_lens.sum()) if hasattr(seq_lens, "sum") else sum(seq_lens)
+                means.append(total / n)
+        return means
+
     def __getitems__(self, indices: list) -> list:
         """Batched fetch across sources, preserving the requested order.
 

@@ -137,7 +137,8 @@ The dict is shallow-merged after auto-injected defaults, so user keys win on con
 `ray start` on each node, same pattern as every other SkyRL recipe:
 
 ```bash
-# Head node
+# Head node: create the Ray token, then copy ~/.ray/auth_token to the same path on each worker
+uv run --isolated --extra skyrl-train ray get-auth-token --generate > /dev/null
 uv run --isolated --extra skyrl-train ray start --head --port=6379 --num-gpus=8
 
 # Each worker
@@ -178,7 +179,8 @@ integrations/arctic_rl/
 # 1. Clone
 git clone https://github.com/NovaSky-AI/SkyRL.git && cd SkyRL
 
-# 2. Ray cluster (4-node example; repeat on each worker)
+# 2. Ray cluster (4-node example; copy ~/.ray/auth_token to each worker, then repeat there)
+uv run --isolated --extra skyrl-train ray get-auth-token --generate > /dev/null
 uv run --isolated --extra skyrl-train ray start --head --port=6379 --num-gpus=8
 # worker:
 #   uv run --isolated --extra skyrl-train ray start --address=<head>:6379 --num-gpus=8
