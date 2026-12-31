@@ -147,8 +147,8 @@ class FakeRDTTensor(torch.Tensor):
     """Zero-storage tensor that records how to fetch a weight slice.
 
     ``_make_wrapper_subclass`` gives it shape/dtype/device without storage. Every
-    op in ``SUPPORTED_OPS`` returns a child with the spec appended; ``copy_``
-    delegates to the installed sink. Anything else reaches ``__torch_dispatch__``
+    op in ``SUPPORTED_OPS`` returns a child with the spec appended (``view_as``
+    as a ``view``); ``copy_`` and an indexed assignment delegate to the installed sink. Anything else reaches ``__torch_dispatch__``
     and raises ``_UnsupportedFakeOp``, so failures are loud rather than silently
     fetching the wrong bytes.
     """
@@ -227,6 +227,28 @@ class FakeRDTTensor(torch.Tensor):
             src = args[1] if len(args) > 1 else kwargs.get("src")
             if isinstance(src, cls) and src._sink is not None:
                 return src._sink.accept_copy(dest, src)
+
+        # ``dest[index] = fake`` is a copy_ into a view of dest (vLLM's mamba_v2_sharded_weight_loader, which loads
+        # the conv1d of Qwen3.5's linear attention).
+        if func is torch.Tensor.__setitem__:
+            dest, index, src = args
+            if isinstance(src, cls) and not isinstance(dest, cls) and src._sink is not None:
+                if any(
+                    not (i is None or i is Ellipsis or type(i) in (int, slice))
+                    for i in (index if isinstance(index, tuple) else (index,))
+                ):
+                    raise _UnsupportedFakeOp(
+                        f"FakeRDTTensor: assignment of fake {src._name!r} (chain={src._ops}) through index {index!r}. "
+                        "Only ints, slices, None and Ellipsis select a view; the sharded RDT backend records the "
+                        "destination as a strided region."
+                    )
+                src._sink.accept_copy(dest[index], src)
+                return None
+
+        # Recorded as a view of the other tensor's shape: the chain is hashable and replayed without that tensor.
+        if func is torch.Tensor.view_as and isinstance(args[0], cls):
+            other = args[1] if len(args) > 1 else kwargs["other"]
+            return cls._intercept(args[0], torch.Tensor.view, "view", (tuple(other.shape),), {})
 
         # Allowlisted slice/view/shape ops: append to chain and return child.
         op_name = SUPPORTED_OPS.get(func)

@@ -170,12 +170,32 @@ class RdtFsdpWeightSource(FsdpWeightSource, GroupedWeightSource):
         return whole_model_copy()
 
 
+def _tasks_in_group_order(tasks: list) -> list:
+    """Megatron-Bridge conversion tasks, stably sorted by the ``layerwise_groups`` group of their checkpoint names.
+
+    The bridge sorts tasks by the first ``layers.<N>`` of the Megatron name, which is not group-contiguous for a model
+    with a vision tower: ``vision_model.decoder.layers.<N>`` streams between text layers N and N+1, and a tower named
+    ``visual.blocks.<N>`` has no layer number and sorts as text (0, 1, 10, ...).
+
+    A pure function of the task list, which every rank builds identically, so the export's collectives stay aligned.
+    """
+
+    def hf_names(task) -> list:
+        hf = task.mapping.hf_param
+        return list(hf.values()) if isinstance(hf, dict) else [hf]
+
+    groups = layerwise_groups([name for task in tasks for name in hf_names(task)])
+    group_of = {name: i for i, group in enumerate(groups) for name in group}
+    return sorted(tasks, key=lambda task: group_of[hf_names(task)[0]])
+
+
 class RdtMegatronWeightSource(MegatronWeightSource, GroupedWeightSource):
     """The shared Megatron ``WeightSource``, with RDT's group channels.
 
-    Identical stream to ``weight_sync.sources.MegatronWeightSource``: the
-    whole-model export, in HF-canonical (already group-contiguous) order, with
-    every rank getting full tensors. For a pull backend that whole-model
+    The same whole-model export as ``weight_sync.sources.MegatronWeightSource``,
+    with every rank getting full tensors. The bridge's order is kept when it is
+    group-contiguous (text-only models); otherwise the tasks are re-ordered
+    (a vision tower, see ``_tasks_in_group_order``). For a pull backend that whole-model
     residency is the point -- each producer must be able to serve its bound
     consumer the complete model -- so the inherited "hold everything" default
     is correct and each rank is its own copy.
@@ -183,6 +203,13 @@ class RdtMegatronWeightSource(MegatronWeightSource, GroupedWeightSource):
     :class:`MegatronStackedWeightSource` is the narrower alternative;
     ``make_megatron_weight_source`` falls back here when it cannot serve a layout.
     """
+
+    def _export(self) -> Iterator[tuple]:
+        tasks = self._bridge.get_conversion_tasks(self._module)
+        ordered = _tasks_in_group_order(tasks)
+        if all(a is b for a, b in zip(ordered, tasks)):
+            return super()._export()
+        return self._bridge.export_hf_weights(self._module, show_progress=False, conversion_tasks=ordered)
 
     def trainer_copy(self) -> TrainerCopy:
         """Every rank exports the whole model, so each is a full copy."""
@@ -759,6 +786,8 @@ class MegatronStackedWeightSource(GroupedWeightSource):
         # a PP stage would otherwise hold it back behind them (see _walk_in_group_order). Stable, so the
         # bridge's order (which every rank shares) is otherwise kept.
         non_expert.sort(key=lambda t: is_megatron_mtp_param(t.global_param_name))
+        # Then whole stacks: a vision tower's blocks otherwise stream between the text layers.
+        non_expert = _tasks_in_group_order(non_expert)
         layers = self._expert_geometry(raw_layers)
         # LoRA-wrapped experts: raw to_wrap weights need the adapter delta
         # merged in (the bridge would have merged during its per-tensor export).

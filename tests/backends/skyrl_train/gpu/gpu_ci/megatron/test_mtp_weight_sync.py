@@ -248,6 +248,8 @@ def _make_cfg(weight_sync_backend: str, colocate_all: bool, inference_tp: int, m
         pytest.param("nccl", True, 2, 2, id="cuda_ipc_colocated"),
         pytest.param("nccl", False, 1, 2, id="nccl_non_colocated"),
         pytest.param("delta", False, 1, 1, id="delta_non_colocated"),
+        # The model has a vision tower: its blocks must not stream between the text layers.
+        pytest.param("sharded_rdt", False, 1, 1, id="sharded_rdt_non_colocated"),
     ],
 )
 @pytest.mark.asyncio

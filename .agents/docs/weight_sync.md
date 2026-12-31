@@ -467,6 +467,10 @@ Three source flavors, chosen by `make_megatron_weight_source` / `make_fsdp_weigh
   with MTP tasks whose source demotes has no fallback, because the plain source is not
   group-contiguous with MTP: `make_megatron_weight_source` raises `MtpSourceError`.
 
+Both Megatron sources sort the conversion tasks by their `layerwise_groups` group
+(`_tasks_in_group_order`). The bridge's own order streams a vision tower's blocks between the
+text layers, which the trainer rejects at `pp == 1` and which breaks the PP-local walk at `pp > 1`.
+
 **PP/EP locality cannot be shared with the push backends.** It needs per-rank ownership,
 so only a pull backend can consume a PP-local source: NCCL broadcasts from rank 0, IPC
 shares whole-tensor handles, and delta publishes a whole checkpoint — all three require
