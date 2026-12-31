@@ -1303,6 +1303,23 @@ class AlgorithmConfig(BaseConfig):
     use_kl_in_reward: bool = False
     """Apply KL penalty to rewards, as ``rewards - kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_loss``."""
+    check_logprobs_mismatch: Optional[bool] = None
+    """Recompute the rollout logprobs with the policy before training, and compare the two.
+
+    ``True``: the policy forward pass runs, its logprobs are the ``old`` logprobs of the PPO ratio, and
+    ``policy/rollout_train_logprobs_*`` compares them with the rollout logprobs (``..._bit_mismatches`` counts
+    the tokens that differ in any bit).
+
+    ``False`` also changes training, not only the metrics: the rollout logprobs become the ``old`` logprobs, and
+    the policy forward pass and the comparison (also ``minibatch_rollout_logprobs_abs_diff_*``) are skipped. The
+    result is the same as with ``True`` only when the inference engine and the trainer give bit-equal logprobs
+    (for example ``examples/train/qwen4_bit_exact``) and every rollout used the current weights. In fully async
+    training with ``max_staleness_steps > 0``, the ``old`` logprobs come from the older weights that generated
+    the rollout, so the ratio also contains the weight updates since then.
+
+    ``None`` (default) means ``True``, but the forward pass is still skipped for a loss that does not read the
+    ``old`` logprobs (for example ``rollout_is``); the entrypoints of ``examples/train/qwen4_bit_exact`` set ``False`` when
+    every rollout uses the current weights."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_in_reward``."""
