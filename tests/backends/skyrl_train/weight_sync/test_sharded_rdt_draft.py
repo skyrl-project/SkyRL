@@ -295,6 +295,40 @@ def test_bake_refuses_a_drafter_attention_layer_param_no_name_loads():
     assert "W_UV" in dict(attn.named_parameters())
 
 
+class _DraftWithMoe(_Draft):
+    """A drafter with vLLM's MoE layer, reduced: the gate, the router and the experts hold one bias param. The dry
+    run records its copy on the experts, the last of them it walks, so the router has none."""
+
+    def __init__(self, target):
+        super().__init__(target)
+        layer = self.layers["2"]
+        layer.gate = torch.nn.Linear(4, 4, bias=False)
+        layer.router = torch.nn.Module()
+        layer.experts = torch.nn.Linear(4, 4, bias=False)
+        bias = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+        for module in (layer.gate, layer.router, layer.experts):
+            module.e_score_correction_bias = bias
+
+
+MOE_WEIGHTS = {"layers.2.gate.weight": [4, 4], "layers.2.experts.weight": [4, 4]}
+MOE_BIAS = {"layers.2.gate.e_score_correction_bias": [4]}
+
+
+def test_bake_accepts_a_drafter_router_whose_bias_loads_through_the_gate():
+    names = {**TARGET_NAMES, **DRAFT_NAMES, **MOE_WEIGHTS, **MOE_BIAS}
+    engine, _, draft, init_info = _engine(names, draft_cls=_DraftWithMoe)
+    engine._bake(init_info)
+    layer = draft.layers["2"]
+    assert layer.router.e_score_correction_bias is layer.gate.e_score_correction_bias
+
+
+def test_bake_refuses_a_drafter_router_whose_bias_no_name_loads():
+    """The gate and the experts load their weights, which must not count for the bias they share with the router."""
+    engine, _, _, init_info = _engine({**TARGET_NAMES, **DRAFT_NAMES, **MOE_WEIGHTS}, draft_cls=_DraftWithMoe)
+    with pytest.raises(RuntimeError, match=r"drafter's \['layers.2.router'\]"):
+        engine._bake(init_info)
+
+
 def test_bake_accepts_a_drafter_module_with_only_kv_cache_scales():
     engine, _, _, init_info = _engine({**TARGET_NAMES, **DRAFT_NAMES}, draft_cls=_DraftWithKvScales)
     engine._bake(init_info)

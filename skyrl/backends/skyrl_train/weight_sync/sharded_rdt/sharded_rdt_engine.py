@@ -920,6 +920,15 @@ class SkyRLShardedRDTWeightTransferEngine(
         passes = [(self.model, self.model)]
         if self._draft is not None:
             passes.append((self._draft.unshared, self._draft.model))
+        # Every (module, name) that holds the same drafter param, by each of them. Read before the dry run, whose
+        # meta restore gives most holders their own tensor.
+        holders: dict[tuple[torch.nn.Module, str], list[tuple[torch.nn.Module, str]]] = {}
+        if self._draft is not None:
+            by_param: dict[int, list[tuple[torch.nn.Module, str]]] = {}
+            for m in self._draft.model.modules():
+                for n, p in m.named_parameters(recurse=False):
+                    holders[m, n] = by_param.setdefault(id(p), [])
+                    holders[m, n].append((m, n))
 
         _t0 = time.perf_counter()
         with torch.device(self.device):
@@ -955,17 +964,23 @@ class SkyRLShardedRDTWeightTransferEngine(
             # data, nor does an attention layer's KV-cache scales: a quantized KV cache makes them params, kept at
             # their defaults when the checkpoint has none. Checked while the dry run holds each layer in model format
             # (vLLM's metadata from before process_weights_after_loading), so a tensor a layer derives after loading,
-            # such as absorbed MLA's W_UK_T / W_UV, is not there to flag; the finalize rebuilds it. Raised after the
-            # restore, so a failed bake leaves the models restored.
+            # such as absorbed MLA's W_UK_T / W_UV, is not there to flag; the finalize rebuilds it. A copy into a param
+            # that several modules hold is recorded on one of them only: a MoE layer's gate, router (a module from
+            # vLLM 0.35) and experts hold one e_score_correction_bias. Raised after the restore, so a failed bake
+            # leaves the models restored.
             unloaded: list[str] = []
             if self._draft is not None:
                 kv_scales = ("q_scale", "k_scale", "v_scale", "prob_scale")
                 path = {m: n for n, m in self._draft.model.named_modules()}
+                written = {(c.layer, c.param_name) for cs in recorder.copies_by_layer.values() for c in cs if c}
                 unloaded = [
                     path[m]
                     for m in self._draft.unshared.modules()
-                    if any(n not in kv_scales for n, _ in m.named_parameters(recurse=False))
-                    and m not in recorder.copies_by_layer
+                    if m not in recorder.copies_by_layer
+                    and any(
+                        n not in kv_scales and written.isdisjoint(holders.get((m, n), ()))
+                        for n, _ in m.named_parameters(recurse=False)
+                    )
                 ]
             for reload_root, _loader in passes:
                 self._restore_after_dry_run(reload_root)
