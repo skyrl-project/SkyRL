@@ -15,7 +15,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import aiohttp
 import numpy as np
+import orjson
 
 
 class EngineError(Exception):
@@ -105,6 +107,16 @@ class VLLMEngine:
         if features:
             body["features"] = dict(features)
         return body
+
+    async def send(
+        self, session: aiohttp.ClientSession, url: str, *, body: Mapping[str, Any], headers: Mapping[str, str]
+    ) -> tuple[int, bytes]:
+        """POST one ``request`` body and return the reply's HTTP status and raw body.
+
+        A subclass can retry here. The turn waits for it, so what it returns is the turn's only reply.
+        """
+        async with session.post(url, data=orjson.dumps(body), headers=headers) as up:
+            return up.status, await up.read()
 
     def parse(self, body: Any, *, routes_from: int = 0) -> EngineOutput:
         """Read a generate reply into an ``EngineOutput``.

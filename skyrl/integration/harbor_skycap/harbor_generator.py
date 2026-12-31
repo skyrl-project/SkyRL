@@ -26,7 +26,7 @@ import re
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -134,6 +134,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         harbor_cfg: Dict[str, Any],
         capture_urls: List[str],
         inference_engine_client: Any = None,
+        set_lora_uri: Optional[Callable[[str], Awaitable[None]]] = None,
         train_paths: str = "all",
         records: Optional[RecordLog] = None,
         include_images: bool = False,
@@ -145,6 +146,10 @@ class HarborSkycapGenerator(GeneratorInterface):
             capture_urls: the skycap servers to spread trajectories over.
             inference_engine_client: read for its ``weight_version``, which keys the prefix-cache salt. skycap applies
                 the salt to every call of the trajectory, whether or not the agent forwards it.
+            set_lora_uri: tells the skycap servers which adapter their model calls name, for an external service that
+                loads adapters by URI (``lora.sync_mode=uri``). Called with ``inference_engine_client.lora_uri`` when a
+                batch starts after a weight sync. Trajectories still open then move to the new adapter, as they do with
+                local engines.
             train_paths: the skycap path rule every trajectory is finished with: ``all``, ``final``, or a custom
                 rule's ``"pkg.module:function"``, which the servers must have been started with.
             records: where every trajectory opened is logged, per phase, for the W&B record index.
@@ -170,10 +175,12 @@ class HarborSkycapGenerator(GeneratorInterface):
         self.capture_urls = list(capture_urls)
         self.pool = CapturePool(self.capture_urls)
         self.inference_engine_client = inference_engine_client
+        self._set_lora_uri = set_lora_uri
+        self._lora_uri: Optional[str] = None
         self.records = records
         served = generator_cfg.inference_engine.served_model_name
-        if served is None or "/" in served:
-            raise ValueError("generator.inference_engine.served_model_name must be set, without '/'")
+        if not served:
+            raise ValueError("generator.inference_engine.served_model_name must be set")
         self._served_model_name = served
 
         self._template = deepcopy(harbor_cfg)
@@ -189,7 +196,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             # Harbor's mini-swe-agent refuses to start unless this process's environment holds a key for the
             # model's provider, and ``hosted_vllm`` has none it knows; skycap checks no key.
             os.environ.setdefault("MSWEA_API_KEY", PLACEHOLDER_API_KEY)
-        agent["model_name"] = f"hosted_vllm/{served}"
+        # Only a label for the agent, which must not contain '/': skycap sends the engine its own model name.
+        agent["model_name"] = f"hosted_vllm/{served.split('/')[-1]}"
         kwargs = agent.setdefault("kwargs", {})
         if "cache_salt" in ((kwargs.get("llm_kwargs") or {}).get("extra_body") or {}):
             # skycap prefers a request's salt to the trajectory's, so a fixed one would share prefix blocks across
@@ -219,7 +227,19 @@ class HarborSkycapGenerator(GeneratorInterface):
             return meta
         return {**meta, "cache_salt": build_vllm_cache_salt(weight_version, self._served_model_name)}
 
+    async def _sync_lora_uri(self) -> None:
+        """Pass the adapter of the last weight sync on to the skycap servers."""
+        if self._set_lora_uri is None:
+            return
+        uri = self.inference_engine_client.lora_uri
+        if uri is not None and uri != self._lora_uri:
+            await self._set_lora_uri(uri)
+            if uri != self._lora_uri:  # with early backward, each prompt's call gets here
+                logger.info(f"skycap's model calls now name the adapter {uri}")
+            self._lora_uri = uri
+
     async def generate(self, input_batch: GeneratorInput, disable_tqdm: bool = False) -> GeneratorOutput:
+        await self._sync_lora_uri()
         prompts = input_batch["prompts"]
         trajectory_ids = input_batch["trajectory_ids"]
         if trajectory_ids is None:

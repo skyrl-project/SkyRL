@@ -7,6 +7,8 @@ in the local Hugging Face cache); skipped otherwise.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -200,6 +202,25 @@ async def test_parallel_tool_results_bridge(glm_renderer: RenderersRenderer) -> 
         await llm.chat.completions.create(model="policy", messages=[user("q"), reply, *results], tools=tools)
 
         assert (await stack.finish(created["id"]))["unbridged_calls"] == 0
+
+
+def test_decoded_spans_with_a_tiktoken_tokenizer_are_whole_characters() -> None:
+    """Qwen4 and Kimi ship a slow tokenizer over a ``tiktoken.Encoding``, which has no ``DecodeStream``."""
+    tiktoken = pytest.importorskip("tiktoken")
+    encoding = tiktoken.Encoding(
+        name="bytes",
+        pat_str=r"(?s).",
+        mergeable_ranks={bytes([value]): value for value in range(256)},
+        special_tokens={"<|end|>": 256},
+    )
+    renderer = RenderersRenderer.__new__(RenderersRenderer)
+    renderer._checkout = lambda: nullcontext((None, SimpleNamespace(model=encoding)))  # type: ignore[method-assign]
+    text = "aé🙂中<|end|>"
+    token_ids = encoding.encode(text, allowed_special="all")
+    decoded, offsets = renderer.decode_spans(token_ids)
+    assert decoded == text and len(offsets) == len(token_ids)
+    # A turn that starts inside a character gets the whole character from the token that completes it.
+    assert renderer.decode_spans(token_ids[2:], context=token_ids[:2])[0] == text[1:]
 
 
 # One model per multimodal family the `renderers` library renders, and whether it can encode that family's
