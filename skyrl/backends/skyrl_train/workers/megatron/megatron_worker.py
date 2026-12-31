@@ -208,7 +208,16 @@ _UNSUPPORTED_RECOMPUTE_MODULES = {
 def drop_unsupported_recompute_modules(provider) -> None:
     """Drop the selective-recompute modules the provider's attention variant cannot take (selective "core_attn"
     is SkyRL's default), and turn recompute off if nothing is left. A no-op for variants with no entry in
-    ``_UNSUPPORTED_RECOMPUTE_MODULES`` and for any granularity but "selective"."""
+    ``_UNSUPPORTED_RECOMPUTE_MODULES`` and for any granularity but "selective", except that DeepSeek-V4.1's "full"
+    becomes "selective" first: its attention layers share state that a layer re-run in backward would read stale
+    (``patches/megatron/deepseek_v41/attention.py``)."""
+    if getattr(provider, "dsv4_version", None) == "v4.1" and provider.recompute_granularity == "full":
+        provider.recompute_granularity = "selective"
+        provider.recompute_modules = provider.recompute_modules or ["core_attn"]
+        # megatron-core takes these two with full recompute only.
+        provider.recompute_method = None
+        provider.recompute_num_layers = None
+        logger.info("DeepSeek-V4.1 attention does not support full recompute; using selective recompute instead")
     variant = getattr(provider, "experimental_attention_variant", None)
     unsupported = _UNSUPPORTED_RECOMPUTE_MODULES.get(variant, set())
     if provider.recompute_granularity != "selective" or not unsupported & set(provider.recompute_modules or []):

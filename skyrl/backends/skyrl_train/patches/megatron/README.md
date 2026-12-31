@@ -157,6 +157,8 @@ were measured that way.
 - **Full recompute:** this layer runs under megatron-core's whole-layer checkpointing
   (`recompute_granularity="full"`), which megatron-core accepts with mHC since `73c11cf6`. SkyRL used
   to downgrade full recompute to selective for mHC models; that block in `init_configs` is gone.
+  DeepSeek-V4.1 is the exception: its attention layers share state, so
+  `drop_unsupported_recompute_modules` still downgrades it.
   `gpu_ci/patches/megatron/mcore_ext/test_mhc_full_recompute.py` checks that this layer's gradients
   under full recompute match no recompute, with and without routing replay.
 - **Remove:**

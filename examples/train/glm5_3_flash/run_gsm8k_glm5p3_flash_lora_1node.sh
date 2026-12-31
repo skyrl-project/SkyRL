@@ -161,9 +161,8 @@ uv run --isolated --extra megatron -m skyrl.train.entrypoints.main_base \
   trainer.policy.megatron_config.moe_enable_routing_replay=$ENABLE_ROUTING_REPLAY \
   generator.inference_engine.enable_return_routed_experts=$ENABLE_ROUTING_REPLAY \
   trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel=true \
-  `# mHC is not compatible with full activation recompute in this megatron-core ("enable_mhc_connections` \
-  `# is not yet compatible with full activation recompute"), so this must be selective with 'mhc' in` \
-  `# recompute_modules -- but SkyRL's HyperConnectionTransformerLayer then rejects 'mhc' itself (it` \
+  `# This recipe uses selective recompute. Full recompute works with mHC too and uses less memory, at the` \
+  `# cost of a second forward. SkyRL's HyperConnectionTransformerLayer rejects 'mhc' in recompute_modules (it` \
   `# does not thread mcore's CheckpointWithoutOutputManager, so accepting it would silently drop the` \
   `# recompute), and also rejects 'layernorm'/'mlp'. That leaves core_attn + moe. Selective` \
   `# additionally requires recompute_num_layers to be None. 'gdn' is not a valid choice either` \

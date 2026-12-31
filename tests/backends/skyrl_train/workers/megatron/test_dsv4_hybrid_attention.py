@@ -97,6 +97,38 @@ def test_core_attn_recompute_kept_elsewhere(variant, granularity):
     assert provider.recompute_modules == ["core_attn", "moe"]
 
 
+@pytest.mark.parametrize(
+    "modules, expected_granularity, expected_modules",
+    [
+        (["core_attn"], None, []),  # SkyRL's default modules: nothing left, recompute off
+        (None, None, []),
+        (["core_attn", "moe"], "selective", ["moe"]),
+    ],
+)
+def test_dsv41_full_recompute_becomes_selective(modules, expected_granularity, expected_modules):
+    """DeepSeek-V4.1's attention refuses full recompute, which is SkyRL's default."""
+    from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention import (
+        CompressedSparseAttention2,
+    )
+    from skyrl.backends.skyrl_train.workers.megatron.megatron_worker import (
+        drop_unsupported_recompute_modules,
+    )
+
+    provider = _provider("dsv4_hybrid", "full", modules)
+    provider.dsv4_version = "v4.1"
+    provider.recompute_method, provider.recompute_num_layers = "uniform", 1
+    one_rank = SimpleNamespace(size=lambda: 1)
+    groups = SimpleNamespace(tp=one_rank, cp=one_rank)
+    with pytest.raises(AssertionError, match="does not support full recompute"):
+        CompressedSparseAttention2(provider, pg_collection=groups)
+
+    drop_unsupported_recompute_modules(provider)
+
+    assert provider.recompute_granularity == expected_granularity
+    assert provider.recompute_modules == expected_modules
+    assert provider.recompute_method is None and provider.recompute_num_layers is None
+
+
 def test_unsupported_recompute_modules_come_from_the_variant_table(monkeypatch):
     from skyrl.backends.skyrl_train.workers.megatron import megatron_worker
 
