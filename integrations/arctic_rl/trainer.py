@@ -62,6 +62,13 @@ def _run(coro):
             return pool.submit(lambda c=coro: asyncio.new_event_loop().run_until_complete(c)).result()
 
 
+def _reject_adapo(cfg: SkyRLTrainConfig) -> None:
+    """The Arctic RL server runs its own ``verl_grpo`` loss and never receives the adapted
+    ``eps_clip_high``, so ADAPO would silently do nothing."""
+    if cfg.trainer.algorithm.adapo.enabled:
+        raise ValueError("`trainer.algorithm.adapo` is not supported with the Arctic RL trainer.")
+
+
 class ArcticPPOTrainer(RayPPOTrainer):
     """PPO Trainer backed by Arctic RL server (DeepSpeed).
 
@@ -73,6 +80,7 @@ class ArcticPPOTrainer(RayPPOTrainer):
         self._arctic_client = arctic_client
         self._stashed_rewards = None
         super().__init__(*args, **kwargs)
+        _reject_adapo(self.cfg)
 
     def build_models(self, PolicyWorker=None, CriticWorker=None, RefWorker=None):
         """Replace GPU actor creation with a lightweight dispatch to Arctic RL."""
@@ -783,6 +791,7 @@ def _make_arctic_fully_async_trainer_class():
             self._arctic_client = arctic_client
             self._stashed_rewards = None
             super().__init__(*args, **kwargs)
+            _reject_adapo(self.cfg)
 
         def build_models(self, PolicyWorker=None, CriticWorker=None, RefWorker=None):
             self.dispatch = _ArcticDispatch(self.cfg, self._arctic_client)
