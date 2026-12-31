@@ -110,13 +110,13 @@ in_proj out_proj *.shared_experts.linear_fc1 *.shared_experts.linear_fc2`). With
 - requests in a mixed batch have the bits they have in a batch of their own kind;
 - base requests have the bits of an engine started without LoRA.
 
-### LoRA on the routed experts (engine only)
+### LoRA on the routed experts
 
 With `experts` in `lora_target_modules`, the engine runs `TrtLlmBf16LoRAExperts` for all requests, with and without an
-adapter. The patch makes this path batch invariant. The trainer does not reproduce it yet, so `config.py` rejects this
-setting.
+adapter. The patch makes this path batch invariant. The trainer calls the same class
+(`VLLMLoRAKernel.routed_experts`). The trainer against the engine is not tested on a GPU yet.
 
-GPU results (one B200, full model, random rank-4 expert adapters, random prompts, 96 requests). They are from the same
+GPU results of the engine alone (one B200, full model, random rank-4 expert adapters, random prompts, 96 requests). They are from the same
 two commits on the v0.36.0rc0 fork. The v0.36.0 branch is not tested on a GPU yet.
 
 - Decode vs prefill at concurrency 32 and 1: 0 / 24,576 mismatches for base requests and for a batch of base requests

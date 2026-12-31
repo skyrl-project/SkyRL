@@ -406,6 +406,29 @@ def test_token_logprobs_reference_and_qsa_reference_gradients():
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
 
 
+def test_moe_reference_with_an_adapter_per_expert_equals_the_merged_experts():
+    torch.manual_seed(0)
+    experts, rank, inter, top_k = 8, 4, 32, 3
+    router, gate_up, down = torch.randn(experts, H), torch.randn(experts, 2 * inter, H), torch.randn(experts, H, inter)
+    shared = (torch.randn(48, H), torch.randn(48, H), torch.randn(H, 48), torch.randn(1, H))
+    a, b = torch.randn(experts, rank, H, requires_grad=True), torch.randn(experts, 2 * inter, rank, requires_grad=True)
+    a2, b2 = torch.randn(experts, rank, inter, requires_grad=True), torch.randn(experts, H, rank, requires_grad=True)
+    lora = {
+        "expert_gate_up": ops.LoRAFactors((a, a), b.chunk(2, dim=1), 0.5),
+        "expert_down": ops.LoRAFactors((a2,), (b2,), 0.5),
+    }
+    x = torch.randn(29, H)
+    out = ops.moe_reference(x, router, gate_up, down, *shared, top_k=top_k, lora=lora)[0]
+    want = ops.moe_reference(x, router, gate_up + 0.5 * b @ a, down + 0.5 * b2 @ a2, *shared, top_k=top_k)[0]
+    torch.testing.assert_close(out, want, rtol=1e-3, atol=1e-3)
+    weight = torch.randn_like(out)
+    for got, expected in zip(
+        torch.autograd.grad((out * weight).sum(), (a, b, a2, b2)),
+        torch.autograd.grad((want * weight).sum(), (a, b, a2, b2)),
+    ):
+        torch.testing.assert_close(got, expected, rtol=1e-3, atol=1e-2)
+
+
 def test_lora_linear_reference_equals_the_merged_linear():
     torch.manual_seed(0)
     x, w = torch.randn(7, 12), torch.randn(9, 12)

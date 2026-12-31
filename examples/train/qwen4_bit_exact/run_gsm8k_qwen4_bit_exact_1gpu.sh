@@ -2,7 +2,8 @@
 set -x
 
 # Bit-exact rollout/trainer logprobs for Qwen4 (qwen4_moe) with Megatron on one B200: full fine-tuning, or
-# per-request LoRA with LORA=1 (adapters on the GDN and attention projections and the shared expert).
+# per-request LoRA with LORA=1 (adapters on the GDN and attention projections and the shared expert). EXPERT_LORA=1
+# with LORA=1 adds one rank-4 adapter per routed expert.
 #
 # The trainer runs every layer on the rollout engine's kernels, and
 # `policy/rollout_train_logprobs_bit_mismatches` is 0 at every step. Measured on the 4-layer slice
@@ -27,7 +28,7 @@ ENGINE_INIT_KWARGS='{"max_model_len": 2048, "kv_cache_dtype": "nvfp4", "attentio
 
 LORA_ARGS=()
 if [ "${LORA:-0}" = "1" ]; then
-  # The engines wrap only the adapted modules: with the routed experts wrapped, vLLM leaves the bit-exact MoE kernel.
+  # The engines wrap only the adapted modules: with the routed experts wrapped, all requests use another MoE kernel.
   ENGINE_INIT_KWARGS='{"max_model_len": 2048, "kv_cache_dtype": "nvfp4", "attention_config": {"indexer_kv_dtype": "fp8"}, "lora_target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj", "gate_proj", "up_proj", "down_proj"]}'
   LORA_ARGS=(
     trainer.policy.model.lora.rank=16
@@ -37,6 +38,17 @@ if [ "${LORA:-0}" = "1" ]; then
     trainer.policy.megatron_config.lora_config.merge_lora=false
     trainer.policy.optimizer_config.lr=1e-4
   )
+  if [ "${EXPERT_LORA:-0}" = "1" ]; then
+    ENGINE_INIT_KWARGS="${ENGINE_INIT_KWARGS/\"down_proj\"/\"down_proj\", \"experts\"}"
+    LORA_ARGS+=(
+      trainer.policy.model.lora.rank=32
+      trainer.policy.model.lora.alpha=32
+      "trainer.policy.model.lora.target_modules=[linear_qkv,linear_proj,in_proj,out_proj,linear_fc1,linear_fc2]"
+      # The experts train at rank 32 / top_k 8 = 4, and the engines size their expert slots to it.
+      trainer.policy.megatron_config.lora_config.normalize_moe_lora=true
+      generator.inference_engine.scale_moe_lora_rank=true
+    )
+  fi
 fi
 
 uv run --frozen --extra qwen4-bit-exact -m examples.train.qwen4_bit_exact.main \

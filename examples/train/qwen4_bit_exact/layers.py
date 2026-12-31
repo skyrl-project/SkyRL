@@ -19,8 +19,9 @@ LoRA has two modes, chosen by ``qwen4_bit_exact_merge_lora`` (copied from ``lora
 - merged: the layers run on merged weights. Each adapter is merged into its base weight with the arithmetic of
   megatron-bridge's weight export, so the engine receives the tensors the trainer ran.
 - per request (adapter-only sync): the layers run the base GEMM and then vLLM's LoRA add, as an engine does for a
-  request that selects the adapter. Supported on the GDN and attention projections and on the shared expert.
-  vLLM has no LoRA path for the routed experts on the bit-exact MoE kernel.
+  request that selects the adapter. Supported on the GDN and attention projections, on the shared expert, and on the
+  routed experts (one adapter per expert) when the engines have expert LoRA slots
+  (``qwen4_bit_exact_max_expert_lora_rank``).
 """
 
 import weakref
@@ -211,15 +212,15 @@ def attention_lora(attention, config) -> dict:
     return _present(qkv=qkv, o=_factors(attention.linear_proj))
 
 
-def _expert_weights(linear, num_experts: int) -> Tensor:
-    """``[E, out, in]`` from a TE grouped linear (``weight0`` .. ``weight{E-1}``), with its adapter merged.
+def _expert_weights(linear, num_experts: int, merge: bool = True) -> Tensor:
+    """``[E, out, in]`` from a TE grouped linear (``weight0`` .. ``weight{E-1}``), with its adapter merged if ``merge``.
 
     An adapter shared by all experts gives every expert the same delta. megatron-bridge computes it once per
     expert from the same factors, so one product has the same bits.
     """
     base, adapter = _unwrap(linear)
     weights = [getattr(base, f"weight{i}") for i in range(num_experts)]
-    if adapter is None:
+    if adapter is None or not merge:
         return torch.stack(weights)
     if adapter.linear_in.weight.ndim == 2 and adapter.linear_out.weight.ndim == 2:
         a, b, scale = _lora_factors(adapter)
@@ -243,20 +244,19 @@ def moe_weights(mlp, config, merge: bool = True, stack_experts: bool = True) -> 
         if hasattr(experts, "local_experts")
         else [experts.linear_fc1, experts.linear_fc2]
     )
-    if not merge and any(_unwrap(m)[1] is not None for m in expert_linears):
-        raise NotImplementedError(
-            "qwen4_bit_exact with per-request LoRA does not support adapters on the routed experts: vLLM has no "
-            "LoRA path for them on the bit-exact MoE kernel. Exclude them from the LoRA targets, or use "
-            "lora_config.merge_lora=true."
+    if not merge and any(_unwrap(m)[1] is not None for m in expert_linears) and not expert_lora_slots(config):
+        raise ValueError(
+            "The LoRA targets include the routed experts, but the engines have no LoRA slots for them. Add 'experts' to "
+            "engine_init_kwargs.lora_target_modules, or exclude the routed experts from the LoRA targets."
         )
     if not stack_experts:
         gate_up = down = None
     elif hasattr(experts, "local_experts"):
-        gate_up = torch.stack([_merged(e.linear_fc1) for e in experts.local_experts])
-        down = torch.stack([_merged(e.linear_fc2) for e in experts.local_experts])
+        gate_up = torch.stack([_merged(e.linear_fc1, merge=merge) for e in experts.local_experts])
+        down = torch.stack([_merged(e.linear_fc2, merge=merge) for e in experts.local_experts])
     else:
-        gate_up = _expert_weights(experts.linear_fc1, experts.num_local_experts)
-        down = _expert_weights(experts.linear_fc2, experts.num_local_experts)
+        gate_up = _expert_weights(experts.linear_fc1, experts.num_local_experts, merge)
+        down = _expert_weights(experts.linear_fc2, experts.num_local_experts, merge)
     shared_gate, shared_up = _merged(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0), merge)
     shared_down = _merged(shared.linear_fc2, merge=merge)
     return (router.weight, gate_up, down, shared_gate, shared_up, shared_down, shared.gate_weight)
@@ -265,11 +265,11 @@ def moe_weights(mlp, config, merge: bool = True, stack_experts: bool = True) -> 
 _EXPERT_LAYOUTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
-def frozen_experts(mlp, config) -> Optional[ops.FrozenExperts]:
+def frozen_experts(mlp, config, merge: bool = True) -> Optional[ops.FrozenExperts]:
     """The routed expert weights of ``mlp`` in the MoE kernel's layout, kept between calls, or None.
 
-    None when the cache is off, or when an expert weight can change in training: it needs a gradient or has an
-    adapter. A weight written in place (a checkpoint load) makes the next call convert again.
+    None when the cache is off, or when an expert weight can change in training: it needs a gradient, or an adapter is
+    merged into it (``merge``). A weight written in place (a checkpoint load) makes the next call convert again.
     """
     if not getattr(config, "qwen4_bit_exact_cache_expert_layout", False):
         return None
@@ -277,7 +277,7 @@ def frozen_experts(mlp, config) -> Optional[ops.FrozenExperts]:
     if hasattr(experts, "local_experts"):
         return None
     linears = [_unwrap(experts.linear_fc1), _unwrap(experts.linear_fc2)]
-    if any(adapter is not None for _, adapter in linears):
+    if merge and any(adapter is not None for _, adapter in linears):
         return None
     weights = [[getattr(base, f"weight{i}") for i in range(experts.num_local_experts)] for base, _ in linears]
     if any(w.requires_grad for group in weights for w in group):
@@ -293,13 +293,42 @@ def frozen_experts(mlp, config) -> Optional[ops.FrozenExperts]:
     return ops.FrozenExperts(block_layout=entry[1], plain=plain)
 
 
+def expert_lora_slots(config) -> int:
+    """The rank of the engines' LoRA slots on the routed experts; 0 if they have none."""
+    return int(getattr(config, "qwen4_bit_exact_max_expert_lora_rank", 0))
+
+
+def _expert_factors(module, split=None) -> Optional[ops.LoRAFactors]:
+    """``_factors`` for a TE grouped linear with one adapter per expert: ``[E, rank, in]`` and ``[E, out, rank]``."""
+    _, adapter = _unwrap(module)
+    if adapter is None:
+        return None
+    a, b = adapter.linear_in.weight, adapter.linear_out.weight
+    if a.ndim != 3 or b.ndim != 3:
+        raise NotImplementedError(
+            "qwen4_bit_exact with per-request LoRA needs one adapter per routed expert, got factors of shapes "
+            f"{tuple(a.shape)} and {tuple(b.shape)}"
+        )
+    b_parts = split(b) if split is not None else (b,)
+    return ops.LoRAFactors((a,) * len(b_parts), tuple(b_parts), adapter.alpha / adapter.dim)
+
+
 def moe_lora(mlp) -> dict:
-    """Per-request adapters of the shared expert on vLLM's packed ``[gate; up]`` projection and on ``down``."""
-    shared = mlp.shared_experts
-    return _present(
+    """Per-request adapters of the MoE block on vLLM's packed ``[gate; up]`` projections and on ``down``."""
+    shared, experts = mlp.shared_experts, mlp.experts
+    lora = dict(
         shared_gate_up=_factors(shared.linear_fc1, lambda w, dim: w.chunk(2, dim=0)),
         shared_down=_factors(shared.linear_fc2),
     )
+    if hasattr(experts, "local_experts"):
+        if any(_unwrap(m)[1] is not None for e in experts.local_experts for m in (e.linear_fc1, e.linear_fc2)):
+            raise NotImplementedError("Per-request LoRA on the routed experts needs the grouped TE expert layers")
+    else:
+        lora.update(
+            expert_gate_up=_expert_factors(experts.linear_fc1, lambda b: b.chunk(2, dim=1)),
+            expert_down=_expert_factors(experts.linear_fc2),
+        )
+    return _present(**lora)
 
 
 _LORA_KERNELS: dict = {}
@@ -514,7 +543,8 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
     residual, mlp_in, injection = ops.hc_combine_and_mix_op(
         residual, attn_out, injection, *hc_weights(layer.mlp_hyper_connection), hc_count=n, eps=eps
     )
-    frozen = frozen_experts(layer.mlp, config)
+    frozen = frozen_experts(layer.mlp, config, merge)
+    expert_slots = 0 if merge else expert_lora_slots(config)
     engine_ep = getattr(config, "qwen4_bit_exact_engine_ep_size", 1)
     merge_shared = _engine_merges_shared(config)
     moe_out = ops.moe_op(
@@ -533,6 +563,7 @@ def layer_forward(layer, hidden_states: Tensor, packed_seq_params) -> Tensor:
         ),
         **(dict(engine_ep_size=engine_ep) if engine_ep > 1 else {}),
         **(dict(merge_shared=True) if merge_shared else {}),
+        **(dict(max_expert_lora_rank=expert_slots) if expert_slots else {}),
         top_k=config.moe_router_topk,
         **adapters(lambda: moe_lora(layer.mlp)),
         **native,

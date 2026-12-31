@@ -90,10 +90,13 @@ class Qwen4BitExactModelProvider(Qwen4ExpModelProvider):
     # The GDN and MoE gradient references run on Invariant-kernel's SM100 kernels (kernels/native_backward.py).
     qwen4_bit_exact_native_backward: bool = False
     qwen4_bit_exact_max_lora_rank: int = 0
+    # Rank of the engines' LoRA slots on the routed experts, 0 if they have none. Slots move all requests to another
+    # MoE kernel (see ``moe_op``). Set by the config check.
+    qwen4_bit_exact_max_expert_lora_rank: int = 0
     # Rows of the RoPE table of the bit-exact forward: the longest sequence it can run.
     qwen4_bit_exact_max_positions: int = 262144
     # Keep the routed expert weights of every layer in the MoE kernel's layout between calls, while they are
-    # frozen and have no adapter (LoRA that leaves out the routed experts). It saves the conversion in every
+    # frozen and have no merged adapter (per-request LoRA, or LoRA that leaves out the routed experts). It saves the conversion in every
     # forward and costs a second copy of those weights on the trainer GPU (about 64 GB for Qwen4-35B-A3B).
     qwen4_bit_exact_cache_expert_layout: bool = False
 

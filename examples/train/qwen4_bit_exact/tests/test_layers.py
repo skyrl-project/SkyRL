@@ -128,7 +128,7 @@ class _ReferenceOps:
         return ops.gdn_reference(x, *weights_and_cu, lora=lora, **geometry)
 
     @staticmethod
-    def moe_op(x, *weights, top_k, lora=None, lora_kernel=None, max_lora_rank=0):
+    def moe_op(x, *weights, top_k, lora=None, lora_kernel=None, max_lora_rank=0, max_expert_lora_rank=0):
         return ops.moe_reference(x, *weights, top_k=top_k, lora=lora)
 
     LoRAFactors = ops.LoRAFactors
@@ -593,7 +593,8 @@ def _float_adapters(wrapper):
 
 
 def test_per_request_lora_computes_the_same_function_as_merged_lora(monkeypatch):
-    """Two wired layers with adapters on the GDN projections and the shared expert, references for the kernels."""
+    """Two wired layers with adapters on the GDN projections, the shared expert and every routed expert, references for
+    the kernels."""
     monkeypatch.setattr(bit_exact, "ops", _ReferenceOps)
     monkeypatch.setattr(
         bit_exact,
@@ -617,6 +618,10 @@ def test_per_request_lora_computes_the_same_function_as_merged_lora(monkeypatch)
         gdn.out_proj = _float_adapters(_wrap(gdn.out_proj.weight, seed=10 * i + 2))
         shared.linear_fc1 = _float_adapters(_wrap(shared.linear_fc1.weight, seed=10 * i + 3))
         shared.linear_fc2 = _float_adapters(_wrap(shared.linear_fc2.weight, seed=10 * i + 4))
+        experts = layer.mlp.experts
+        experts.linear_fc1 = _float_adapters(_wrap(experts.linear_fc1, seed=10 * i + 5, experts=E))
+        experts.linear_fc2 = _float_adapters(_wrap(experts.linear_fc2, seed=10 * i + 6, experts=E))
+    cfg.qwen4_bit_exact_max_expert_lora_rank = RANK
 
     def run(merge):
         cfg.qwen4_bit_exact_merge_lora = merge
@@ -641,9 +646,12 @@ def test_per_request_lora_computes_the_same_function_as_merged_lora(monkeypatch)
     run(False).sum().backward()
     adapter = layers[0].self_attention.in_proj.adapter
     assert adapter.linear_in.weight.grad.abs().sum() > 0 and adapter.linear_out.weight.grad.abs().sum() > 0
+    for linear in (layers[0].mlp.experts.linear_fc1, layers[0].mlp.experts.linear_fc2):
+        assert linear.adapter.linear_in.weight.grad.abs().sum() > 0
+        assert linear.adapter.linear_out.weight.grad.abs().sum() > 0
 
 
-def test_per_request_lora_factors_follow_vllm_slices_and_reject_routed_experts():
+def test_per_request_lora_factors_follow_vllm_slices():
     c = _hf_config()
     cfg = _megatron_config(c)
     ref = hf.Qwen4ExpTextGatedDeltaNet(c, layer_idx=0)
@@ -663,11 +671,26 @@ def test_per_request_lora_factors_follow_vllm_slices_and_reject_routed_experts()
     assert torch.equal(qkv, ref.in_proj_qkv.weight)
 
     moe = hf.Qwen4ExpTextSparseMoeBlock(c)
+    _randomize(moe)
     mlp = _megatron_moe(moe)
-    mlp.experts.linear_fc1 = _wrap(mlp.experts.linear_fc1, seed=2)
+    fc1 = mlp.experts.linear_fc1 = _wrap(mlp.experts.linear_fc1, seed=2, experts=E)
     bit_exact.moe_weights(mlp, cfg, merge=True)
-    with pytest.raises(NotImplementedError, match="routed experts"):
+    with pytest.raises(ValueError, match="no LoRA slots"):
         bit_exact.moe_weights(mlp, cfg, merge=False)
+    cfg.qwen4_bit_exact_max_expert_lora_rank = RANK
+    _, gate_up, *_ = bit_exact.moe_weights(mlp, cfg, merge=False)
+    assert torch.equal(gate_up, moe.experts.gate_up_proj)
+    experts = bit_exact.moe_lora(mlp)
+    assert set(experts) == {"expert_gate_up"}
+    b = fc1.adapter.linear_out.weight
+    half = b.shape[1] // 2
+    assert torch.equal(experts["expert_gate_up"].b[0], b[:, :half])
+    assert torch.equal(experts["expert_gate_up"].b[1], b[:, half:])
+
+    # One adapter for all experts has no per-expert slots in the engine.
+    mlp.experts.linear_fc1 = _wrap(fc1.to_wrap, seed=2)
+    with pytest.raises(NotImplementedError, match="one adapter per routed expert"):
+        bit_exact.moe_lora(mlp)
 
 
 def test_frozen_experts_keeps_the_layout_until_a_weight_changes():

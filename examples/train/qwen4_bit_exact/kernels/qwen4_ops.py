@@ -26,6 +26,7 @@ from examples.train.qwen4_bit_exact.kernels import expert_parallel
 from examples.train.qwen4_bit_exact.kernels import native_backward as native
 from examples.train.qwen4_bit_exact.kernels.linear import (
     LoRAKernel,
+    stack_expert_lora_factors,
     stack_lora_factors,
 )
 from examples.train.qwen4_bit_exact.kernels.vjp import (
@@ -1291,22 +1292,45 @@ def qsa_op(
 # ------------------------------------------------------------------------------------------------
 
 
-def _expert_mlp(rows: Tensor, counts: Tensor, w_gate_up: Tensor, w_down: Tensor, *, grouped: bool) -> Tensor:
+def _expert_mlp(
+    rows: Tensor,
+    counts: Tensor,
+    w_gate_up: Tensor,
+    w_down: Tensor,
+    *,
+    grouped: bool,
+    lora_gate_up: Optional[LoRAFactors] = None,
+    lora_down: Optional[LoRAFactors] = None,
+) -> Tensor:
     """``down_e(silu(gate_e(r)) * up_e(r))`` for rows sorted by expert; expert ``e`` owns the next ``counts[e]`` rows.
 
     ``grouped`` runs each projection of all experts as one grouped GEMM. The other path runs one GEMM pair per
-    expert. Both give the same values.
+    expert. Both give the same values. ``lora_gate_up`` (slices gate, up) and ``lora_down`` hold one adapter per
+    expert: ``[E, rank, in]`` and ``[E, out, rank]`` factors.
     """
-    if grouped:
-        ends = counts.cumsum(0).to(torch.int32)
-        gate, up = torch._grouped_mm(rows, w_gate_up.transpose(1, 2), offs=ends).chunk(2, dim=-1)
-        return torch._grouped_mm(F.silu(gate) * up, w_down.transpose(1, 2), offs=ends)
-    outs = []
-    for expert, part in enumerate(rows.split(counts.tolist())):
-        if part.shape[0]:
-            gate, up = F.linear(part, w_gate_up[expert]).chunk(2, dim=-1)
-            outs.append(F.linear(F.silu(gate) * up, w_down[expert]))
-    return torch.cat(outs)
+    ends = counts.cumsum(0).to(torch.int32) if grouped else None
+    sizes = None if grouped else counts.tolist()
+
+    def linear(x: Tensor, weight: Tensor) -> Tensor:
+        """``x W_e^T`` with ``weight``: ``[E, out, in]``."""
+        if grouped:
+            return torch._grouped_mm(x, weight.transpose(1, 2), offs=ends)
+        return torch.cat([F.linear(part, weight[e]) for e, part in enumerate(x.split(sizes)) if part.shape[0]])
+
+    def with_lora(x: Tensor, weight: Tensor, factors: Optional[LoRAFactors]) -> Tensor:
+        out = linear(x, weight)
+        if factors is None:
+            return out
+        deltas = []
+        for a, b in zip(factors.a, factors.b, strict=True):
+            # The CUDA grouped GEMM needs 16-byte rows: pad the rank to a multiple of 8 BF16 values.
+            pad = -a.shape[1] % 8 if grouped else 0
+            a, b = F.pad(a.to(x.dtype), (0, 0, 0, pad)), F.pad(b.to(x.dtype), (0, pad))
+            deltas.append(linear(linear(x, a), b))
+        return (out.float() + factors.scaling * torch.cat(deltas, dim=-1).float()).to(out.dtype)
+
+    gate, up = with_lora(rows, w_gate_up, lora_gate_up).chunk(2, dim=-1)
+    return with_lora(F.silu(gate) * up, w_down, lora_down)
 
 
 def moe_reference(
@@ -1330,7 +1354,8 @@ def moe_reference(
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
-    ``lora`` keys, on the shared expert only: ``shared_gate_up`` (slices gate, up) and ``shared_down``.
+    ``lora`` keys: ``shared_gate_up`` (slices gate, up) and ``shared_down`` on the shared expert, ``expert_gate_up``
+    (slices gate, up) and ``expert_down`` with one adapter per routed expert (see ``_expert_mlp``).
 
     The routing weights are the softmax over the ``top_k`` router logits. ``w_gate_up``: ``[E, 2 * I, C]`` with
     the gate rows first; ``w_down``: ``[E, C, I]``.
@@ -1341,7 +1366,8 @@ def moe_reference(
     ``ep_group``: with more than one rank, ``w_gate_up`` and ``w_down`` hold this rank's experts only, and
     ``ep_counts`` holds the token count of every rank. ``experts`` then covers the tokens of all ranks.
 
-    ``native_routed``: compute the routed experts with Invariant-kernel's MoE (``native_backward.routed_moe``).
+    ``native_routed``: compute the routed experts with Invariant-kernel's MoE (``native_backward.routed_moe``). It
+    has no LoRA path, so adapters on the routed experts turn it off.
 
     ``routed_value``: False when the caller differentiates the output and does not read its value. Under expert
     parallel, ``routed`` is then zeros with the correct gradient, and the forward reduce-scatter sends nothing.
@@ -1358,7 +1384,9 @@ def moe_reference(
     )
     shared = lora_linear_reference(shared_act, w_shared_down, lora.get("shared_down"))
     shared_gate = F.linear(x.float(), w_shared_expert_gate.float()).to(x.dtype)
-    if native_routed:
+    expert_lora = dict(lora_gate_up=lora.get("expert_gate_up"), lora_down=lora.get("expert_down"))
+    has_expert_lora = any(f is not None for f in expert_lora.values())
+    if native_routed and not has_expert_lora:
         is_ep = expert_parallel.group_size(ep_group) > 1
         if experts is not None and is_ep:
             experts = native.local_rows(experts, ep_counts, ep_group)
@@ -1373,6 +1401,8 @@ def moe_reference(
         routed = native.routed_moe(x, w_gate_up, w_down, weights, experts, ep_group if is_ep else None)
         return routed.to(x.dtype), shared, shared_gate
     if expert_parallel.group_size(ep_group) > 1:
+        if has_expert_lora:
+            raise NotImplementedError("LoRA on the routed experts does not support expert parallel")
         routed = _routed_reference_ep(
             x,
             w_router,
@@ -1402,7 +1432,8 @@ def moe_reference(
     # ``order`` is a permutation of the pairs, so the backward of this gather adds nothing at one index twice.
     # A gather of token rows by token index would: its backward sums the pairs of a token in a varying order.
     rows = x[:, None, :].expand(t, top_k, hidden).reshape(t * top_k, hidden).index_select(0, order)
-    routed_out = _expert_mlp(rows, counts, w_gate_up, w_down, grouped=x.is_cuda and hasattr(torch, "_grouped_mm"))
+    grouped = x.is_cuda and hasattr(torch, "_grouped_mm")
+    routed_out = _expert_mlp(rows, counts, w_gate_up, w_down, grouped=grouped, **expert_lora)
     pairs = routed_out.index_select(0, torch.argsort(order)).float().view(t, top_k, hidden)
     routed = (pairs * weights[:, :, None]).sum(dim=1)
     return routed.to(x.dtype), shared, shared_gate
@@ -1555,6 +1586,7 @@ def moe_op(
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     lora_kernel: Optional[LoRAKernel] = None,
     max_lora_rank: int = 0,
+    max_expert_lora_rank: int = 0,
     frozen_experts: Optional[FrozenExperts] = None,
     ep_group=None,
     ep_counts: Optional[List[int]] = None,
@@ -1564,8 +1596,13 @@ def moe_op(
 ):
     """MoE block on vLLM's BF16 TRT-LLM expert kernel with the fixed-order finalize.
 
-    ``lora`` holds per-request adapters on the shared expert: ``shared_gate_up`` (slices gate, up) and
-    ``shared_down``. vLLM has no LoRA path for the routed experts on this kernel.
+    ``lora`` holds per-request adapters: ``shared_gate_up`` (slices gate, up) and ``shared_down`` on the shared
+    expert, ``expert_gate_up`` (slices gate, up) and ``expert_down`` on the routed experts, with one adapter per expert.
+
+    ``max_expert_lora_rank``: the rank of the engine's LoRA slots on the routed experts, 0 if it has none. An engine
+    with such slots runs all requests, with or without an adapter, on another routed kernel
+    (``VLLMLoRAKernel.routed_experts``), and its bits differ. Not supported with expert parallel > 1, in the trainer
+    or in the engine.
 
     ``frozen_experts`` replaces ``w_gate_up`` and ``w_down`` (pass None for both) when the expert weights get no
     gradient: the kernel takes the converted weights as given, and the reference asks for the plain ones.
@@ -1614,6 +1651,14 @@ def moe_op(
         ep_counts = expert_parallel.token_counts(x.shape[0], ep_group, x.device)
     activation = activation_to_flashinfer_int(MoEActivation.SILU)
     plan = _LoRAPlan(lora, lora_kernel, max_lora_rank)
+    has_expert_lora = any(name in plan.names for name in ("expert_gate_up", "expert_down"))
+    if has_expert_lora and not max_expert_lora_rank:
+        raise ValueError("LoRA on the routed experts needs max_expert_lora_rank, the engine's expert slot rank")
+    if max_expert_lora_rank:
+        if lora_kernel is None:
+            raise ValueError("max_expert_lora_rank needs a lora_kernel (VLLMLoRAKernel)")
+        if ep_size > 1 or engine_ep_size > 1:
+            raise NotImplementedError("LoRA slots on the routed experts do not support expert parallel")
     # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
     # differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own way.
     selected_experts = []
@@ -1628,6 +1673,27 @@ def moe_op(
         torch.ops._C.silu_and_mul(shared_act, gate_up)
         shared = plan.linear(shared_act, wsd, adapters.get("shared_down"))
         shared_gate = _vllm_linear(inp, wseg)
+        if max_expert_lora_rank:
+            stacked = ()
+            if has_expert_lora:
+                a, b = [], []
+                # A projection without an adapter gets zero factors, as an engine slot does.
+                for key, outs in (("expert_gate_up", 2), ("expert_down", 1)):
+                    factors = adapters.get(key)
+                    if factors is None:
+                        cols, rows = (inp.shape[-1], intermediate_size)[:: 1 if outs == 2 else -1]
+                        zeros = inp.new_zeros((num_experts, 1, cols)), inp.new_zeros((num_experts, rows, 1))
+                        factors = LoRAFactors((zeros[0],) * outs, (zeros[1],) * outs, 1.0)
+                    fa, fb = stack_expert_lora_factors(
+                        factors.a, factors.b, factors.scaling, max_expert_lora_rank, inp.dtype
+                    )
+                    a.extend(fa)
+                    b.extend(fb)
+                stacked = (tuple(a), tuple(b))
+            block_layout = frozen_experts.block_layout if frozen_experts else moe_block_layout(*rest[:2])
+            routed, selected = lora_kernel.routed_experts(inp, _vllm_linear(inp, wr), block_layout, top_k, *stacked)
+            selected_experts[:] = [selected]
+            return _engine_block_output(routed, shared, shared_gate, merge_shared)
         tokens = expert_parallel.all_gather_v(inp, ep_counts, ep_group) if ep_size > 1 else inp
         selected = torch.full((tokens.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
         selected_experts[:] = [selected]

@@ -101,11 +101,15 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
     if lora_cfg.rank > 0:
         mc.transformer_config_kwargs["qwen4_bit_exact_merge_lora"] = bool(mc.lora_config.merge_lora)
         mc.transformer_config_kwargs["qwen4_bit_exact_max_lora_rank"] = int(lora_cfg.max_lora_rank or lora_cfg.rank)
-        if not mc.lora_config.merge_lora and "experts" in (engine_kwargs.get("lora_target_modules") or []):
-            raise ValueError(
-                f"{name} does not support 'experts' in engine_init_kwargs.lora_target_modules: with it, the engines run "
-                "all requests on another MoE kernel, which the trainer does not reproduce yet"
-            )
+        if not mc.lora_config.merge_lora:
+            expert_rank = _engine_expert_lora_rank(cfg, engine_kwargs)
+            if expert_rank and (engine.expert_parallel_size > 1 or mc.expert_model_parallel_size > 1):
+                raise ValueError(
+                    f"{name} does not support LoRA slots on the routed experts with expert parallel > 1. Leave "
+                    "'experts' out of engine_init_kwargs.lora_target_modules, or set expert_parallel_size=1 and "
+                    "expert_model_parallel_size=1"
+                )
+            mc.transformer_config_kwargs["qwen4_bit_exact_max_expert_lora_rank"] = expert_rank
     # SkyRL sends min_tokens=1 by default. vLLM then masks the stop tokens for the first generated token, and the
     # logprob it reports for that token is over the masked distribution, which the trainer does not reproduce.
     min_tokens = (cfg.generator.sampling_params.additional_kwargs or {}).get("min_tokens")
@@ -121,6 +125,27 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
             "request slot (about 96 MiB each on Qwen4-35B-A3B), and the engine can run out of GPU memory at "
             "startup. Set max_num_seqs to the number of concurrent requests per engine."
         )
+
+
+def _engine_expert_lora_rank(cfg: SkyRLTrainConfig, engine_kwargs: dict) -> int:
+    """The rank of the engines' LoRA slots on the routed experts, 0 if the engines have none.
+
+    vLLM gives the experts slots when ``lora_target_modules`` has ``experts`` or is not set.
+    """
+    targets = engine_kwargs.get("lora_target_modules")
+    if targets is not None and "experts" not in targets:
+        return 0
+    from skyrl.backends.skyrl_train.inference_servers.utils import (
+        _resolve_max_expert_lora_rank,
+    )
+
+    lora_cfg = cfg.trainer.policy.model.lora
+    return int(
+        engine_kwargs.get("max_expert_lora_rank")
+        or _resolve_max_expert_lora_rank(cfg)
+        or lora_cfg.max_lora_rank
+        or lora_cfg.rank
+    )
 
 
 def vllm_plugins_without_invariant_kernel() -> Optional[str]:
