@@ -126,7 +126,7 @@ skyrl-train = [
 
 fsdp = [
     "skyrl[skyrl-train]",
-    "vllm==0.35.0; sys_platform == 'linux'",
+    "vllm==0.36.0; sys_platform == 'linux'",
     "vllm-router; sys_platform == 'linux'",
     # The `nixl` shim provides that namespace and dispatches on `torch.version.cuda`,
     # so with a cu13 torch it loads `nixl_cu13`. `nixl-cu13` ships the `nixl_cu13`
@@ -185,7 +185,7 @@ megatron = [
     # (imported lazily as `flash_mla.flash_mla_sparse_fwd`). Not on PyPI: our own build of the
     # `nv_dev` branch (x86_64 and aarch64), see [tool.uv.sources].
     "flash-mla==1.0.0+cu.13.0.torch.2.14.b7643bd; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "vllm==0.35.0; sys_platform == 'linux'",
+    "vllm==0.36.0; sys_platform == 'linux'",
     "vllm-router; sys_platform == 'linux'",
     # The `nixl` shim provides that namespace and dispatches on `torch.version.cuda`,
     # so with a cu13 torch it loads `nixl_cu13`. `nixl-cu13` ships the `nixl_cu13`
@@ -315,12 +315,6 @@ version = {attr = "skyrl.__version__"}
 skyrl_r3_pp_relay = "skyrl.backends.skyrl_train.patches.vllm.patch_routed_experts_pp_relay:vllm_general_plugin"
 # Serves DeepSeek-V4.1 with vLLM's text-only (LoRA-capable) class; SKYRL_DEEPSEEK_V41_TEXT_ONLY=0 opts out.
 skyrl_deepseek_v41 = "skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v41:vllm_general_plugin"
-# Declares Kimi K2.5-family checkpoints LoRA-capable before vLLM 0.33's config-time LoRA support check.
-skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vllm_general_plugin"
-# Serves Beam with vLLM's BeamForCausalLM plus SupportsLoRA (vLLM 0.33's class has no LoRA support).
-skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
-# Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes; vLLM only registers the Qwen4Exp architecture names.
-skyrl_qwen4_moe = "skyrl.backends.skyrl_train.patches.vllm.patch_qwen4_moe:vllm_general_plugin"
 # Links FlashInfer's JIT headers to a stable copy, not the per-process venv (TEMPORARY; see the module docstring).
 skyrl_flashinfer_stable_headers = "skyrl.backends.skyrl_train.patches.flashinfer.stable_export_headers:vllm_general_plugin"
 
@@ -356,7 +350,7 @@ no-build-isolation-package = [
 # unpinned dependencies.
 override-dependencies = [
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
-    # vLLM caps transformers <5.26.0. 5.26.0 is the first release with Qwen4 (qwen4_moe).
+    # 5.26.0 is the first release with Qwen4 (qwen4_moe).
     "transformers>=5.6.1,<=5.26.0; sys_platform == 'linux'",
     "megatron-core>=0.16.0; sys_platform == 'linux'",
     "ml_dtypes>=0.5.0; sys_platform == 'linux'",

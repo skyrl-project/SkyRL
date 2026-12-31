@@ -472,6 +472,18 @@ def test_serialized_fp8_weight_sync_rejects_adapter_only_megatron_lora():
         validate_inference_engine_cfg(cfg)
 
 
+@pytest.mark.parametrize("strategy, merge_lora", [("fsdp", True), ("megatron", False)])
+def test_sharded_rdt_rejects_adapter_only_lora(strategy, merge_lora):
+    cfg = _make_validated_test_config()
+    cfg.trainer.strategy = strategy
+    cfg.generator.inference_engine.weight_sync_backend = "sharded_rdt"
+    cfg.trainer.policy.model.lora.rank = 8
+    cfg.trainer.policy.megatron_config.lora_config.merge_lora = merge_lora
+
+    with pytest.raises(ValueError, match="does not support adapter-only LoRA sync"):
+        validate_inference_engine_cfg(cfg)
+
+
 def test_megatron_fp8_compute_defaults_to_fp32_scales_without_serialized_sync(monkeypatch):
     monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
     monkeypatch.setattr(train_utils, "has_visible_cuda_device", lambda: True)

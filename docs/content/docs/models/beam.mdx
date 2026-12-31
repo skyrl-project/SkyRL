@@ -80,8 +80,7 @@ The LoRA scripts also turn on:
 
 - **Expert-rank LoRA slots:** with `normalize_moe_lora=true`, expert adapters have rank `rank / top_k` (8 for rank 64). The scripts pass
   `additional_config.max_expert_lora_rank` so vLLM sizes its MoE LoRA slots to match, which speeds up decoding and frees KV cache memory.
-- **Unmerged adapter serving:** vLLM 0.33's Beam model has no LoRA support, so SkyRL registers a LoRA-capable subclass under the same
-  architecture (`patches/vllm/patch_beam_lora.py`). The adapter is synced in memory.
+- **Unmerged adapter serving:** vLLM serves the base model and the adapter separately. The adapter is synced in memory.
 - **LoRA sequence-parallel input regathering** (`lora_config.sequence_parallel_input_regather=true`): each rank keeps only its shard of the LayerNorm output for the LoRA backward.
 - **Fused LM-head logprobs** with logit softcapping (`trainer.fused_lm_head_logprob=true`).
 

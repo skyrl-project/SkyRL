@@ -9,7 +9,7 @@ set -x
 #
 # LoRA / trainer optimizations enabled in this recipe:
 #   1. vLLM MoE expert LoRA slots at the expert rank (additional_config.max_expert_lora_rank; SkyRL patch).
-#   2. vLLM serves the adapter unmerged through patches/vllm/patch_beam_lora.py (in-memory sync, sync_mode=memory).
+#   2. vLLM serves the adapter unmerged (in-memory sync, sync_mode=memory).
 #   3. LoRA SP input regather (no gathered LN output kept for backward): lora_config.sequence_parallel_input_regather.
 #   4. Fused LM head logprobs with logit softcapping: trainer.fused_lm_head_logprob.
 

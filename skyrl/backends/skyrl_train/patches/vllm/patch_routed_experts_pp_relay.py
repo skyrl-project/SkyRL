@@ -8,8 +8,9 @@ routes of layers ``[0, end_layer)`` from each stage to the next inside the PP
 capture buffer before its forward pass, so the last stage holds every layer and the unchanged
 AuxOutput path returns them.
 
-It targets vLLM builds with the AuxOutput connector (vLLM >= 0.31; Model Runner V2 only, which
-AuxOutput requires). It is a no-op when the installed vLLM already relays routes natively.
+It targets vLLM >= 0.36 (Model Runner V2 only, which AuxOutput requires) and inline route delivery: the
+config patch rejects ``AuxOutputConfig.compact_layers`` and ``object_key_prefix`` with PP > 1. It is a
+no-op when the installed vLLM already relays routes natively.
 
 Install points:
   * :func:`apply_pp_relay_config_patch` in the process that builds the ``VllmConfig`` (the server
@@ -21,8 +22,8 @@ The relay sends over the NCCL PP transport. vLLM also has a copy-engine PP trans
 by default when every PP rank's GPUs are directly connected (``VLLM_PP_TRANSPORT=auto``, e.g. on
 NVLink nodes). That transport receives into the stage's declared intermediate tensors and rejects
 the undeclared ``"routed_experts"`` key, so the relay sets ``VLLM_PP_TRANSPORT=nccl`` in every vLLM
-process when it is active (:func:`_use_nccl_pp_transport`). The NCCL path checks the received keys
-too, after its postprocessing; :func:`_install_receive` takes the routes out before that check.
+process when it is active (:func:`_use_nccl_pp_transport`). The NCCL transport checks the keys it sends
+against the next stage's declaration; :func:`_patch_nccl_transport` declares the routes for that check.
 
 Remove once the pinned vLLM includes the upstream relay.
 """
@@ -66,19 +67,25 @@ def _use_nccl_pp_transport() -> None:
 
 def _relay_status() -> str:
     """``"native"`` if vLLM relays routes itself, ``"patchable"`` if this module can add the relay,
-    ``"unsupported"`` otherwise (no AuxOutput connector, e.g. vLLM 0.30.x, or vLLM missing)."""
+    ``"unsupported"`` otherwise (vLLM older than 0.36, or vLLM missing)."""
     try:
         from vllm.config.vllm import VllmConfig
         from vllm.distributed.aux_output_connector.worker import (
             AuxOutputWorkerConnector,
+            InlineAuxOutputWorkerConnector,
         )
+        from vllm.distributed.pp_transport import NcclTransport
         from vllm.model_executor.layers.fused_moe import routed_experts_capturer
     except ImportError:
         return "unsupported"
     if hasattr(AuxOutputWorkerConnector, "relay_pp_routes"):
         return "native"
-    if not hasattr(VllmConfig, "_verify_aux_output_compatibility") or not hasattr(
-        routed_experts_capturer, "RoutedExpertsCapturer"
+    if (
+        not hasattr(VllmConfig, "_verify_aux_output_compatibility")
+        or not hasattr(routed_experts_capturer, "RoutedExpertsCapturer")
+        # The class itself must define what _patch_connector and _patch_nccl_transport replace.
+        or "initialize_output_storage" not in vars(InlineAuxOutputWorkerConnector)
+        or "send" not in vars(NcclTransport)
     ):
         return "unsupported"
     return "patchable"
@@ -109,6 +116,13 @@ def apply_pp_relay_config_patch() -> bool:
         pp_size = parallel_config.pipeline_parallel_size
         if pp_size == 1:
             return original(self)
+        aux_config = self.aux_output_config
+        if aux_config.enabled and (aux_config.compact_layers or aux_config.object_key_prefix is not None):
+            # The relay addresses capture rows by layer id and returns them inline.
+            raise ValueError(
+                "Routed experts with pipeline parallelism (PP > 1) support neither "
+                "aux_output_config.compact_layers nor aux_output_config.object_key_prefix."
+            )
         parallel_config.pipeline_parallel_size = 1
         try:
             return original(self)
@@ -218,6 +232,7 @@ def _patch_capturer() -> None:
                 f"No MoE router in pipeline stage layers [{capturer.start_layer}, {capturer.end_layer}); "
                 "relaying only"
             )
+            return []
 
     # The connector module imports the symbol by name.
     rec.bind_routed_experts_capturer = bind_routed_experts_capturer
@@ -225,38 +240,48 @@ def _patch_capturer() -> None:
 
 
 def _patch_connector() -> None:
-    """Only TP rank 0 of the last PP stage owns the AuxOutput data plane (store, host buffer).
-    Earlier stages never produce output, so they keep neither: older vLLM creates the store
-    in ``__init__``, where it is dropped; newer vLLM creates it in ``initialize_output_storage``,
-    which earlier stages skip."""
+    """Only the last PP stage owns the AuxOutput data plane (store, host buffer). Earlier stages never
+    produce output. One that kept a buffer would run ``begin_step``'s per-request bookkeeping without ever
+    emitting ("auxiliary output Scheduler emit cursor moved ahead")."""
     import vllm.distributed.parallel_state as parallel_state
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+    from vllm.distributed.aux_output_connector.worker import (
+        InlineAuxOutputWorkerConnector,
+    )
 
-    original_init = AuxOutputWorkerConnector.__init__
+    original = InlineAuxOutputWorkerConnector.initialize_output_storage
 
-    @functools.wraps(original_init)
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        if not parallel_state.get_pp_group().is_last_rank and self._store is not None:
-            self.close()
-            self._buffer = None
+    @functools.wraps(original)
+    def initialize_output_storage(self, *args, **kwargs):
+        if not parallel_state.get_pp_group().is_last_rank:
+            return None
+        return original(self, *args, **kwargs)
 
-    AuxOutputWorkerConnector.__init__ = __init__
+    InlineAuxOutputWorkerConnector.initialize_output_storage = initialize_output_storage
 
-    # Newer vLLM creates the store and the host buffer later, in ``initialize_output_storage``, so
-    # ``__init__`` leaves both None and the wrapper above has nothing to drop. An earlier stage
-    # that kept them would run ``begin_step``'s per-request bookkeeping without ever emitting
-    # ("auxiliary output Scheduler emit cursor moved ahead").
-    original_init_storage = getattr(AuxOutputWorkerConnector, "initialize_output_storage", None)
-    if original_init_storage is not None:
 
-        @functools.wraps(original_init_storage)
-        def initialize_output_storage(self, *args, **kwargs):
-            if not parallel_state.get_pp_group().is_last_rank:
-                return None
-            return original_init_storage(self, *args, **kwargs)
+def _patch_nccl_transport() -> None:
+    """Let ``NcclTransport.send`` carry the routes, which the next stage's model does not declare.
 
-        AuxOutputWorkerConnector.initialize_output_storage = initialize_output_storage
+    ``send`` rejects any tensor that is not in ``send_specs``. The routes are declared only for the call
+    that sends them, so every other tensor is still checked."""
+    from vllm.distributed.pp_transport import IntermediateTensorSpec, NcclTransport
+
+    original = NcclTransport.send
+
+    @functools.wraps(original)
+    def send(self, tensors, pp_group):
+        routes = tensors.get(PP_ROUTED_EXPERTS_KEY)
+        if routes is None:
+            return original(self, tensors, pp_group)
+        declared = self.send_specs
+        spec = IntermediateTensorSpec(routes.dtype, tuple(routes.shape[1:]), sequence_parallel=False)
+        self.send_specs = declared | {PP_ROUTED_EXPERTS_KEY: spec}
+        try:
+            return original(self, tensors, pp_group)
+        finally:
+            self.send_specs = declared
+
+    NcclTransport.send = send
 
 
 def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) -> None:
@@ -265,8 +290,7 @@ def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) 
 
     For an ``AsyncIntermediateTensors`` whose receive is still in flight, the load is appended to
     its ``_comm_postprocess``: it runs at the first ``.tensors`` access in the model runner (after
-    the receive handles are waited and the TP all-gather is done, and before vLLM's check of
-    the received keys), before the forward pass. The
+    the receive handles are waited and the TP all-gather is done), before the forward pass. The
     dict is read with ``object.__getattribute__`` because ``.tensors`` would re-enter the wait.
     """
 
@@ -290,18 +314,7 @@ def _install_receive(intermediate_tensors: Any, capturer: Any, num_tokens: int) 
     if postprocess is None:
         postprocess = []
         object.__setattr__(intermediate_tensors, "_comm_postprocess", postprocess)
-    # vLLM ends the receive postprocessing with ``check_intermediate_tensors``, which rejects
-    # any key the receiving stage did not declare. Take the routes out before that check runs
-    # (and after the TP all-gather steps that precede it).
-    index = next(
-        (
-            i
-            for i, step in enumerate(postprocess)
-            if getattr(getattr(step, "func", None), "__name__", "") == "check_intermediate_tensors"
-        ),
-        len(postprocess),
-    )
-    postprocess.insert(index, lambda: load(get(intermediate_tensors, "tensors")))
+    postprocess.append(lambda: load(get(intermediate_tensors, "tensors")))
 
 
 def _patch_model_runner() -> None:
@@ -340,6 +353,7 @@ def apply_pp_relay_worker_patch() -> bool:
     _use_nccl_pp_transport()
     _patch_capturer()
     _patch_connector()
+    _patch_nccl_transport()
     _patch_model_runner()
     _WORKER_PATCHED = True
     logger.info("Installed the R3 pipeline-parallel relay patch")

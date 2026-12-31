@@ -989,6 +989,16 @@ def validate_inference_engine_cfg(cfg: SkyRLTrainConfig):
                 "lora.sync_mode='memory' requires generator.inference_engine.weight_sync_backend='nccl' "
                 f"(CUDA IPC when colocated), got {ie_cfg.weight_sync_backend!r}"
             )
+    syncs_adapters_only = lora_cfg.rank > 0 and (
+        cfg.trainer.strategy != "megatron" or not cfg.trainer.policy.megatron_config.lora_config.merge_lora
+    )
+    if ie_cfg.weight_sync_backend == "sharded_rdt" and syncs_adapters_only:
+        # The adapter goes through disk, so the backend would transfer nothing. vLLM >= 0.36 also refuses to
+        # start a LoRA engine with this backend.
+        raise ValueError(
+            "weight_sync_backend='sharded_rdt' transfers full weights and does not support adapter-only LoRA sync. "
+            "Use weight_sync_backend='nccl', or megatron_config.lora_config.merge_lora=true."
+        )
     if lora_cfg.max_lora_rank is not None and lora_cfg.max_lora_rank < lora_cfg.rank:
         raise ValueError(
             f"trainer.policy.model.lora.max_lora_rank={lora_cfg.max_lora_rank} must be >= lora.rank={lora_cfg.rank}"
