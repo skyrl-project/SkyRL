@@ -1,8 +1,8 @@
 # Engine kernels and GPU results
 
-The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0rc0` of https://github.com/xinyuangui2/vllm. This
+The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0` of https://github.com/xinyuangui2/vllm. This
 folder's `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
-vLLM `v0.36.0rc0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
+vLLM `v0.36.0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
 does not depend on the batch, on prefill vs decode, or on chunking.
 
 An engine may spread over GPUs with data and expert parallel (`data_parallel_size`, `expert_parallel_size`), not
@@ -13,7 +13,7 @@ engine's bits then depend on its expert parallel size, and the trainer reproduce
 
 Bit-exactness needs the NVFP4 KV cache and the FP8 indexer cache (`--kv-cache-dtype nvfp4
 --attention-config.indexer_kv_dtype fp8`). With a BF16 KV cache, `qwen4_exp/nvidia/qsa.py` attends with a Triton kernel
-for decode and FlashInfer for prefill, and the two differ. Stock v0.36.0rc0 refuses `VLLM_BATCH_INVARIANT=1` for Qwen4
+for decode and FlashInfer for prefill, and the two differ. Stock v0.36.0 refuses `VLLM_BATCH_INVARIANT=1` for Qwen4
 (`RuntimeError: VLLM batch_invariant mode is not supported for PLE_SHORT_CONV_ATTN`).
 
 ## Current kernels: GPU results (B200, 2026-12-22, full Qwen4-35B-A3B)
@@ -119,11 +119,11 @@ not mirror it.
 - https://github.com/vllm-project/zero-mismatch-rl, branch `vllm/qwen4-35b-a3b`, commit `5a5dbb975d`
   (Apache-2.0). Commit `6ec3346961` of that branch reports `0 / 682,536` rollout/trainer logprob bit mismatches on 8x GB200.
 - The branch's base is not a public vLLM revision, so the changes are ported to the pinned
-  `v0.36.0rc0` (`86057816a9`).
+  `v0.36.0` (`770a0d5eab`).
 - Changes on top of the port:
   - The GDN chunk buffer pool has one buffer per request slot (`max_num_seqs`); see "Concurrency".
   - Speculative decode rows and ordinary decode rows have separate decode plan buffers. This is a precaution:
-    v0.36.0rc0 never puts both kinds in one step.
+    v0.36.0 never puts both kinds in one step.
   - The FlashInfer CP prefill route of the GDN stays off in batch-invariant mode: whether it runs depends on
     the other sequences of the step.
   - The GDN state page keeps two tensors. The source adds optional chunk-tail tensors through `mamba_utils`
@@ -201,9 +201,9 @@ concurrent requests that the engine must serve.
 
 | file | resolution |
 |---|---|
-| `qwen_gdn_linear_attn.py` (7 regions) | Keeps the v0.36.0rc0 structure and adds the chunk-form GDN paths. Speculative decoding under `VLLM_BATCH_INVARIANT=1` is allowed only with the SM100 chunk-form kernels; upstream rejects it everywhere. |
+| `qwen_gdn_linear_attn.py` (7 regions) | Keeps the v0.36.0 structure and adds the chunk-form GDN paths. Speculative decoding under `VLLM_BATCH_INVARIANT=1` is allowed only with the SM100 chunk-form kernels; upstream rejects it everywhere. |
 | `trtllm_bf16_moe.py` | Keeps both static methods. |
-| `qsa.py` | Keeps v0.36.0rc0: it has no CAKE small-batch decode branch for the source's guard. |
+| `qsa.py` | Keeps v0.36.0: it has no CAKE small-batch decode branch for the source's guard. |
 | `layernorm_guard.py` | Keeps the source's 8 rows per block under batch-invariant mode (upstream: 1). |
 
 ## First start

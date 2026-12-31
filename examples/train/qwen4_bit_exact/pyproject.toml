@@ -85,7 +85,7 @@ flash-attn = [{requirement = "torch", match-runtime = true}]
 fast-hadamard-transform = ["torch==2.14.0", "ninja"]
 
 # The fork changes only Python files and CUDA sources that compile at first use. So the build takes the compiled
-# extensions of the stock v0.36.0rc0 wheel (the fork's base commit) and does not compile vLLM.
+# extensions of the stock v0.36.0 wheel (the fork's base commit) and does not compile vLLM.
 [tool.uv.extra-build-variables]
 flash-attn = { FLASH_ATTENTION_SKIP_CUDA_BUILD = "TRUE"}
 fast-hadamard-transform = { FAST_HADAMARD_TRANSFORM_FORCE_BUILD = "TRUE"}
@@ -93,7 +93,7 @@ fast-hadamard-transform = { FAST_HADAMARD_TRANSFORM_FORCE_BUILD = "TRUE"}
 # only adds CUPTI's include dir and fails with `cuda.h: No such file or directory` unless
 # the toolkit's headers are on the default include path, so skip building it.
 nvidia-resiliency-ext = { STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD = "1" }
-vllm = { VLLM_USE_PRECOMPILED = "1", VLLM_PRECOMPILED_WHEEL_LOCATION = "https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl", SETUPTOOLS_SCM_PRETEND_VERSION = "0.36.0rc0" }
+vllm = { VLLM_USE_PRECOMPILED = "1", VLLM_PRECOMPILED_WHEEL_LOCATION = "https://wheels.vllm.ai/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm-0.36.0-cp311-abi3-manylinux_2_28_x86_64.whl", SETUPTOOLS_SCM_PRETEND_VERSION = "0.36.0" }
 
 [[tool.uv.index]]
 name = "pytorch-cu130"
@@ -133,8 +133,8 @@ explicit = true
 
 [tool.uv.sources]
 skyrl = { path = "../../..", editable = true }
-# Branch qwen4-bit-exact-on-v0.36.0rc0. RESULTS.md describes the kernels.
-vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "41fbabe465327344b30514bec4cee831af02d71c" }
+# Branch qwen4-bit-exact-on-v0.36.0. RESULTS.md describes the kernels.
+vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "1f6b4e0d73db4f678378a17a3e66a58efc3076c0" }
 skyrl-gym = { path = "../../../skyrl-gym", editable = true }
 skycap = { path = "../../../skycap", editable = true }
 # Match torch's CUDA variant (cu130).
