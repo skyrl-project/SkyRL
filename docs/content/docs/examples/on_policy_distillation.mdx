@@ -81,8 +81,9 @@ replace the teacher signal). GRPO would otherwise sum the per-token signal into 
 
 ## Metrics
 
-`opd/reverse_kl` is the headline curve and approaches 0 as the student matches the teacher.
-`opd/adv_rl_abs_mean` and `opd/adv_opd_abs_mean` compare the scale of the reward term and the teacher term
+Each teacher's metrics are under `opd/teacher/<name>/`, where `<name>` is its name in `trainer.teachers`, or `_`
+for a single `trainer.teacher`. `reverse_kl` is the headline curve and approaches 0 as the student matches the
+teacher. `adv_rl_abs_mean` and `adv_opd_abs_mean` compare the scale of the reward term and the teacher term
 when tuning `kl_coef` in mixed mode. `opd/teacher_time_exposed` is the seconds the step waited on the
 teacher after the last rollout of the batch came back, the only scoring cost the overlap cannot hide.
 `reward/avg_pass_at_n` still reports the verifier's pass rate on training rollouts in pure mode.
