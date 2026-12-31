@@ -18,7 +18,7 @@ LOGGER=wandb
 
 # Hyperparameters of Thinking Machines' recipe:
 # https://github.com/thinking-machines-lab/tinker-cookbook/blob/330b73d8d763b0f65bcf04e643cc6f082e002554/tinker_cookbook/recipes/distillation/off_policy_reasoning.py
-NUM_EPOCHS=1
+NUM_STEPS=3000          # one pass over the data
 BATCH_SIZE=128
 MAX_LENGTH=16384
 LR=1e-4
@@ -32,7 +32,7 @@ uv run --isolated --extra fsdp -m skyrl.train.main_sft \
   model.path="$BASE_MODEL" \
   pretokenized_dataset_paths="['$TRAIN_DATA']" \
   max_length=$MAX_LENGTH \
-  num_epochs=$NUM_EPOCHS \
+  num_steps=$NUM_STEPS \
   batch_size=$BATCH_SIZE \
   micro_train_batch_size_per_gpu=2 \
   remove_microbatch_padding=true \
