@@ -1409,6 +1409,10 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
         "SKYRL_DSA_HEAD_FULL",
         "SKYRL_DSA_HEAD_FULL_FAST_PERMUTE",
         "SKYRL_DSA_HEAD_FULL_ZIGZAG",
+        # vLLM batch-invariant mode and the vLLM plugins to load (examples/train/qwen4_bit_exact). vLLM reads both
+        # at import, in the engines and in a trainer that runs vLLM kernels.
+        "VLLM_BATCH_INVARIANT",
+        "VLLM_PLUGINS",
         # vLLM all-reduce backend switches; multi-node TP engines need FlashInfer / symm-mem off.
         "VLLM_ALLREDUCE_USE_FLASHINFER",
         "VLLM_ALLREDUCE_USE_SYMM_MEM",

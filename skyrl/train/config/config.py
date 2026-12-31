@@ -18,7 +18,11 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar,
 import yaml
 from omegaconf import DictConfig, OmegaConf
 
-from skyrl.train.fused_lm_head import FUSED_LM_HEAD_BACKENDS, FusedLmHeadBackend
+from skyrl.train.fused_lm_head import (
+    CUSTOM_FUSED_LM_HEAD_BACKENDS,
+    FUSED_LM_HEAD_BACKENDS,
+    FusedLmHeadBackend,
+)
 from skyrl_gym.envs.search.env import SearchEnvConfig
 from skyrl_gym.envs.sql.env import Text2SQLEnvConfig
 
@@ -749,6 +753,9 @@ class MegatronConfig(BaseConfig):
     module's config, and unmatched modules use the global ``fp8`` / ``fp8_recipe``.
     Layer-indexed patterns are rejected under pipeline parallelism, as for ``fp8_exclude_modules``.
     Mutually exclusive with ``fp8_exclude_modules``."""
+    import_modules: List[str] = field(default_factory=list)
+    """Python modules that every Megatron worker of this model imports before it builds the model. A module can
+    register its own Megatron-Bridge bridge or fused LM-head backend (see ``examples/train/qwen4_bit_exact``)."""
     transformer_config_kwargs: Dict[str, Any] = field(
         default_factory=lambda: copy.deepcopy(DEFAULT_TRANSFORMER_CONFIG_KWARGS)
     )
@@ -2299,9 +2306,10 @@ class TrainerConfig(BaseConfig):
                 "adapter on output_layer; remove output_layer from trainer.policy.model.lora.target_modules "
                 "or disable fused_lm_head_logprob."
             )
-        if self.fused_lm_head_logprob_backend not in FUSED_LM_HEAD_BACKENDS:
+        fused_lm_head_backends = (*FUSED_LM_HEAD_BACKENDS, *CUSTOM_FUSED_LM_HEAD_BACKENDS)
+        if self.fused_lm_head_logprob_backend not in fused_lm_head_backends:
             raise ValueError(
-                f"fused_lm_head_logprob_backend must be one of {FUSED_LM_HEAD_BACKENDS}, "
+                f"fused_lm_head_logprob_backend must be one of {fused_lm_head_backends}, "
                 f"got {self.fused_lm_head_logprob_backend!r}."
             )
         if (
