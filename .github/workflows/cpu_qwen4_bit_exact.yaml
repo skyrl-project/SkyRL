@@ -9,12 +9,14 @@ on:
     paths:
       - 'examples/train/qwen4_bit_exact/**'
       - 'skyrl/backends/skyrl_train/patches/megatron/qwen4_exp/**'
+      - 'examples/train_integrations/harbor_skycap/**'
       - 'skyrl/train/fused_lm_head.py'
       - '.github/workflows/cpu_qwen4_bit_exact.yaml'
   pull_request:
     paths:
       - 'examples/train/qwen4_bit_exact/**'
       - 'skyrl/backends/skyrl_train/patches/megatron/qwen4_exp/**'
+      - 'examples/train_integrations/harbor_skycap/**'
       - 'skyrl/train/fused_lm_head.py'
       - '.github/workflows/cpu_qwen4_bit_exact.yaml'
 
@@ -35,5 +37,5 @@ jobs:
         uses: astral-sh/setup-uv@v6
       - name: Run the CPU tests of the example
         run: >
-          uv run --frozen --project examples/train/qwen4_bit_exact --extra dev
+          uv run --frozen --project examples/train/qwen4_bit_exact --extra dev --extra tmax
           pytest examples/train/qwen4_bit_exact/tests --ignore=examples/train/qwen4_bit_exact/tests/gpu
