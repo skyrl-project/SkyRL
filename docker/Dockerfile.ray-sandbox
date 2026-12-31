@@ -1,0 +1,46 @@
+# SkyRL training image + the tools that Ray Sandboxes (ray.experimental.sandbox) need, for
+# skyrl.integration.ray_sandbox: runsc (gVisor), mkfs.erofs >= 1.7, and slirp4netns and nft
+# (only for network="public").
+# The host or pod must also allow unprivileged user namespaces and mounts inside them. Check with
+# `unshare -Urm --propagation slave true`. AppArmor can deny this: the default containerd profile denies
+# the mounts, and Ubuntu 23.10 and later restrict unprivileged user namespaces. In that case the host needs
+# an AppArmor profile that grants `userns`, or `kernel.apparmor_restrict_unprivileged_userns=0`. An
+# unconfined pod alone is not enough on such a host.
+# network="public" also needs passwordless sudo or /dev/net/tun.
+#
+# `anyscale image build` has no --build-arg and cannot build on a registered image. For Anyscale, build one
+# file: docker/Dockerfile.megatron, then this file without its `ARG BASE_IMAGE` and `FROM` lines.
+ARG BASE_IMAGE=novaskyai/skyrl-train-ray-2.61.0-py3.12-cu13.0-megatron:libfabric2.7
+FROM ${BASE_IMAGE}
+
+ARG GVISOR_VERSION=20261019.0
+ARG SLIRP4NETNS_VERSION=1.3.5
+ARG EROFS_UTILS_VERSION=1.9.4
+
+# gVisor runsc (with the gvisor-bin/ helpers that must stay next to it) and
+# slirp4netns, for network="public". wget: the base purges curl.
+RUN sudo wget -qO- "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/$(uname -m)/gvisor.tar.bz2" \
+        | sudo tar -xj -C /usr/local/bin \
+    && sudo wget -qO /usr/local/bin/slirp4netns \
+        "https://github.com/rootless-containers/slirp4netns/releases/download/v${SLIRP4NETNS_VERSION}/slirp4netns-$(uname -m)" \
+    && sudo chmod a+rx /usr/local/bin/slirp4netns
+
+# erofs-utils from source: Ubuntu 22.04's package (1.4) is too old. Ray sets up
+# network="public" sandboxes with nft (nftables) plus util-linux's nsenter and
+# setpriv, and checks for all three.
+RUN sudo apt-get update \
+    && sudo apt-get install -y --no-install-recommends autoconf automake bzip2 libtool \
+        liblz4-dev pkg-config uuid-dev nftables util-linux \
+    && wget -qO- "https://github.com/erofs/erofs-utils/archive/refs/tags/v${EROFS_UTILS_VERSION}.tar.gz" \
+        | tar -xz -C /tmp \
+    && cd "/tmp/erofs-utils-${EROFS_UTILS_VERSION}" \
+    && ./autogen.sh \
+    && ./configure --disable-fuse --prefix=/usr/local \
+    && make -j"$(nproc)" \
+    && sudo make install \
+    && cd / && rm -rf "/tmp/erofs-utils-${EROFS_UTILS_VERSION}" \
+    && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
+# Fail the build, not the first sandbox, if a tool is missing or a shared lib is absent.
+RUN runsc --version && mkfs.erofs --version && slirp4netns --version && nft --version \
+    && python -c "import ray.experimental.sandbox"

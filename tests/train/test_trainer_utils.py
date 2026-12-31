@@ -3,6 +3,7 @@ uv run --isolated --extra dev pytest tests/train/test_trainer_utils.py
 """
 
 import copy
+import itertools
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from skyrl.train.utils.trainer_utils import (
     handle_dynamic_sampling,
     handle_filter_sampling,
     handle_replace_sampling,
+    restored_pass_batches,
     run_on_each_node,
     sanitize_data_source,
     validate_consistency_for_latest_checkpoint,
@@ -973,6 +975,34 @@ def test_build_dataloader_worker_config(
         None if dataloader.multiprocessing_context is None else dataloader.multiprocessing_context.get_start_method()
     )
     assert start_method == expected_start_method
+
+
+@pytest.mark.parametrize("batches_before_save", [1, 4], ids=["mid-pass", "on-the-last-batch"])
+def test_restored_pass_batches(dummy_config, batches_before_save):
+    """A restored dataloader gives the rest of its pass, or None when no batch is left.
+
+    A state saved mid-pass continues that pass. A state saved on the last batch of a pass has no
+    batches left, and the next iteration of the dataloader is a full new pass.
+    """
+    dummy_config.trainer.train_batch_size = 2
+    dataset = MultiItemDataset(size=8)
+
+    dataloader = build_dataloader(dummy_config, dataset, is_train=True)
+    batches = iter(dataloader)
+    for _ in range(batches_before_save):
+        next(batches)
+    state = dataloader.state_dict()
+    rest_of_pass = list(batches)
+
+    restored = build_dataloader(dummy_config, dataset, is_train=True)
+    restored.load_state_dict(state)
+    batches = restored_pass_batches(restored)
+
+    if rest_of_pass:
+        assert list(batches) == rest_of_pass
+    else:
+        assert batches is None
+        assert sorted(itertools.chain.from_iterable(restored)) == sorted(dataset.data)
 
 
 def test_validate_generator_output_invalid_rewards():

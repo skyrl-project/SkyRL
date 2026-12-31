@@ -32,10 +32,11 @@ Notes:
   disaggregated placement.
 - **Qwen3.5 runs text-only.** All scripts set `language_model_only=true` on the policy, ref and
   inference engine, so the trainer builds only the language model (no vision tower).
-- **GDN kernels on Blackwell.** The Blackwell scripts `export FLA_TILELANG=0` so fla uses its
-  Triton GatedDeltaNet kernels; the TileLang packed backward aborts on B200 (it shows up as a
-  CUDA "misaligned address" in the first backward). Leave it unset on Hopper, where the Triton
-  backward is the broken one.
+- **GDN kernels on Blackwell.** The Blackwell scripts `export FLA_TILELANG=0`, which pins fla's
+  Triton GatedDeltaNet kernels. Unset gives the same kernels on B200, because fla turns its
+  TileLang backward on only on Hopper. `FLA_TILELANG=1` forces the TileLang packed backward,
+  which aborts on B200 (it shows up as a CUDA "misaligned address" in the first backward).
+  Leave it unset on Hopper.
 - **Recipe selection.** `fp8_recipe=auto` picks the architecture-native
   recipe: `blockwise` (FP32 scales) on Hopper, `mxfp8` on Blackwell/SM100+.
   The Hopper scripts pin `blockwise` explicitly; the Blackwell scripts use

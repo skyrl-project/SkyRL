@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Harbor training on CodeContests, sandboxed on Daytona or Modal, through skycap or through
+# Harbor training on CodeContests, sandboxed on Daytona, Modal or Ray, through skycap or through
 # the sibling `harbor` integration (the baseline), to compare the two.
 #
 #   bash examples/train_integrations/harbor_skycap/run_codecontests.sh [extra overrides...]
@@ -8,32 +8,75 @@
 # Qwen3-8B, 32k context, 32 prompts x 8 samples per step, GRPO with token-mean loss and TIS,
 # overlong filtering, 8 GPUs colocated with 4 vLLM engines at TP 2. The knobs below scale it down.
 #
-# Does everything: reads the sandbox credentials, prepares the tasks under /tmp/harbor/data
-# (skipped when they are already there), and trains EPOCHS passes over the tasks. Each run
-# gets a fresh uuid name, so its trials, skycap records, checkpoints and logs all land in
-# their own /tmp/harbor/runs/<name>.
+# Does everything: reads the sandbox credentials, prepares the tasks under $DATA_ROOT
+# (skipped when they are already there), splits them into training and held-out tasks, and
+# trains EPOCHS passes over the training tasks. It evaluates on the held-out tasks before the
+# first step, every EVAL_INTERVAL steps and after the last, checkpoints every CKPT_INTERVAL
+# steps and at every epoch end, and exports a merged Hugging Face model at every epoch end. A
+# run's trials, skycap records, checkpoints, exports and logs all land in
+# $OUTPUT_ROOT/$RUN_NAME; launching again with the same RUN_NAME resumes from its latest
+# checkpoint.
 #
 #   GENERATOR=skycap|baseline  which integration generates the rollouts (default skycap)
-#   NUM_PROMPTS, GROUP_SIZE    prompts per step and samples per prompt (default 32 x 8)
-#   TASKS=a,b                  task names to run instead of the first NUM_PROMPTS
-#   EPOCHS, LR                 passes over the tasks, learning rate (default 1, 1e-6)
+#   AGENT=terminus-2|codex     the harness (default terminus-2); codex runs SkycapCodex in its sandbox,
+#                              reaching skycap through a Cloudflare quick tunnel (development scale:
+#                              override skycap.exposure.* for more); needs GENERATOR=skycap, and
+#                              defaults to STRATEGY=megatron and 2400 s per trial; trains with the
+#                              prompt-mean loss, and gives Codex codecontests_codex_instructions.md
+#                              as its AGENTS.md; on Megatron it fuses the LM head into the log-prob
+#                              computation and empties the CUDA cache, to fit 32k-token batches
+#   NUM_TASKS                  training tasks (default NUM_PROMPTS)
+#   NUM_PROMPTS, GROUP_SIZE    tasks per step and samples per task (default 32 x 8); NUM_PROMPTS is
+#                              capped at NUM_TASKS
+#   TASKS=a,b                  training task names instead of NUM_TASKS from the split
+#   EVAL_TASKS, EVAL_SAMPLES   held-out tasks and samples per task (default 32 x 2); EVAL_TASKS=0
+#                              turns eval off
+#   EVAL_INTERVAL              steps between eval passes (default 10)
+#   SPLIT_SEED                 the shuffle behind the split (default 0): all tasks sorted and
+#                              shuffled once, the first EVAL_TASKS held out, the next NUM_TASKS
+#                              trained on, so the held-out set doesn't move when NUM_TASKS does
+#   RUN_NAME                   the run's name and directory (default harbor-$GENERATOR-$SANDBOX-<uuid>,
+#                              a fresh run); the same name again resumes it, on the same split only
+#   OUTPUT_ROOT                where run directories go (default /mnt/cluster_storage/harbor/runs
+#                              when /mnt/cluster_storage exists, else /tmp/harbor/runs)
+#   CKPT_INTERVAL, MAX_CKPTS   steps between checkpoints and how many to keep (default 5, 5)
+#   EXPORT_INTERVAL            steps between merged HF exports (default: steps per epoch); the
+#                              trainer also exports at every epoch end
+#   EPOCHS, LR                 passes over the training tasks, learning rate (default 1, 1e-6)
 #   TEMPERATURE=0              greedy, so a baseline run and a skycap run can be diffed
 #                              token for token with compare_runs.py
 #   DETERMINISTIC=1            one trial at a time and no prefix caching, so every request runs
 #                              alone and greedy decoding can't flip on batch-dependent numerics
 #   LOGGER=console|wandb       W&B (project harbor-compare, run named after the experiment) by
 #                              default when a key is found, else the console
-#   SANDBOX=daytona|modal      where Harbor runs each trial's sandbox (default daytona)
-#   STRATEGY=fsdp|megatron     the training backend (default fsdp); megatron takes MEGATRON_TP,
+#   SANDBOX=daytona|modal|ray  where Harbor runs each trial's sandbox (default daytona). ray runs
+#                              each one as a gVisor sandbox on this run's own Ray cluster
+#                              (skyrl.integration.ray_sandbox), so the node needs the tools in
+#                              Ray's sandbox docs (docker/Dockerfile.ray-sandbox builds such a node
+#                              image); RAY_SANDBOX_IMAGE is the prebuilt image
+#                              every task runs in (default python:3.12-slim), and
+#                              RAY_SANDBOX_CPUS the CPUs each sandbox reserves (default 0.25)
+#   SANDBOX_CPUS, SANDBOX_MEMORY_MB, SANDBOX_STORAGE_MB   per sandbox (default 1, 1024, 1024), and
+#   AGENT_TIMEOUT_SEC          wall time per trajectory (default 1200, 2400 for AGENT=codex). Harbor
+#                              uses them for every task in place of the task's own values; set one to
+#                              null to use each task's own
+#   STRATEGY=fsdp|megatron     the training backend (default fsdp, megatron for AGENT=codex); megatron takes MEGATRON_TP,
 #                              MEGATRON_PP, MEGATRON_EP (default 1; e.g. 8 for an MoE such as
 #                              Qwen3-30B-A3B on 8 GPUs) and MEGATRON_ETP, and OPTIMIZER_OFFLOAD=1
 #                              (the default) keeps the optimizer state on the CPU, which an MoE on
 #                              one node needs: expert parameters aren't sharded across data parallel
+#   DATA_ROOT                  where the prepared tasks go (default /tmp/harbor/data). With RAY_ADDRESS
+#                              set, the training controller must see DATA_ROOT and OUTPUT_ROOT: run this
+#                              script on the controller's node, or put both on shared storage
 #   R3=1                       rollout routing replay for an MoE model: vLLM returns each token's
 #                              routed experts and Megatron replays them (needs STRATEGY=megatron)
 #
+# A comparison run (TEMPERATURE=0, DETERMINISTIC=1) that wants none of eval, checkpoints and
+# exports passes EVAL_TASKS=0 CKPT_INTERVAL=-1 EXPORT_INTERVAL=-1.
+#
 # Needs: the GPUs, and the sandbox's credentials in a file: `DAYTONA_API_KEY=...`
-# (DAYTONA_KEY_FILE) or `MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=...` (MODAL_KEY_FILE). For W&B,
+# (DAYTONA_KEY_FILE) or `MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=...` (MODAL_KEY_FILE); ray needs
+# none. For W&B,
 # WANDB_API_KEY, or a file holding `WANDB_API_KEY=...` (WANDB_KEY_FILE).
 set -euo pipefail
 
@@ -44,17 +87,36 @@ cd "$REPO"
 # Knobs
 #-----------------------
 SANDBOX="${SANDBOX:-daytona}"
+SANDBOX_CPUS="${SANDBOX_CPUS:-1}"
+SANDBOX_MEMORY_MB="${SANDBOX_MEMORY_MB:-1024}"
+SANDBOX_STORAGE_MB="${SANDBOX_STORAGE_MB:-1024}"
 DAYTONA_KEY_FILE="${DAYTONA_KEY_FILE:-$HOME/default/daytona.key}"
 MODAL_KEY_FILE="${MODAL_KEY_FILE:-$HOME/default/model_key.key}"
+# terminus-2 runs tmux in the sandbox and apt-installs it if the image lacks it, which needs network.
+RAY_SANDBOX_IMAGE="${RAY_SANDBOX_IMAGE:-python:3.12-slim}"
+RAY_SANDBOX_CPUS="${RAY_SANDBOX_CPUS:-0.25}"
 WANDB_KEY_FILE="${WANDB_KEY_FILE:-$HOME/default/wandb_key.key}"
 GENERATOR="${GENERATOR:-skycap}"
+AGENT="${AGENT:-terminus-2}"
+# Codex's slowest trials on CodeContests run past 1200 s (up to ~1750 s with Qwen3-8B).
+if [[ "$AGENT" == codex ]]; then
+  AGENT_TIMEOUT_SEC="${AGENT_TIMEOUT_SEC:-2400}"
+fi
+AGENT_TIMEOUT_SEC="${AGENT_TIMEOUT_SEC:-1200}"
 MODEL="${MODEL:-Qwen/Qwen3-8B}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-$(basename "$MODEL")}"
 # Keeps thinking in history, so a multi-turn rollout stays append-only (the sibling recipe's choice).
 CHAT_TEMPLATE="${CHAT_TEMPLATE:-$REPO/skyrl/train/utils/templates/qwen3_acc_thinking.jinja2}"
 NUM_PROMPTS="${NUM_PROMPTS:-32}"
 GROUP_SIZE="${GROUP_SIZE:-8}"
+NUM_TASKS="${NUM_TASKS:-$NUM_PROMPTS}"
 TASKS="${TASKS:-}"
+EVAL_TASKS="${EVAL_TASKS:-32}"
+EVAL_SAMPLES="${EVAL_SAMPLES:-2}"
+EVAL_INTERVAL="${EVAL_INTERVAL:-10}"
+SPLIT_SEED="${SPLIT_SEED:-0}"
+CKPT_INTERVAL="${CKPT_INTERVAL:-5}"
+MAX_CKPTS="${MAX_CKPTS:-5}"
 EPOCHS="${EPOCHS:-1}"
 LR="${LR:-1.0e-6}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
@@ -68,6 +130,10 @@ SKYCAP_SERVERS="${SKYCAP_SERVERS:-2}"
 # large model colocated with Megatron needs less than the recipe's 0.8 (0.6 for Qwen3-30B-A3B).
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.8}"
 DATASET="${DATASET:-open-thoughts/CodeContests}"
+# Codex runs are validated on Megatron.
+if [[ "$AGENT" == codex ]]; then
+  STRATEGY="${STRATEGY:-megatron}"
+fi
 STRATEGY="${STRATEGY:-fsdp}"
 MEGATRON_TP="${MEGATRON_TP:-1}"
 MEGATRON_PP="${MEGATRON_PP:-1}"
@@ -76,12 +142,17 @@ MEGATRON_ETP="${MEGATRON_ETP:-1}"
 R3="${R3:-0}"
 OPTIMIZER_OFFLOAD="${OPTIMIZER_OFFLOAD:-1}"
 
-DATA_ROOT="/tmp/harbor/data"
+DATA_ROOT="${DATA_ROOT:-/tmp/harbor/data}"
 TASKS_DIR="$DATA_ROOT/$(basename "$DATASET")"
 
-EXPERIMENT="harbor-$GENERATOR-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
-RUN_DIR="/tmp/harbor/runs/$EXPERIMENT"
-SUBSET_DIR="$RUN_DIR/tasks"
+# Cluster storage outlives the node (and, on Anyscale, a workspace restart); /tmp doesn't.
+if [[ -d /mnt/cluster_storage ]]; then
+  OUTPUT_ROOT="${OUTPUT_ROOT:-/mnt/cluster_storage/harbor/runs}"
+else
+  OUTPUT_ROOT="${OUTPUT_ROOT:-/tmp/harbor/runs}"
+fi
+RUN_NAME="${RUN_NAME:-harbor-$GENERATOR-$SANDBOX-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')}"
+RUN_DIR="$OUTPUT_ROOT/$RUN_NAME"
 
 case "$GENERATOR" in
   skycap)
@@ -89,7 +160,7 @@ case "$GENERATOR" in
     EXTRAS=(--extra harbor --extra skycap)
     # Each row is already a complete path; merging could fuse two paths. Thinking stays in
     # history the way it does for the baseline because skycap answers with raw content
-    # (skycap.use_raw_content, on by default): see SkycapConfig.
+    # (skycap.use_raw_content, on by default; Codex's Responses calls get parsed replies): see SkycapConfig.
     ARM_ARGS=(
       skycap.record_dir="$RUN_DIR/skycap"
       skycap.num_servers="$SKYCAP_SERVERS"
@@ -107,6 +178,28 @@ case "$GENERATOR" in
     exit 1
     ;;
 esac
+case "$AGENT" in
+  terminus-2) ;;
+  codex)
+    [[ "$GENERATOR" == skycap ]] || { echo "AGENT=codex needs GENERATOR=skycap" >&2; exit 1; }
+    ARM_ARGS+=(
+      harbor_trial_config.agent.name=null
+      harbor_trial_config.agent.import_path=skyrl.integration.harbor_skycap.codex:SkycapCodex
+      harbor_trial_config.agent.kwargs.context_window="$MAX_MODEL_LEN"
+      # How to write a new file with apply_patch, to test the solution and to act through tools: the
+      # most common ways Codex's trials fail on CodeContests.
+      harbor_trial_config.agent.kwargs.agents_md="$REPO/examples/train_integrations/harbor_skycap/codecontests_codex_instructions.md"
+      # Each task weighs the same in the loss. With token_mean a task whose trials loop for a hundred
+      # turns takes most of the update.
+      trainer.algorithm.loss_reduction=prompt_mean
+      skycap.exposure.type=cloudflare
+    )
+    ;;
+  *)
+    echo "AGENT must be terminus-2 or codex, got $AGENT" >&2
+    exit 1
+    ;;
+esac
 case "$STRATEGY" in
   fsdp) STRATEGY_ARGS=() ;;
   megatron)
@@ -119,6 +212,15 @@ case "$STRATEGY" in
       trainer.policy.megatron_config.transformer_config_kwargs.recompute_method=uniform
       trainer.policy.megatron_config.transformer_config_kwargs.recompute_num_layers=1
     )
+    if [[ "$AGENT" == codex ]]; then
+      # Codex's step-wise batches (around 100 rows of 32k tokens per step) ran out of GPU memory at
+      # step 1 on Qwen3-8B and 2 H100s without these: the fused LM head never materializes the full
+      # logits, and emptying the CUDA cache before the optimizer step returns fragmented memory.
+      STRATEGY_ARGS+=(
+        trainer.fused_lm_head_logprob=true
+        trainer.policy.megatron_config.empty_cuda_cache=true
+      )
+    fi
     if [[ "$OPTIMIZER_OFFLOAD" == 1 ]]; then
       STRATEGY_ARGS+=(
         trainer.policy.megatron_config.optimizer_config_kwargs.optimizer_cpu_offload=true
@@ -155,25 +257,41 @@ fi
 case "$SANDBOX" in
   daytona) KEY_FILE="$DAYTONA_KEY_FILE" ;;
   modal) KEY_FILE="$MODAL_KEY_FILE" ;;
+  ray) KEY_FILE="" ;;
   *)
-    echo "SANDBOX must be daytona or modal, got $SANDBOX" >&2
+    echo "SANDBOX must be daytona, modal or ray, got $SANDBOX" >&2
     exit 1
     ;;
 esac
-if [[ ! -f "$KEY_FILE" ]]; then
-  echo "no $SANDBOX credentials at $KEY_FILE" >&2
-  exit 1
+if [[ -n "$KEY_FILE" ]]; then
+  if [[ ! -f "$KEY_FILE" ]]; then
+    echo "no $SANDBOX credentials at $KEY_FILE" >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck disable=SC1090
+  source "$KEY_FILE"
+  set +a
 fi
-set -a
-# shellcheck disable=SC1090
-source "$KEY_FILE"
-set +a
-if [[ "$SANDBOX" == daytona ]]; then
-  : "${DAYTONA_API_KEY:?$KEY_FILE must set DAYTONA_API_KEY}"
-else
-  : "${MODAL_TOKEN_ID:?$KEY_FILE must set MODAL_TOKEN_ID}"
-  : "${MODAL_TOKEN_SECRET:?$KEY_FILE must set MODAL_TOKEN_SECRET}"
-fi
+case "$SANDBOX" in
+  daytona)
+    : "${DAYTONA_API_KEY:?$KEY_FILE must set DAYTONA_API_KEY}"
+    SANDBOX_ARGS=(harbor_trial_config.environment.type=daytona)
+    ;;
+  modal)
+    : "${MODAL_TOKEN_ID:?$KEY_FILE must set MODAL_TOKEN_ID}"
+    : "${MODAL_TOKEN_SECRET:?$KEY_FILE must set MODAL_TOKEN_SECRET}"
+    SANDBOX_ARGS=(harbor_trial_config.environment.type=modal)
+    ;;
+  ray)
+    # Harbor builds the environment from import_path, ahead of type.
+    SANDBOX_ARGS=(
+      harbor_trial_config.environment.import_path=skyrl.integration.ray_sandbox.harbor_env:RaySandboxEnvironment
+      harbor_trial_config.environment.kwargs.image="$RAY_SANDBOX_IMAGE"
+      harbor_trial_config.environment.kwargs.reserve_cpus="$RAY_SANDBOX_CPUS"
+    )
+    ;;
+esac
 
 # SkyRL reads the W&B key from the environment only.
 if [[ -z "${WANDB_API_KEY:-}" && -f "$WANDB_KEY_FILE" ]]; then
@@ -189,7 +307,7 @@ if [[ "$LOGGER" == wandb ]]; then
 fi
 
 #-----------------------
-# Data: download and extract once, then this run's tasks (TASKS, or the first NUM_PROMPTS)
+# Data: download and extract once, then this run's training and held-out tasks
 #-----------------------
 if [[ -d "$TASKS_DIR" ]] && [[ -n "$(ls -A "$TASKS_DIR" 2>/dev/null)" ]]; then
   echo "==> tasks already at $TASKS_DIR"
@@ -199,62 +317,84 @@ else
   uv run --isolated --extra harbor python examples/train_integrations/harbor/prepare_harbor_dataset.py \
     --dataset "$DATASET" --output_dir "$TASKS_DIR"
 fi
-mkdir -p "$SUBSET_DIR"
-if [[ -n "$TASKS" ]]; then
-  IFS=, read -r -a tasks <<< "$TASKS"
-  tasks=("${tasks[@]/#/$TASKS_DIR/}")
-else
-  mapfile -t tasks < <(find "$TASKS_DIR" -mindepth 1 -maxdepth 1 -type d | sort)
-  tasks=("${tasks[@]:0:$NUM_PROMPTS}")
+mkdir -p "$RUN_DIR"
+# Rebuilt from the same seed on every launch, so a resumed run trains and evaluates on the same tasks.
+python3 examples/train_integrations/harbor/split_tasks.py --tasks-dir "$TASKS_DIR" --run-dir "$RUN_DIR" \
+  --eval "$EVAL_TASKS" --train "$NUM_TASKS" --seed "$SPLIT_SEED" --tasks "$TASKS"
+NUM_TASKS="$(wc -l < "$RUN_DIR/train_tasks.txt" | tr -d ' ')"
+if (( NUM_PROMPTS > NUM_TASKS )); then
+  NUM_PROMPTS="$NUM_TASKS"
 fi
-for task in "${tasks[@]}"; do
-  [[ -d "$task" ]] || { echo "no task at $task" >&2; exit 1; }
-  ln -s "$task" "$SUBSET_DIR/$(basename "$task")"
-done
-NUM_PROMPTS="${#tasks[@]}"
-echo "==> $NUM_PROMPTS tasks x $GROUP_SIZE samples in $SUBSET_DIR"
+STEPS_PER_EPOCH=$((NUM_TASKS / NUM_PROMPTS))
+EXPORT_INTERVAL="${EXPORT_INTERVAL:-$STEPS_PER_EPOCH}"
+echo "==> $NUM_TASKS training tasks, $NUM_PROMPTS x $GROUP_SIZE samples per step, $STEPS_PER_EPOCH steps per epoch"
+
+if (( EVAL_TASKS > 0 )); then
+  # skycap samples every call with generator.sampling_params, eval calls included.
+  EVAL_ARGS=(
+    data.val_data="['$RUN_DIR/eval_tasks']"
+    trainer.eval_interval="$EVAL_INTERVAL"
+    trainer.eval_before_train=true
+    generator.eval_n_samples_per_prompt="$EVAL_SAMPLES"
+    generator.eval_sampling_params.temperature="$TEMPERATURE"
+  )
+  if [[ "$GENERATOR" == skycap ]]; then
+    EVAL_ARGS+=(skycap.wandb.phases="['train','eval']")
+  fi
+  echo "==> $EVAL_TASKS held-out tasks x $EVAL_SAMPLES samples, every $EVAL_INTERVAL steps"
+else
+  EVAL_ARGS=(trainer.eval_interval=-1 trainer.eval_before_train=false)
+fi
 
 #-----------------------
-# Ray: a fresh local cluster for this run
+# Ray: a fresh local cluster for this run, unless RAY_ADDRESS names one to join
 #-----------------------
-# A workspace may already run a Ray cluster of another version, and export settings
-# (resource overrides, event export) that a local one can't use. Start clean.
-export RAY_ADDRESS=local
-if [[ -n "${RAY_OVERRIDE_RESOURCES:-}" ]]; then
-  RAY_OVERRIDE_RESOURCES="$(python3 -c '
+# RAY_ADDRESS=auto joins the running cluster, so Ray sandboxes can run on its other nodes.
+export RAY_ADDRESS="${RAY_ADDRESS:-local}"
+if [[ "$RAY_ADDRESS" == local ]]; then
+  # A workspace may already run a Ray cluster of another version, and export settings
+  # (resource overrides, event export) that a local one can't use. Start clean.
+  if [[ -n "${RAY_OVERRIDE_RESOURCES:-}" ]]; then
+    RAY_OVERRIDE_RESOURCES="$(python3 -c '
 import json, os
 resources = json.loads(os.environ["RAY_OVERRIDE_RESOURCES"])
 resources.pop("object_store_memory", None)
 print(json.dumps(resources))')"
-  export RAY_OVERRIDE_RESOURCES
+    export RAY_OVERRIDE_RESOURCES
+  fi
+  export RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=$((32 * 1024 * 1024 * 1024))
+  export RAY_enable_ray_event=0
+  export RAY_task_events_report_interval_ms=0
+  unset RAY_enable_core_worker_ray_event_to_aggregator
+  unset RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_MAX_RETRIES
 fi
-export RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=$((32 * 1024 * 1024 * 1024))
-export RAY_enable_ray_event=0
-export RAY_task_events_report_interval_ms=0
-unset RAY_enable_core_worker_ray_event_to_aggregator
-unset RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_MAX_RETRIES
 
-echo "==> experiment $EXPERIMENT in $RUN_DIR"
+echo "==> run $RUN_NAME in $RUN_DIR"
 
 #-----------------------
 # Run: the sibling recipe's settings, apart from the knobs above. The arm's own settings come
 # last so they win (DETERMINISTIC's concurrency of 1 over the recipe's 512).
 #-----------------------
 uv run --isolated --extra "$STRATEGY" "${EXTRAS[@]}" -m "$ENTRYPOINT" \
-  data.train_data="['$SUBSET_DIR']" \
+  data.train_data="['$RUN_DIR/tasks']" \
   trainer.policy.model.path="$MODEL" \
   generator.inference_engine.served_model_name="$SERVED_MODEL_NAME" \
   trainer.project_name=harbor-compare \
-  trainer.run_name="$EXPERIMENT" \
+  trainer.run_name="$RUN_NAME" \
   trainer.logger="$LOGGER" \
   trainer.export_path="$RUN_DIR/exports" \
   trainer.ckpt_path="$RUN_DIR/ckpts" \
   trainer.log_path="$RUN_DIR/logs" \
-  trainer.ckpt_interval=-1 \
-  trainer.hf_save_interval=-1 \
-  trainer.resume_mode=none \
+  trainer.ckpt_interval="$CKPT_INTERVAL" \
+  trainer.max_ckpts_to_keep="$MAX_CKPTS" \
+  trainer.hf_save_interval="$EXPORT_INTERVAL" \
+  trainer.resume_mode=latest \
   harbor_trial_config.trials_dir="$RUN_DIR/trials" \
-  harbor_trial_config.environment.type="$SANDBOX" \
+  "${SANDBOX_ARGS[@]}" \
+  harbor_trial_config.environment.override_cpus="$SANDBOX_CPUS" \
+  harbor_trial_config.environment.override_memory_mb="$SANDBOX_MEMORY_MB" \
+  harbor_trial_config.environment.override_storage_mb="$SANDBOX_STORAGE_MB" \
+  harbor_trial_config.agent.override_timeout_sec="$AGENT_TIMEOUT_SEC" \
   harbor_trial_config.agent.kwargs.temperature="$TEMPERATURE" \
   harbor_trial_config.agent.kwargs.model_info.max_input_tokens="$MAX_MODEL_LEN" \
   harbor_trial_config.agent.kwargs.model_info.max_output_tokens="$MAX_MODEL_LEN" \
@@ -263,8 +403,6 @@ uv run --isolated --extra "$STRATEGY" "${EXTRAS[@]}" -m "$ENTRYPOINT" \
   trainer.policy_mini_batch_size="$NUM_PROMPTS" \
   trainer.micro_forward_batch_size_per_gpu=1 \
   trainer.micro_train_batch_size_per_gpu=1 \
-  trainer.eval_before_train=false \
-  trainer.eval_interval=-1 \
   trainer.update_epochs_per_batch=1 \
   generator.n_samples_per_prompt="$GROUP_SIZE" \
   trainer.algorithm.advantage_estimator=grpo \
@@ -299,14 +437,17 @@ uv run --isolated --extra "$STRATEGY" "${EXTRAS[@]}" -m "$ENTRYPOINT" \
   generator.rate_limit.enabled=true \
   generator.rate_limit.trajectories_per_second=5 \
   generator.rate_limit.max_concurrency=512 \
+  "${EVAL_ARGS[@]}" \
   "${STRATEGY_ARGS[@]}" \
   "${ARM_ARGS[@]}" \
-  "$@" 2>&1 | tee "$RUN_DIR/run.log"
+  "$@" 2>&1 | tee -a "$RUN_DIR/run.log"
 
 echo
-echo "==> done: $EXPERIMENT"
+echo "==> done: $RUN_NAME (launch again with RUN_NAME=$RUN_NAME to resume)"
 if [[ "$GENERATOR" == skycap ]]; then
   echo "    skycap records: $RUN_DIR/skycap"
 fi
 echo "    Harbor trials:  $RUN_DIR/trials"
+echo "    checkpoints:    $RUN_DIR/ckpts"
+echo "    HF exports:     $RUN_DIR/exports"
 echo "    log:            $RUN_DIR/run.log"

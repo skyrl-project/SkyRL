@@ -40,7 +40,7 @@ def create_modal_image() -> modal.Image:
     }
 
     return (
-        modal.Image.from_registry("novaskyai/skyrl-train-ray-2.60.1-py3.12-cu13.0")
+        modal.Image.from_registry("novaskyai/skyrl-train-ray-2.61.0-py3.12-cu13.0")
         .env(envs)
         .add_local_dir(
             local_path=str(local_repo_path),
@@ -118,8 +118,9 @@ def run_script(command: str):
             raise Exception("Cannot find skyrl-gym source")
 
     print("Initializing ray cluster in command line")
+    # Since Ray 2.61, `ray start --head` fails when no authentication token exists.
     subprocess.run(
-        "ray start --head",
+        "ray get-auth-token --generate > /dev/null && ray start --head",
         shell=True,
         check=True,
     )

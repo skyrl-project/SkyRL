@@ -238,7 +238,10 @@ def _bridge(
         previous_prompt = [t for i in matched[:depth] for t in _tokens(graph, i)] + node.tokens.token_ids[:ss]
         previous_completion = node.tokens.token_ids[ss:]
         previous_media = path_media(graph, matched[: depth + 1])
-        rendered = renderer.bridge(previous_prompt, previous_completion, new_messages, tools, previous_media)
+        call_ids = [call.get("id") for call in messages[depth].get("tool_calls") or []]
+        rendered = renderer.bridge(
+            previous_prompt, previous_completion, new_messages, tools, previous_media, previous_tool_call_ids=call_ids
+        )
         if rendered is None:
             return None
         chunks, scaffold = attribute(rendered.token_ids[rendered.reused :], rendered.tail_indices, len(new_messages))

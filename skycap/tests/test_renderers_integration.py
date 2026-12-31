@@ -1,7 +1,7 @@
 """The real ``renderers`` library on a real tokenizer.
 
-Needs the ``tokens`` extra and the Qwen3-0.6B tokenizer (downloaded, or in the
-local Hugging Face cache); skipped otherwise.
+Needs the ``tokens`` extra and the Qwen3-0.6B and GLM-5.3 tokenizers (downloaded, or
+in the local Hugging Face cache); skipped otherwise.
 """
 
 from __future__ import annotations
@@ -168,6 +168,38 @@ def test_decoded_spans_are_whole_characters_and_rejoin_to_the_text(renderer: Ren
     spans = [data[start:end] for start, end in zip(bounds, bounds[1:])]
     assert all("\ufffd" not in span.decode() for span in spans)
     assert b"".join(spans) == data
+
+
+@pytest.fixture(scope="module")
+def glm_renderer() -> RenderersRenderer:
+    try:
+        return RenderersRenderer("zai-org/GLM-5.3", size=1)
+    except Exception as error:  # noqa: BLE001 - no network and no cache
+        pytest.skip(f"tokenizer unavailable: {error}")
+
+
+async def test_parallel_tool_results_bridge(glm_renderer: RenderersRenderer) -> None:
+    """GLM 5.3 orders the results of parallel calls by the calls' ids, so bridging them needs those ids."""
+    from renderers.base import load_tokenizer
+
+    tokenizer = load_tokenizer(glm_renderer.name)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": {}}}]
+    completion = tokenizer.encode(
+        "hmm</think><tool_call>search</tool_call><tool_call>search</tool_call><|observation|>",
+        add_special_tokens=False,
+    )
+
+    async with token_stack(completion=lambda prompt, sampling: completion) as stack:
+        stack.server.backend.renderer = glm_renderer  # type: ignore[attr-defined]
+        created = await stack.create()
+        llm = client(created["base_url"])
+        first = await llm.chat.completions.create(model="policy", messages=[user("q")], tools=tools)
+        reply = first.choices[0].message.model_dump(exclude_none=True)
+        results = [{"role": "tool", "tool_call_id": call["id"], "content": "found"} for call in reply["tool_calls"]]
+        assert len(results) == 2
+        await llm.chat.completions.create(model="policy", messages=[user("q"), reply, *results], tools=tools)
+
+        assert (await stack.finish(created["id"]))["unbridged_calls"] == 0
 
 
 # One model per multimodal family the `renderers` library renders, and whether it can encode that family's

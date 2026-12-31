@@ -75,6 +75,7 @@ from skyrl.train.utils.trainer_utils import (
     GLOBAL_STEP_PREFIX,
     cleanup_old_checkpoints,
     extract_step_from_path,
+    restored_pass_batches,
     validate_consistency_for_latest_checkpoint,
 )
 from skyrl.train.utils.utils import ResolvedPlacementGroup, Timer
@@ -833,6 +834,10 @@ class SFTTrainer:
         # and namespace the eval metrics as ``eval/{name}/...``.
         self.eval_dataloaders: list[tuple[str, StatefulDataLoader]] | None = None
         self._checkpoint_dataloader_state: dict | None = None
+        # Step whose async checkpoint write is still in flight: its `latest` marker is
+        # written only once the write is finalized (see `_commit_pending_checkpoint`).
+        self._pending_ckpt_step: int | None = None
+        self._train_dataloader_state_restored = False
         self.global_step = 0
         # running count of total non-padding tokens trained on
         self._total_tokens_processed = 0
@@ -1606,6 +1611,7 @@ class SFTTrainer:
                 with io.open_file(dataloader_state_path, "rb") as f:
                     dataloader_state = torch.load(f, map_location="cpu", weights_only=False)
                 self.train_dataloader.load_state_dict(dataloader_state)
+                self._train_dataloader_state_restored = True
                 logger.info("Restored train dataloader state")
             except Exception as e:
                 logger.warning(f"Failed to restore dataloader state: {e}")
@@ -2022,7 +2028,16 @@ class SFTTrainer:
         # epoch boundary (StopIteration). Custom samplers that span the whole
         # run in one pass therefore never re-create the iterator, preserving
         # their state across the (conceptual) epoch boundaries.
-        data_iter = iter(self.train_dataloader)
+        #
+        # A restored pass has no batches left when the checkpoint was saved on the last batch of
+        # an epoch. Training then starts on the next pass, without counting another epoch end.
+        data_iter = None
+        if self._train_dataloader_state_restored:
+            self._train_dataloader_state_restored = False
+            if self.global_step <= num_steps:
+                data_iter = restored_pass_batches(self.train_dataloader)
+        if data_iter is None:
+            data_iter = iter(self.train_dataloader)
 
         collate_ahead_enabled = self.sft_cfg.async_batch_collation
         async_collator: Optional[AsyncBatchCollator] = (
@@ -2196,9 +2211,9 @@ class SFTTrainer:
                 logger.info(f"Saving final HF model at step {final_step}")
                 self.save_hf_model()
 
-        # Drain any in-flight async checkpoint write before teardown. Unconditional:
-        # a save may have happened outside the periodic path. No-op when nothing is pending.
-        self.dispatch.finalize_pending_saves("policy")
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
 
         # Final eval pass (skip if the last step already ran eval).
         # NOTE: The last in-loop tracker.log(..., commit=True) at step=num_steps
@@ -2234,12 +2249,15 @@ class SFTTrainer:
 
     def save_checkpoint(self) -> str:
         """Save a checkpoint at the given step. Returns the checkpoint folder path."""
+        # The previous save's async write must be durable before it becomes `latest`.
+        self._commit_pending_checkpoint()
+
         step = self.global_step
         global_step_folder = os.path.join(self.sft_cfg.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
         policy_save_dir = os.path.join(global_step_folder, "policy")
         io.makedirs(global_step_folder, exist_ok=True)
         logger.info(f"Saving checkpoint at step {step} to {global_step_folder}")
-        self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
+        complete = self.dispatch.save_checkpoint("policy", policy_save_dir, self.tokenizer)
 
         # Save train dataloader state (sampler position) for resume.
         if self.train_dataloader is not None:
@@ -2266,15 +2284,33 @@ class SFTTrainer:
             torch.save(trainer_state, f)
         logger.info(f"Saved trainer state to {trainer_state_path}")
 
+        # Mark a checkpoint as latest only once its write is complete: now for a synchronous save,
+        # otherwise when `_commit_pending_checkpoint` finalizes it (next save or end of training).
+        if complete:
+            self._mark_latest_checkpoint(step)
+        else:
+            self._pending_ckpt_step = step
+            logger.info(f"Checkpoint for step {step} is being written in the background to: {global_step_folder}")
+        return global_step_folder
+
+    def _commit_pending_checkpoint(self) -> None:
+        """Wait for any in-flight async checkpoint write, then mark its step as the latest."""
+        self.dispatch.finalize_pending_saves("policy")
+        if self._pending_ckpt_step is not None:
+            step, self._pending_ckpt_step = self._pending_ckpt_step, None
+            self._mark_latest_checkpoint(step)
+
+    def _mark_latest_checkpoint(self, step: int) -> None:
+        """Point ``latest_ckpt_global_step.txt`` at a fully written checkpoint and prune older ones."""
         # Atomic tracking -- write this last after all saves succeed
         latest_file = os.path.join(self.sft_cfg.ckpt_path, "latest_ckpt_global_step.txt")
         with io.open_file(latest_file, "w") as f:
             f.write(str(step))
-        logger.info(f"Checkpoint saved for global_step_{step}")
+        checkpoint_folder = os.path.join(self.sft_cfg.ckpt_path, f"{GLOBAL_STEP_PREFIX}{step}")
+        logger.info(f"Checkpoint saved for step {step} to: {checkpoint_folder}")
 
         # Clean up old checkpoints after successful save
         cleanup_old_checkpoints(self.sft_cfg.ckpt_path, self.sft_cfg.max_ckpts_to_keep)
-        return global_step_folder
 
     def save_hf_model(self):
         """Save policy weights in HuggingFace format.

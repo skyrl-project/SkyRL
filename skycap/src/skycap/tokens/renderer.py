@@ -88,6 +88,7 @@ class TokenRenderer(Protocol):
         new_messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None,
         previous_media: Sequence[Media] = (),
+        previous_tool_call_ids: Sequence[str | None] = (),
     ) -> Rendered | None: ...
 
     def features(self, media: Sequence[Media]) -> dict[str, Any]: ...
@@ -237,6 +238,7 @@ class RenderersRenderer:
         with self._checkout() as (renderer, loaded):
             self._stop_ids = [int(t) for t in renderer.get_stop_token_ids()]
             self.multimodal = is_multimodal(renderer)
+            self._takes_tool_call_ids = bool(getattr(renderer, "supports_previous_tool_call_ids", False))
             template = getattr(loaded, "chat_template", None)
         if isinstance(template, dict):
             template = template.get("default")
@@ -271,11 +273,16 @@ class RenderersRenderer:
         new_messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None,
         previous_media: Sequence[Media] = (),
+        previous_tool_call_ids: Sequence[str | None] = (),
     ) -> Rendered | None:
-        """``previous_media`` are the previous prompt's items, which a template that numbers images counts on."""
+        """``previous_media`` are the previous prompt's items, which a template that numbers images counts on.
+        ``previous_tool_call_ids`` are the previous assistant message's tool-call ids, in order, which a
+        renderer that declares ``supports_previous_tool_call_ids`` uses to bridge tool results."""
         extra: dict[str, Any] = {}
         if self.multimodal:
             extra["previous_multi_modal_data"] = _multi_modal_data(previous_media)
+        if self._takes_tool_call_ids:
+            extra["previous_tool_call_ids"] = list(previous_tool_call_ids)
         with self._checkout() as (renderer, _):
             out = renderer.bridge_to_next_turn(
                 list(previous_prompt),

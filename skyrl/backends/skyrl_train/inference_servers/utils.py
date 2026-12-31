@@ -200,6 +200,29 @@ def _uses_lora_weight_sync(cfg: SkyRLTrainConfig) -> bool:
     return True
 
 
+# Parameters the trainer never sends, by HF model_type, as vLLM parameter-name globs. vLLM keeps them
+# across level-2 sleep and does not require weight updates to resend them (``sleep_preserve_parameter_names``);
+# otherwise level-2 sleep discards them and its direct reload rejects every update that leaves them out.
+FROZEN_INFERENCE_PARAMS = {
+    # Qwen3.8-Flash-Next / Qwen4: the PLE n-gram table and its hashing buffers stay frozen in the trainer
+    # (patches/megatron/qwen4_exp) and are never exported.
+    "qwen4_exp": ["*.ple.ple_embedding.*"],
+    "qwen4_moe": ["*.ple.ple_embedding.*"],
+}
+
+
+def _frozen_inference_params(model_path: str) -> List[str]:
+    """``FROZEN_INFERENCE_PARAMS`` for this checkpoint's model_type ([] if its config cannot be read)."""
+    from transformers import AutoConfig
+
+    try:
+        hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    except Exception as exc:  # vLLM reports an unreadable checkpoint itself, at engine start
+        logger.debug(f"Could not read the HF config of {model_path!r}: {exc}")
+        return []
+    return list(FROZEN_INFERENCE_PARAMS.get(getattr(hf_config, "model_type", None), ()))
+
+
 def _moe_router_topk(model_path: str) -> Optional[int]:
     """Number of experts routed per token from the HF config, or None for a dense model."""
     from transformers import AutoConfig
@@ -396,6 +419,10 @@ def build_vllm_cli_args(cfg: SkyRLTrainConfig) -> Namespace:
         args.speculative_config = spec_cfg
         logger.info(f"vLLM speculative decoding enabled: speculative_config={spec_cfg}")
 
+    frozen = _frozen_inference_params(cfg.trainer.policy.model.path)
+    if frozen and hasattr(args, "sleep_preserve_parameter_names"):
+        args.sleep_preserve_parameter_names = list(args.sleep_preserve_parameter_names or []) + frozen
+
     engine_kwargs = get_config_as_dict(ie_cfg.engine_init_kwargs)
     _validate_logprobs_mode(engine_kwargs, context="generator.inference_engine.engine_init_kwargs")
     _apply_serialized_fp8_weight_sync_defaults(
@@ -548,6 +575,7 @@ def build_router_args(
     decode_urls: Optional[List[str]] = None,
     prefill_bootstrap_ports: Optional[List[int]] = None,
     pd_kv_connector: Optional[str] = None,
+    policy: str = "consistent_hash",
 ):
     """Build ``RouterArgs`` for vllm-router from SkyRL config.
 
@@ -569,6 +597,7 @@ def build_router_args(
             for its engine_id and injects transfer ids per request.
         pd_kv_connector: vllm-router PD transfer flavor: ``"nixl"``
             (pull-based, default) or ``"mooncake"`` (push-based).
+        policy: Routing policy for uniform (non-PD) routing.
 
     Returns:
         A populated ``RouterArgs`` instance.
@@ -588,7 +617,7 @@ def build_router_args(
     kwargs: Dict[str, Any] = dict(
         host=default_bind_host(get_node_ip()),
         port=port,
-        policy="consistent_hash",
+        policy=policy,
     )
 
     if is_pd:

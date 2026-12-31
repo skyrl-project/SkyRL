@@ -17,7 +17,7 @@ from loguru import logger
 from packaging import version
 from torch import distributed as dist
 from torch import optim
-from transformers.trainer import get_scheduler
+from transformers.optimization import get_scheduler
 
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     CPUOffloadPolicy,
@@ -370,8 +370,8 @@ class FSDPStrategy(DistributedStrategy):
         client_state={},
         tag=None,
         tokenizer=None,
-    ):
-        """Save model checkpoint for FSDP"""
+    ) -> bool:
+        """Save model checkpoint for FSDP. Always synchronous, so returns ``True``."""
         import warnings
 
         if node_local_rank == 0:
@@ -453,6 +453,7 @@ class FSDPStrategy(DistributedStrategy):
         dist.barrier()
         device_module().synchronize()
         self.print(f"[rank-{rank}]: Checkpoint saved to {ckpt_dir}")
+        return True
 
     def load_checkpoint(
         self,

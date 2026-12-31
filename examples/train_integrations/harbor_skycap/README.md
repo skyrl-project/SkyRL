@@ -21,8 +21,11 @@ uv run --isolated --extra fsdp --extra harbor --extra skycap \
   generator.inference_engine.served_model_name=policy \
   generator.step_wise_trajectories=true generator.merge_stepwise_output=false \
   trainer.algorithm.max_seq_len=32768 \
-  data.train_data="['/path/to/harbor/tasks']"
+  data.train_data="['/path/to/harbor/tasks']" \
+  trainer.eval_interval=-1
 ```
+
+`trainer.eval_interval=-1` turns eval off; [Eval](#eval) says how to run it.
 
 The rest of the configuration is the sibling's: `harbor_trial_config` holds
 Harbor's `TrialConfig`, with defaults from `../harbor/harbor_trial_config/default.yaml`.
@@ -31,6 +34,29 @@ the idle TTL, the renderer pool size, which paths train and how agents inside
 remote sandboxes reach skycap ([below](#agents-inside-remote-sandboxes)).
 skycap renders every prompt, so `generator.chat_template_kwargs` (e.g.
 `generator.chat_template_kwargs.reasoning_effort=0.9`) goes to its renderer.
+
+### Eval
+
+With `data.val_data` set and `trainer.eval_interval > 0`, SkyRL's eval runs its
+trials through the same generator. Two things differ from training:
+
+- **Each trial is scored on its own.** In training, `harbor/masking.py` masks a
+  task's whole group when one of its trials failed, or when at least
+  `generator.timeout_mask_instance_fraction` (0.25) of them timed out; below that,
+  only the timed-out trials are masked. In eval, a trial that timed out or failed
+  scores 0 alone, and the task's other trials keep their rewards. The counts reach
+  W&B as `eval/all/generate/skycap/num_timeout_trajectories` and
+  `eval/all/generate/skycap/num_error_trajectories`.
+- **Eval samples with `generator.sampling_params`.** skycap applies them to every
+  call, so the trainer's logprobs match what was sampled. The entrypoint raises at
+  startup when `generator.eval_sampling_params` differ in temperature, top_p, top_k
+  or min_p.
+
+The trials of both phases go to `<trials_dir>/<phase>/global_step_<N>/`, so a
+step's held-out trajectories can be read apart from its training ones.
+
+Eval metrics are grouped by the directories in `data.val_data`
+(`eval/<directory name>/avg_score`, `pass_at_<n>`).
 
 ## Which paths train
 
@@ -97,6 +123,140 @@ generator stops the run instead of taking zero-gradient steps. Each trial's
 `exception.txt` and agent logs under
 `harbor_trial_config.trials_dir` say why. `skycap.check_first_batch=false`
 skips the check, e.g. for an agent that never calls the model.
+
+## Ray sandboxes
+
+`run_codecontests.sh` with `SANDBOX=ray` needs no provider account. It runs each
+trial in a gVisor sandbox on the run's own Ray cluster, through
+`skyrl.integration.ray_sandbox`. The node needs Ray >= 2.61 and the tools in
+[Ray's sandbox docs](https://docs.ray.io/en/latest/core/sandboxes.html);
+`docker/Dockerfile.ray-sandbox` builds such a node image. Every task runs in one
+prebuilt image (`RAY_SANDBOX_IMAGE`), and each sandbox reserves `RAY_SANDBOX_CPUS`
+of the node's CPUs.
+
+To run the sandboxes on CPU nodes next to a GPU node, start each CPU node with
+`ray start --address=<head> --resources='{"sandbox": 1000}'` and the GPU node with
+`--resources='{"trainer": 1}'`. Then join that cluster and request those resources:
+
+```bash
+RAY_ADDRESS=auto SANDBOX=ray bash examples/train_integrations/harbor_skycap/run_codecontests.sh \
+  harbor_trial_config.environment.kwargs.resources.sandbox=0.001 \
+  controller_resources.trainer=0.001
+```
+
+`controller_resources` keeps the training controller and the skycap servers on the
+GPU node. Without it, Ray can place them on a CPU node.
+
+The training controller reads the tasks and writes the run's files, so it must see
+the paths that the script prepares. Run the script on the GPU node, or set
+`DATA_ROOT` and `OUTPUT_ROOT` to storage that the nodes share. The sandbox nodes don't
+need these files.
+
+A Ray sandbox with network reaches the public internet only, not the cluster.
+For an installed agent, expose skycap at the node's address and add skycap's
+ports there to the sandbox's allowlist. `internet` means public addresses only.
+Server `i` listens on port `11500 + i`, so this is for two servers:
+
+```bash
+  skycap.exposure.type=external_host skycap.exposure.kwargs.host=$NODE_IP \
+  "harbor_trial_config.environment.kwargs.cidr_allowlist=[internet,$NODE_IP:11500-11501]"
+```
+
+## Fully-async training
+
+`trainer.fully_async.enabled=true` trains with SkyRL's fully-async trainer
+(`skyrl/train/fully_async_trainer.py`, [tutorial](../../../docs/content/docs/tutorials/fully_async.mdx))
+instead of the synchronous one. The inference engines get GPUs of their own and
+keep generating while the policy trains: one group (one task's
+`generator.n_samples_per_prompt` trials) per `generate` call, up to
+`trainer.fully_async.max_staleness_steps` policy versions old, with weight syncs
+pausing and resuming the requests in flight.
+`trainer.fully_async.sample_full_batch=true` (with
+`trainer.algorithm.zero_variance_filter=true`) drops groups whose trials all
+scored the same and keeps sampling until a batch is full.
+
+```bash
+  trainer.strategy=megatron trainer.placement.colocate_all=false \
+  trainer.fully_async.enabled=true trainer.fully_async.max_staleness_steps=4 \
+  trainer.fully_async.num_parallel_generation_workers=8 \
+  trainer.fully_async.sample_full_batch=true trainer.algorithm.zero_variance_filter=true \
+  trainer.train_batch_size=8 trainer.policy_mini_batch_size=8 \
+  trainer.algorithm.policy_loss_type=dppo generator.batched=false \
+  generator.rate_limit.enabled=true generator.rate_limit.max_concurrency=128
+```
+
+- **Requirements** are the trainer's: `train_batch_size == policy_mini_batch_size`,
+  `generator.batched=false`, no `dynamic_sampling`, a loss on rollout logprobs (`dppo`, `rollout_is`, ...; skycap
+  returns them), training and inference on separate GPUs, and
+  `policy_mini_batch_size <= num_parallel_generation_workers <= policy_mini_batch_size * (max_staleness_steps + 1)`.
+  harbor_skycap itself doesn't support `skycap.include_images` under async yet, and refuses it.
+- **Concurrency is counted twice.** `num_parallel_generation_workers` counts groups,
+  so 8 workers at 32 samples per prompt start up to 256 trials.
+  `generator.rate_limit.max_concurrency` caps the trials (sandboxes). A group whose
+  trials wait on the limiter still holds its worker slot, so set the two together.
+- **Prefix cache.** skycap salts every engine call of a trajectory with the weight
+  version its trial started under (`generator.use_cache_salt`, below), so no trial
+  reuses prefix blocks computed under an older version than its start. The KV of a trajectory's
+  earlier turns is kept across a weight sync unless
+  `trainer.fully_async.clear_kv_cache_on_weight_sync=true`.
+- **`skycap.check_first_batch`** checks the first `train_batch_size` groups to start, not the
+  first call, so one task that fails for its own reasons doesn't stop the run. It waits for all of
+  them: groups that fail fast finish first and would otherwise stand in for the batch.
+- **The W&B record index** lists in each step the groups that step trained or
+  dropped, whichever step generated them.
+
+## Codex
+
+Harbor's `codex` agent runs Codex with its defaults, which skycap can't serve
+(the WebSocket transport, tools that aren't functions, unmarked retries), so the
+generator refuses it.
+[`SkycapCodex`](../../../skyrl/integration/harbor_skycap/codex.py) runs Codex
+through a provider of its own at the trajectory's URL: function tools only, no
+retries, no WebSocket.
+skycap answers its Responses calls with parsed replies whatever
+`skycap.use_raw_content` says, since that API carries reasoning as items of its
+own. Codex calls the model from its sandbox, so it needs an exposure (above).
+Select it by import path, with the name cleared, since Harbor runs a known agent
+name before an import path:
+
+```bash
+  harbor_trial_config.agent.name=null \
+  harbor_trial_config.agent.import_path=skyrl.integration.harbor_skycap.codex:SkycapCodex \
+  harbor_trial_config.agent.kwargs.context_window=<the engine's max_model_len> \
+  skycap.exposure.type=cloudflare
+```
+
+`SkycapCodex` installs the Codex release its settings were validated with
+(`CODEX_VERSION`); `harbor_trial_config.agent.kwargs.version` names another.
+Codex's config keys aren't a stable API, so check a new release before bumping it.
+
+Codex has no metadata for open-weight models, and without it Codex leaves out
+its `apply_patch` tool while its instructions still tell the model to use it.
+`SkycapCodex` gives each trial's Codex a model catalog entry for the served
+model: Codex's fallback metadata with `apply_patch` on, carrying the release's
+own instructions (`prompt.md`). The driver fetches them from
+`raw.githubusercontent.com` once per process; when that fails, the trial fails.
+With the version set to `null`, Harbor installs the latest Codex and the
+instructions come from Codex's `main` branch, with a warning.
+
+Codex leaves its `update_plan` tool off by default, and leaves that tool's
+guidance out of its own instructions, but it sends a catalog's instructions
+unedited. `SkycapCodex` therefore makes the same edit before writing the entry,
+so the model gets the instructions it gets without a catalog, plus `apply_patch`.
+
+`harbor_trial_config.agent.kwargs.agents_md=<a local file>` gives Codex that
+file as its global `AGENTS.md` (in `CODEX_HOME`, outside the task's workspace),
+which Codex sends the model as a user message ahead of the task.
+`run_codecontests.sh` passes [`codecontests_codex_instructions.md`](codecontests_codex_instructions.md):
+how to create a file with `apply_patch`, to run the solution on the example,
+and to act through tool calls, the most common ways Codex's trials failed on
+CodeContests. With `AGENT=codex` it also trains with
+`trainer.algorithm.loss_reduction=prompt_mean`, so a task whose trials loop
+for a hundred turns doesn't take most of the update. On Megatron it sets
+`trainer.fused_lm_head_logprob=true` and
+`trainer.policy.megatron_config.empty_cuda_cache=true`: without them, Codex's
+batches of about 100 rows of 32k tokens ran out of GPU memory at step 1 on
+Qwen3-8B and 2 H100s.
 
 ## Sharing a sandbox provider
 
@@ -186,7 +346,7 @@ non-zero only when it pulled nothing.
 
 What's imposed on every call:
 - **Sampling:** `generator.sampling_params` (`temperature`, `top_p`, `top_k`, `min_p`), since the trainer computes logprobs with them.
-- **`cache_salt`:** derived from the policy's weight version. It rides in the request body and skycap forwards it.
+- **`cache_salt`:** derived from the policy's weight version when the trial starts, after the rate limiter lets it in (`generator.use_cache_salt`). The generator puts it in the trajectory's `meta`, and skycap sends it with every engine call of that trajectory. skycap prefers a `cache_salt` in a request body, which would undo the per-version salt, so the generator refuses a trial config that sets one (`harbor_trial_config.agent.kwargs.llm_kwargs.extra_body.cache_salt`).
 - **Session id:** the trajectory id, sent to the router as `X-Session-ID`.
 
 Masking is the sibling's, from the same function (`skyrl/integration/harbor/masking.py`):
@@ -202,6 +362,25 @@ Advantage estimators that compare an instance's trials (`grpo`, `rloo`, `maxrl`)
 reward 0. `trainer.algorithm.zero_variance_filter` ignores masked trials, so it drops a group whose other trials
 all have the same reward.
 
+Two switches, both off by default, score a rollout that hit a limit as a failure instead:
+- **`generator.train_timeouts=true`:** an agent timeout or a verifier timeout (`VerifierTimeoutError`) trains at
+  reward 0 and masks nothing; `timeout_mask_instance_fraction` no longer applies. An agent timeout that skycap
+  captured nothing usable from counts as a 0 in its instance and trains nothing; a verifier timeout's agent
+  finished, so a failed capture is an error there, as for any graded trial. Counted in
+  `generate/skycap/num_timeout_trajectories` and `num_verifier_timeout_trajectories`. Harbor's
+  `VerifierTimeoutError` also covers a separate verifier environment that doesn't start within the environment's
+  build timeout, so that trains at 0 too. Harbor keeps only a trial's first exception: after an agent that exited
+  non-zero, a verifier timeout is invisible and the trial stays an error (retried, then masked). In a multi-step
+  task Harbor records timeouts on the step, not the trial, so neither the switch nor the default masking sees them:
+  the trial is graded on its steps' rewards.
+- **`generator.require_submission=true`:** a trial whose agent reports it never submitted scores 0, whatever the
+  verifier says (Harbor grades every trial). The agent reports it on the `AgentContext` its `run` gets, whose
+  `metadata` starts as `None`: `context.metadata = {**(context.metadata or {}), "submitted": submitted}` (in a
+  multi-step task, the last step's report counts). Harbor's own agents don't report it. An agent that failed
+  (in a multi-step task, any step that failed) and reported nothing didn't submit; one that ran cleanly and
+  reported nothing stops the run with an error naming the switch. Counted in
+  `generate/skycap/num_unsubmitted_trajectories`.
+
 R3 (rollout routing replay) needs
 `generator.inference_engine.enable_return_routed_experts=true` and
 `trainer.policy.megatron_config.moe_enable_routing_replay=true`, with Megatron
@@ -214,7 +393,6 @@ counted in `generate/skycap/num_missing_route_trajectories`.
 
 - **Sampler support** (`enable_return_sample_support_set`) is passed through,
   padded to `top_k`.
-- **No W&B record index under the fully-async trainer.** It fires no callbacks.
 
 ## Tests
 

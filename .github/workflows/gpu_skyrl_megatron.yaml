@@ -46,7 +46,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [megatron_dir, other]
+        # The 6h cap below includes the wait for GPUs, so keep each shard well under it.
+        shard: [megatron_worker, megatron_dir, other]
     # GitHub-hosted runners cap a job at 6h; the Anyscale run timeout below (21000s)
     # leaves ~10 min of that for checkout, setup and submission.
     timeout-minutes: 360
@@ -58,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The Anyscale job uploads this working dir, so we need the PR head.
           # Fork code only reaches here after a maintainer applies the gating
           # label above; don't leave the base repo token on disk for it.

@@ -90,6 +90,7 @@ def start_servers(
     num_servers: int,
     num_cpus_per_server: float,
     placement_strategy: str,
+    resources_per_server: Optional[Dict[str, float]] = None,
     record_dir: Optional[str],
     ttl: float,
     exposure: Optional[str] = None,
@@ -101,11 +102,13 @@ def start_servers(
     ``settings`` are ``skycap.CaptureService``'s options (``upstream_url``, ``tokenizer``, sampling, ...).
     ``exposure`` names a ``skycap.exposure`` way in for agents in remote sandboxes, built in each actor
     with ``exposure_kwargs``; for ``external_host``, server ``i`` gets ``port + i``.
+    ``resources_per_server`` are custom Ray resources each server also reserves, to choose its nodes.
     ``sample_support_logprobs`` asks the engine for the sampler's logprob of each support member.
     """
     if num_servers < 1:
         raise ValueError("skycap.num_servers must be at least 1")
-    pg = placement_group([{"CPU": num_cpus_per_server}] * num_servers, strategy=placement_strategy)
+    bundle = {"CPU": num_cpus_per_server, **(resources_per_server or {})}
+    pg = placement_group([bundle] * num_servers, strategy=placement_strategy)
     ray.get(pg.ready())
     actors = [
         SkycapServerActor.options(

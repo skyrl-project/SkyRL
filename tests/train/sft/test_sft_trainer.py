@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from skyrl.train.config.sft_config import (
     SFTConfig,
     SFTPlacementConfig,
@@ -85,3 +87,47 @@ def test_sft_run_eval_opts_out_of_per_token_outputs(mock_dispatch):
     for call in mock_dispatch.forward.call_args_list:
         assert call.kwargs["loss_fn"] == "cross_entropy"
         assert call.kwargs["return_per_token_outputs"] is False
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_save_checkpoint_marks_latest_only_once_write_is_durable(mock_dispatch, tmp_path, in_flight):
+    """An async save's step becomes `latest` (and old checkpoints are pruned) only after it is finalized."""
+    trainer = _build_minimal_trainer(mock_dispatch)
+    trainer.sft_cfg.ckpt_path = str(tmp_path)
+    trainer.sft_cfg.max_ckpts_to_keep = 1
+    trainer.train_dataloader = None
+    mock_dispatch.save_checkpoint.return_value = not in_flight
+    latest = tmp_path / "latest_ckpt_global_step.txt"
+
+    def read_latest():
+        return latest.read_text() if latest.exists() else None
+
+    # Record what `latest` said each time a pending write was finalized.
+    latest_at_finalize = []
+    mock_dispatch.finalize_pending_saves.side_effect = lambda model: latest_at_finalize.append(read_latest())
+
+    trainer.global_step = 1
+    trainer.save_checkpoint()
+    assert read_latest() == (None if in_flight else "1")
+
+    trainer.global_step = 2
+    trainer.save_checkpoint()
+    if in_flight:
+        # Step 1 was finalized before it became `latest`; step 2 is still being written, so it is
+        # neither `latest` nor counted when pruning: step 1 survives max_ckpts_to_keep=1.
+        assert latest_at_finalize[-1] is None
+        assert read_latest() == "1"
+        assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_1", "global_step_2"]
+    else:
+        assert read_latest() == "2"
+
+    # With a write in flight, the next save finalizes step 2, marks it `latest`, then prunes step 1.
+    trainer.global_step = 3
+    trainer.save_checkpoint()
+    if in_flight:
+        assert latest_at_finalize[-1] == "1"
+        assert read_latest() == "2"
+        assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_2", "global_step_3"]
+    else:
+        assert read_latest() == "3"
+        assert [p.name for p in tmp_path.glob("global_step_*")] == ["global_step_3"]
