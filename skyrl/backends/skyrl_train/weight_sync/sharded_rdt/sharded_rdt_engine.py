@@ -752,7 +752,6 @@ class SkyRLShardedRDTWeightTransferEngine(
         )
 
         self.drain_pending()
-        # Not in drain_pending: shutdown drains too, with no sync to check.
         self._raise_trailer_mismatches()
         with torch.device(self.device):
             finalize_layerwise_reload(self.model, self.model_config)
