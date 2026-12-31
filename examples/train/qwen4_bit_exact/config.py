@@ -101,6 +101,11 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
     if lora_cfg.rank > 0:
         mc.transformer_config_kwargs["qwen4_bit_exact_merge_lora"] = bool(mc.lora_config.merge_lora)
         mc.transformer_config_kwargs["qwen4_bit_exact_max_lora_rank"] = int(lora_cfg.max_lora_rank or lora_cfg.rank)
+        if not mc.lora_config.merge_lora and "experts" in (engine_kwargs.get("lora_target_modules") or []):
+            raise ValueError(
+                f"{name} does not support 'experts' in engine_init_kwargs.lora_target_modules: with it, the engines run "
+                "all requests on another MoE kernel, which the trainer does not reproduce yet"
+            )
     # SkyRL sends min_tokens=1 by default. vLLM then masks the stop tokens for the first generated token, and the
     # logprob it reports for that token is over the masked distribution, which the trainer does not reproduce.
     min_tokens = (cfg.generator.sampling_params.additional_kwargs or {}).get("min_tokens")

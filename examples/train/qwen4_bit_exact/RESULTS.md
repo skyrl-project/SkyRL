@@ -1,6 +1,6 @@
 # Engine kernels and GPU results
 
-The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0` of https://github.com/xinyuangui2/vllm. The
+The kernels are in the vLLM fork branch `qwen4-bit-exact-expert-lora-v0.36.0` of https://github.com/xinyuangui2/vllm. The
 root `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
 vLLM `v0.36.0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
 does not depend on the batch, on prefill vs decode, or on chunking.
@@ -109,6 +109,28 @@ in_proj out_proj *.shared_experts.linear_fc1 *.shared_experts.linear_fc2`). With
 - adapter requests, base requests and a mixed batch each give 0 mismatches (decode vs prefill, concurrency 1 vs 32);
 - requests in a mixed batch have the bits they have in a batch of their own kind;
 - base requests have the bits of an engine started without LoRA.
+
+### LoRA on the routed experts (engine only)
+
+With `experts` in `lora_target_modules`, the engine runs `TrtLlmBf16LoRAExperts` for all requests, with and without an
+adapter. The patch makes this path batch invariant. The trainer does not reproduce it yet, so `config.py` rejects this
+setting.
+
+GPU results (one B200, full model, random rank-4 expert adapters, random prompts, 96 requests). They are from the same
+two commits on the v0.36.0rc0 fork. The v0.36.0 branch is not tested on a GPU yet.
+
+- Decode vs prefill at concurrency 32 and 1: 0 / 24,576 mismatches for base requests and for a batch of base requests
+  and two adapters.
+- `tests/lora/test_trtllm_bf16_lora_batch_invariant.py` of the fork passes for expert ranks 4, 8, 16 and 32.
+- The bits differ from `TrtLlmBf16ExpertsMonolithic`, also for base requests.
+
+| engine | decode, base requests | decode, adapters | prefill, base requests | prefill, adapters |
+|---|---|---|---|---|
+| without `experts` | 5,868 tok/s | - | 99.1k tok/s | - |
+| with `experts` | 5,794 tok/s | 3,914 tok/s | 92.3k tok/s | 43.5k tok/s |
+| with `experts`, without the patch (`TritonExperts`) | 4,876 tok/s | 3,539 tok/s | 73.2k tok/s | 37.9k tok/s |
+
+In the adapter columns, two of three requests use an adapter, and the adapters cover only the routed experts.
 
 With `experts` in `lora_target_modules` the MoE moves to `TritonExperts` with `FusedMoEWithLoRA`. That engine is
 also self-consistent (0 mismatches), but its base path differs from the engine without LoRA, and the trainer does

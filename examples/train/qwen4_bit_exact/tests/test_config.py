@@ -49,6 +49,11 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
     assert kwargs["qwen4_bit_exact_merge_lora"] is False and kwargs["qwen4_bit_exact_max_lora_rank"] == 16
 
+    # LoRA slots on the routed experts move all requests to an MoE kernel that the trainer does not reproduce.
+    cfg.generator.inference_engine.engine_init_kwargs["lora_target_modules"] = ["q_proj", "experts"]
+    with pytest.raises(ValueError, match="'experts'"):
+        apply_bit_exact_cfg(cfg)
+
     # Engines spread over GPUs by data and expert parallel; the trainer learns the engine EP size.
     cfg = _bit_exact_cfg()
     cfg.generator.inference_engine.data_parallel_size = 8
