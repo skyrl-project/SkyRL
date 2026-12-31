@@ -123,6 +123,18 @@ def download_file(cloud_path: str, local_path: str) -> None:
         fs.get_file(cloud_path, local_path)
 
 
+def upload_file(local_path: str, cloud_path: str) -> None:
+    """Upload a single local file to cloud storage."""
+    if not is_cloud_path(cloud_path):
+        raise ValueError(f"Destination must be a cloud path, got: {cloud_path}")
+
+    fs = _get_filesystem(cloud_path)
+    if cloud_path.startswith("s3://"):
+        call_with_s3_retry(fs, fs.put_file, local_path, fs._strip_protocol(cloud_path))
+    else:
+        fs.put_file(local_path, cloud_path)
+
+
 def upload_directory(local_path: str, cloud_path: str) -> None:
     """Upload a local directory to cloud storage."""
     if not is_cloud_path(cloud_path):
