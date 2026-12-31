@@ -337,7 +337,7 @@ class SkyRLShardedRDTWeightTransferEngine(
     _checksum = False
     _sync_id: int | None = None
     # This sync's (chunk, ``read_trailer`` result on the GPU), appended by the
-    # scatter thread and read once in drain_pending, after that thread is joined.
+    # scatter thread and read once in finish_weight_update, after that thread is joined.
     _trailer_checks: "list[tuple[_Chunk, torch.Tensor]]" = []
 
     def __init__(
@@ -752,6 +752,8 @@ class SkyRLShardedRDTWeightTransferEngine(
         )
 
         self.drain_pending()
+        # Not in drain_pending: shutdown drains too, with no sync to check.
+        self._raise_trailer_mismatches()
         with torch.device(self.device):
             finalize_layerwise_reload(self.model, self.model_config)
             if self._draft is not None:
@@ -1221,7 +1223,6 @@ class SkyRLShardedRDTWeightTransferEngine(
         # One sync iteration fully drained; buffers/registrations are at (or
         # nearer) high-water — the chunk pipeline may issue ahead from now on.
         self._completed_syncs += 1
-        self._raise_trailer_mismatches()
 
     def _dispatch_item(self, item: "_ProcItem") -> None:
         """Hand one chunk item to the background scatter thread.

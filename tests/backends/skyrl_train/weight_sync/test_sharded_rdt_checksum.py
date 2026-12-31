@@ -15,6 +15,11 @@ import torch
 pytest.importorskip("vllm")
 pytestmark = pytest.mark.vllm
 
+from vllm.model_executor.model_loader import reload  # noqa: E402
+
+from skyrl.backends.skyrl_train.patches.vllm import (  # noqa: E402
+    patch_moe_kernel_constants,
+)
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import (  # noqa: E402
     sharded_rdt_trainer as trainer_mod,
 )
@@ -173,8 +178,22 @@ def process_on_cpu(monkeypatch):
     return process
 
 
+@pytest.fixture
+def finish(monkeypatch):
+    """The real ``finish_weight_update``, with vLLM's finalize stubbed out."""
+    monkeypatch.setattr(reload, "finalize_layerwise_reload", lambda model, model_config: None)
+    monkeypatch.setattr(patch_moe_kernel_constants, "restore_moe_kernel_constants", lambda model: None)
+
+    def run(engine):
+        engine.model = engine.model_config = engine._draft = None
+        engine.device = torch.device("cpu")
+        engine.finish_weight_update()
+
+    return run
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
-def test_a_sync_runs_the_check(make_server, process_on_cpu, corrupt):
+def test_a_sync_runs_the_check(make_server, process_on_cpu, finish, corrupt):
     """Through the two methods a sync runs. The check is queued before the slot is released for the next read."""
     server = make_server(checksum=True)
     server.begin_sync(1, [0], 7)
@@ -184,21 +203,22 @@ def test_a_sync_runs_the_check(make_server, process_on_cpu, corrupt):
     engine = _consumer(7)
     assert process_on_cpu(engine, blob, _chunk()) == [1]
     with pytest.raises(RuntimeError, match="checksum mismatch") if corrupt else contextlib.nullcontext():
-        engine.drain_pending()
+        finish(engine)
+    engine.drain_pending()  # shutdown drains again, with no sync to check
 
 
-def test_unchecked_chunks_fail_the_sync():
+def test_unchecked_chunks_fail_the_sync(finish):
     engine = _consumer(7)
     engine._cached_plan = _CallPlan(chunks=[_chunk(0), _chunk(1)], pre_free=[])
     with pytest.raises(RuntimeError, match="checked 0 of 2 chunks"):
-        engine.drain_pending()
+        finish(engine)
 
 
-def test_drain_ignores_checks_when_off():
+def test_finish_ignores_checks_when_off(finish):
     engine = _consumer(None)
     engine._checksum = False
     engine._cached_plan = _CallPlan(chunks=[_chunk()], pre_free=[])
-    engine.drain_pending()
+    finish(engine)
 
 
 def test_off_by_default(make_server):
