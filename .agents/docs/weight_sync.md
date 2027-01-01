@@ -419,6 +419,11 @@ mutable copy of the checkpoint under `local_checkpoint_dir/weights`, replaying e
 its current version up to the target (so a late-joining engine catches up), and applies each
 patch by XOR-ing directly into the mmap'd safetensors files.
 
+The store outlives the processes, while the publisher restarts at version 0 in every trainer
+process. `DeltaTrainerInitInfo.run_id` tells the two apart: the receiver records it in
+`state.json`, and an init carrying a different id restarts the store from base and drops its
+cached deltas. `update_servers` resends the same id, so surviving servers keep their progress.
+
 **Reload.** Only then is generation paused and the local checkpoint reloaded into vLLM via
 `iter_tensors`. Note the delta shrinks the *transfer*, not the reload — the whole checkpoint is
 re-read even for an empty delta. The pause/resume bracket and the prefix-cache reset ride the

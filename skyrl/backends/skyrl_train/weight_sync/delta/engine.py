@@ -32,6 +32,7 @@ class DeltaTransferInitInfo:
     cloud_download_workers: int = 4
     checkpoint_load_format: str = "vllm_multi_thread_safetensors"
     multi_thread_safetensors_max_workers: int = 8
+    run_id: str | None = None
 
 
 @dataclass
@@ -106,6 +107,7 @@ class DeltaWeightTransferEngine(WeightTransferEngine[DeltaTransferInitInfo, Delt
             base_model_path=init_info.base_model_path,
             local_checkpoint_dir=init_info.local_checkpoint_dir,
             cloud_download_workers=init_info.cloud_download_workers,
+            run_id=init_info.run_id,
         )
         self._checkpoint_load_format = init_info.checkpoint_load_format
         self._multi_thread_safetensors_max_workers = init_info.multi_thread_safetensors_max_workers

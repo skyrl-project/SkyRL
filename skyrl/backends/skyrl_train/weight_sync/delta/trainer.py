@@ -17,7 +17,8 @@ in place, so the only one that needs generation stopped.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 import torch
@@ -48,9 +49,9 @@ DELTA_BACKEND = "delta"
 class DeltaTrainerInitInfo(TrainerInitInfo):
     """Trainer-side init info for checkpoint-delta weight sync.
 
-    ``base_model_path``, ``local_checkpoint_dir``, the load format and its worker
-    counts are propagated to the worker at ``trainer_init``; the rest are
-    publisher-side only.
+    ``base_model_path``, ``local_checkpoint_dir``, the load format, its worker
+    counts and ``run_id`` are propagated to the worker at ``trainer_init``; the rest
+    are publisher-side only.
     """
 
     backend: ClassVar[str] = DELTA_BACKEND
@@ -64,6 +65,8 @@ class DeltaTrainerInitInfo(TrainerInitInfo):
     publish_num_workers: Optional[int] = None
     checkpoint_load_format: str = "vllm_multi_thread_safetensors"
     multi_thread_safetensors_max_workers: int = 8
+    # Identifies this publisher's version sequence, which restarts with every trainer process.
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 class DeltaTrainerWeightTransferEngine(SkyrlTrainerCapabilities, TrainerWeightTransferEngine[DeltaTrainerInitInfo]):
@@ -130,6 +133,7 @@ class DeltaTrainerWeightTransferEngine(SkyrlTrainerCapabilities, TrainerWeightTr
             "cloud_download_workers": init_info.cloud_download_workers,
             "checkpoint_load_format": init_info.checkpoint_load_format,
             "multi_thread_safetensors_max_workers": init_info.multi_thread_safetensors_max_workers,
+            "run_id": init_info.run_id,
         }
 
     def skyrl_set_reset_prefix_cache(self, reset: bool) -> None:
