@@ -955,6 +955,10 @@ class SkyRLGymGenerator(GeneratorInterface):
 
         rollout_metrics = get_rollout_metrics(truncated_responses, rewards, env_metrics, env_classes, loss_masks)
 
+        if self.generator_cfg.zero_reward_on_non_stop:
+            # set reward to 0 if the stop reason is not "stop"
+            rewards = self._zero_reward_if_not_stop(rewards, stop_reasons)
+
         if self.generator_cfg.apply_overlong_filtering:
             # set loss mask to 0 if the stop reason is not "stop"
             loss_masks = apply_overlong_filtering(loss_masks, stop_reasons)
