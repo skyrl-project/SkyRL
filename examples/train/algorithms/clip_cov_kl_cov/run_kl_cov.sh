@@ -6,9 +6,9 @@ set -x
 # for improved training stability on GSM8K.
 #
 # Run data preparation first:
-# uv run examples/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
+# uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
 # export WANDB_API_KEY=<your_key_here>
-# bash examples/algorithms/clip_cov_kl_cov/run_kl_cov.sh
+# bash examples/train/algorithms/clip_cov_kl_cov/run_kl_cov.sh
 
 DATA_DIR="$HOME/data/gsm8k"
 NUM_GPUS=4

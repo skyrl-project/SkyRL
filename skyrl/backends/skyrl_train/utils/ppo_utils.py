@@ -433,7 +433,7 @@ class AdvantageEstimatorRegistry(BaseFunctionRegistry):
     AdvantageEstimatorRegistry.register() directly or by using the @register_advantage_estimator
     decorator.
 
-    See examples/algorithms/custom_advantage_estimator for a simple example of how to
+    See examples/train/algorithms/custom_advantage_estimator for a simple example of how to
     register and use custom advantage estimators.
     """
 
@@ -499,7 +499,7 @@ class PolicyLossRegistry(BaseFunctionRegistry):
     PolicyLossRegistry.register() directly or by using the @register_policy_loss
     decorator.
 
-    See examples/algorithms/custom_policy_loss for a simple example of how to
+    See examples/train/algorithms/custom_policy_loss for a simple example of how to
     register and use custom policy loss functions.
     """
 

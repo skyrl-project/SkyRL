@@ -36,5 +36,5 @@ See the bash scripts in this repo to launch training. Take a look at the file of
 To start training, run:
 
 ```bash
-bash examples/text_to_sql/<run_XXX>.sh
+bash examples/train/text_to_sql/<run_XXX>.sh
 ```

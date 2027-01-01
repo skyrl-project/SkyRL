@@ -14,7 +14,7 @@ We assign the following per-turn rewards:
 
 **Per-token credit assignment**: Turn-level rewards are converted to token level by assigning the entire turn reward to the final token of the assistant's response for that turn (all other tokens receive 0). This is how rewards are passed to the trainer.
 
-**Custom advantage estimators**: You can plug in custom advantage estimators to operate on the per-turn rewards via `AdvantageEstimatorRegistry` (e.g., using `@register_advantage_estimator`). See `examples/algorithms/custom_advantage_estimator` for an example.
+**Custom advantage estimators**: You can plug in custom advantage estimators to operate on the per-turn rewards via `AdvantageEstimatorRegistry` (e.g., using `@register_advantage_estimator`). See `examples/train/algorithms/custom_advantage_estimator` for an example.
 
 ## How to run the example
 
@@ -24,7 +24,7 @@ This pulls `openai/gsm8k` from Hugging Face, adds a short instruction and the gr
 
 ```bash
 # Adjust output_dir and max_turns as needed
-uv run examples/turn_level_rewards/gsm8k_multi_turn_dataset.py \
+uv run examples/train/turn_level_rewards/gsm8k_multi_turn_dataset.py \
   --output_dir "$HOME/data/gsm8k_multi_turn" \
   --max_turns 5
 ```
@@ -42,5 +42,5 @@ Modify training config parameters in the training script as needed. Commonly mod
 Then run the training script:
 
 ```bash
-bash examples/turn_level_rewards/run_gsm8k_multi_turn.sh
+bash examples/train/turn_level_rewards/run_gsm8k_multi_turn.sh
 ```

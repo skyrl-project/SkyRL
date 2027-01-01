@@ -61,7 +61,7 @@ set -x
 #
 # uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
 # export WANDB_API_KEY=<your_key_here>
-# bash examples/train/megatron/run_megatron_rdt_dpep_glm45_air_lora.sh
+# bash examples/train/megatron/sharded_rdt/run_megatron_rdt_dpep_glm45_air_lora.sh
 #
 # ---- WILL NOT FIT ON THE 4x8xH100 CLUSTER AS WRITTEN ----------------------
 # This recipe was LoRA (frozen base + r128 adapters, merged at every sync),

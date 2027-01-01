@@ -4,9 +4,9 @@
 ```
 pip install gdown
 
-python examples/livecodebench/lcb_download.py --local_dir ~/data/lcb/download
+python examples/train/livecodebench/lcb_download.py --local_dir ~/data/lcb/download
 
-python examples/livecodebench/lcb_dataset.py --dataset_dir ~/data/lcb/download --local_dir ~/data/lcb/
+python examples/train/livecodebench/lcb_dataset.py --dataset_dir ~/data/lcb/download --local_dir ~/data/lcb/
 ```
 
 ## Note

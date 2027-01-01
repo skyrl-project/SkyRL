@@ -19,7 +19,7 @@ set -x
 #
 # uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
 # export WANDB_API_KEY=<your_key_here>
-# bash examples/train/megatron/run_megatron_rdt_qwen3_30b_a3b_lora.sh
+# bash examples/train/megatron/sharded_rdt/run_megatron_rdt_qwen3_30b_a3b_lora.sh
 #
 # Optional RDT tuning (defaults shown): SKYRL_RDT_NUM_BUFFERS=2 (receive/serve
 # ring depth) and SKYRL_RDT_LOOKAHEAD=1 (gathered-but-unfreed groups the

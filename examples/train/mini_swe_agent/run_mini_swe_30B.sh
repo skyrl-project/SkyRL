@@ -64,6 +64,6 @@ uv run --isolated --extra fsdp --extra miniswe --env-file examples/train/mini_sw
   trainer.run_name="mini_swe_32B_swe_gym" \
   trainer.resume_mode=null \
   trainer.ckpt_path="$CKPT_PATH" \
-  generator.miniswe_config_path="examples/mini_swe_agent/swebench.yaml" \
+  generator.miniswe_config_path="examples/train/mini_swe_agent/swebench.yaml" \
   generator.miniswe_traj_dir=$MINISWE_TRAJ_DIR
   $@
