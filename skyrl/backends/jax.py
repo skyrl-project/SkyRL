@@ -606,9 +606,10 @@ class JaxBackendImpl(AbstractBackend):
         # Get adapter index before deleting metadata
         adapter_index = self.models[model_id].adapter_index
 
-        # Clear LoRA adapter weights
+        # Clear LoRA adapter weights and gradients not yet consumed by an optimizer step
         with jax.set_mesh(self.mesh):
             clear_lora_adapter(self.model, adapter_index)
+            self.accumulated_grads = self.accumulated_grads.reset_adapter(adapter_index)
 
         # Delete optimizer
         del self.optimizers[model_id]
