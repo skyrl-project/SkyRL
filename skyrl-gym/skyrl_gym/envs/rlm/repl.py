@@ -73,6 +73,7 @@ _SAFE_BUILTINS = {
     "property": property,
     "staticmethod": staticmethod,
     "classmethod": classmethod,
+    "__build_class__": __build_class__,  # required by the `class` statement
     # Blocked to prevent sandbox escape. To expose specific libraries to the RLM,
     # pre-bind them into self.globals in setup() (e.g. self.globals["math"] = math)
     # so the model can use them without needing __import__ or open.

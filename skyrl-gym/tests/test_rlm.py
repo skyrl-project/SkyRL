@@ -104,6 +104,26 @@ class TestLLMQuery:
         assert repl.globals["llm_query"] == repl._llm_query
 
 
+class TestREPLClassDefinitions:
+    def test_class_persists_across_executions(self):
+        repl = PersistentREPL()
+        result = repl.execute(
+            "class Base:\n"
+            "    def __init__(self, x):\n"
+            "        self.x = x\n"
+            "class Child(Base):\n"
+            "    def __init__(self, x):\n"
+            "        super().__init__(x)\n"
+            "    @property\n"
+            "    def doubled(self):\n"
+            "        return self.x * 2\n"
+        )
+        assert result.stderr == ""
+
+        result = repl.execute("print(Child(21).doubled)")
+        assert result.stdout.strip() == "42"
+
+
 # ---------------------------------------------------------------------------
 # 2. PersistentREPL — rlm_query / rlm_query_batched
 # ---------------------------------------------------------------------------
