@@ -111,6 +111,9 @@ from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
 
+_NON_FINITE_UIDS_KEY = "_non_finite_uids"
+_NON_FINITE_ROW_MASK_KEY = "non_finite_row_mask"
+
 
 def start_model_groups(
     cfg, colocate_pg, pad_token_id, total_training_steps, PolicyWorker, CriticWorker, RefWorker, startup
@@ -1040,6 +1043,7 @@ class RayPPOTrainer:
                 order of `generator_output` and hence `uids`.
         """
         # 1-3. Collate the rows into a padded batch.
+        non_finite_uids = generator_output.pop(_NON_FINITE_UIDS_KEY, None)
         training_input = rows_to_training_input(generator_output, self._row_collation())
         training_input.metadata["uids"] = uids
         if generator_output.get("is_last_step", None) is not None:
@@ -1096,6 +1100,12 @@ class RayPPOTrainer:
         dp_size = self.dispatch.get_lcm_dp_size()
         pad_size = math.ceil(training_input.batch_size / dp_size) * dp_size - training_input.batch_size
         training_input = pad_training_input_batch(training_input, pad_size)
+        if non_finite_uids:
+            non_finite_row_mask = [uid in non_finite_uids for uid in uids]
+            if pad_size > 0:
+                # pad_training_input_batch duplicates row 0; keep padded copies of a rejected row excluded too.
+                non_finite_row_mask.extend([non_finite_row_mask[0]] * pad_size)
+            training_input.metadata[_NON_FINITE_ROW_MASK_KEY] = non_finite_row_mask
         logger.info(f"Number of sequences after padding: {len(training_input['sequences'])}")
 
         return training_input
@@ -1235,11 +1245,33 @@ class RayPPOTrainer:
         per_token_rewards: List[List[float]] = []
 
         # Check if rewards are already token-level (List[List[float]]) or response-level (List[float])
+        non_finite_uids: set[str] = set()
         if rewards and isinstance(rewards[0], list):
-            # Token-level rewards: rewards is List[List[float]]
-            per_token_rewards = rewards
+            # Token-level rewards: rewards is List[List[float]].
+            # zero_variance_filter's equal-sum check is response-level only (equal sums can still carry
+            # non-zero token-level GAE signal), so only drop and scrub UIDs with non-finite rewards.
+            if self.cfg.trainer.algorithm.zero_variance_filter:
+                non_finite_uids = {
+                    uid
+                    for uid, traj_rewards in zip(uids, rewards)
+                    if not (all(math.isfinite(v) for v in traj_rewards) and math.isfinite(sum(traj_rewards)))
+                }
+                self.all_metrics["reward/num_zero_variance_filtered"] = len(non_finite_uids)
+                if non_finite_uids:
+                    generator_output["loss_masks"] = [
+                        [0] * len(mask) if uid in non_finite_uids else mask
+                        for uid, mask in zip(uids, generator_output["loss_masks"])
+                    ]
+                    per_token_rewards = [
+                        [0.0] * len(r) if uid in non_finite_uids else r for uid, r in zip(uids, rewards)
+                    ]
+                else:
+                    per_token_rewards = rewards
+            else:
+                per_token_rewards = rewards
         else:
             if self.cfg.trainer.algorithm.zero_variance_filter:
+                non_finite_uids = {uid for uid, r in zip(uids, rewards) if not math.isfinite(r)}
                 kept_indices_set = set(
                     zero_variance_filter(
                         rewards,
@@ -1255,11 +1287,17 @@ class RayPPOTrainer:
                     [0] * len(mask) if i not in kept_indices_set else mask
                     for i, mask in enumerate(generator_output["loss_masks"])
                 ]
-            # Response-level rewards: rewards is List[float], convert to per-token rewards
-            for reward, response in zip(rewards, responses):
+            # Response-level rewards: rewards is List[float], convert to per-token rewards.
+            # Only scrub dropped non-finite UIDs so finite zero-variance groups stay unchanged.
+            for uid, reward, response in zip(uids, rewards, responses):
                 per_token_reward = [0.0] * len(response)
-                per_token_reward[-1] = float(reward)
+                per_token_reward[-1] = 0.0 if uid in non_finite_uids else float(reward)
                 per_token_rewards.append(per_token_reward)
+
+        if non_finite_uids:
+            generator_output[_NON_FINITE_UIDS_KEY] = non_finite_uids
+        else:
+            generator_output.pop(_NON_FINITE_UIDS_KEY, None)
 
         n_samples_per_prompt = self.cfg.generator.n_samples_per_prompt
 
@@ -1294,6 +1332,14 @@ class RayPPOTrainer:
             - `["returns"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         token_level_rewards = data["rewards"]
+        non_finite_row_mask = (data.metadata or {}).get(_NON_FINITE_ROW_MASK_KEY)
+        valid_reward_row_mask: Optional[torch.Tensor] = None
+        adv_response_mask = data["response_mask"]
+        if non_finite_row_mask is not None:
+            valid_reward_row_mask = ~torch.tensor(
+                non_finite_row_mask, dtype=torch.bool, device=adv_response_mask.device
+            )
+            adv_response_mask = adv_response_mask * valid_reward_row_mask[:, None].to(adv_response_mask.dtype)
 
         if self.cfg.generator.step_wise_trajectories:
             is_last_step = torch.tensor(data.metadata["is_last_step"], dtype=torch.bool)
@@ -1331,13 +1377,16 @@ class RayPPOTrainer:
             assert num_traj == len(
                 last_step_advantages
             ), f"num_traj {num_traj} doesn't match the number of trajectories as given by `is_last_step` {len(last_step_advantages)}. The `is_last_step` tensor is likely malformed"
-            response_mask_float = data["response_mask"].to(last_step_advantages.dtype)
+            response_mask_float = adv_response_mask.to(last_step_advantages.dtype)
             advantages = last_step_advantages[traj_ids] * response_mask_float
             returns = last_step_returns[traj_ids] * response_mask_float
+        elif valid_reward_row_mask is not None and adv_response_mask.sum() == 0:
+            advantages = torch.zeros_like(token_level_rewards)
+            returns = torch.zeros_like(token_level_rewards)
         else:
             advantages, returns = ppo_utils.compute_advantages_and_returns(
                 token_level_rewards=token_level_rewards,
-                response_mask=data["response_mask"],
+                response_mask=adv_response_mask,
                 index=data.metadata["uids"],
                 adv_estimator=self.cfg.trainer.algorithm.advantage_estimator,
                 config=self.cfg.trainer.algorithm,
@@ -1346,6 +1395,9 @@ class RayPPOTrainer:
                 lambd=self.cfg.trainer.algorithm.lambd,
                 grpo_norm_by_std=self.cfg.trainer.algorithm.grpo_norm_by_std,
             )
+            if valid_reward_row_mask is not None:
+                advantages = advantages * valid_reward_row_mask[:, None].to(advantages.dtype)
+                returns = returns * valid_reward_row_mask[:, None].to(returns.dtype)
         data["returns"] = returns
         data["advantages"] = advantages
 
@@ -1362,11 +1414,10 @@ class RayPPOTrainer:
         avg_response_length = data.metadata["avg_response_length"]
         data = data.to("cpu")
 
-        valid_advantages = torch.masked_select(
-            data["advantages"][: num_samples - pad_size, ...], data["response_mask"][: num_samples - pad_size].bool()
-        )
-        avg_advantages: float = valid_advantages.mean().item()
-        avg_advantages_abs: float = valid_advantages.abs().mean().item()
+        metrics_mask = adv_response_mask[: num_samples - pad_size].to("cpu").bool()
+        valid_advantages = torch.masked_select(data["advantages"][: num_samples - pad_size, ...], metrics_mask)
+        avg_advantages: float = valid_advantages.mean().item() if valid_advantages.numel() > 0 else 0.0
+        avg_advantages_abs: float = valid_advantages.abs().mean().item() if valid_advantages.numel() > 0 else 0.0
 
         if "metrics" not in data.metadata:
             data.metadata["metrics"] = {}
@@ -1663,11 +1714,19 @@ class RayPPOTrainer:
         # Step 1: Z-score normalization over the real response tokens (if enabled)
         if self.cfg.trainer.algorithm.advantage_batch_normalize:
             response_mask = data["response_mask"] * data.real_sample_mask[:, None]
+            non_finite_row_mask = (data.metadata or {}).get(_NON_FINITE_ROW_MASK_KEY)
+            valid_reward_mask: Optional[torch.Tensor] = None
+            if non_finite_row_mask is not None:
+                valid_reward_mask = ~torch.tensor(non_finite_row_mask, dtype=torch.bool, device=response_mask.device)
+                response_mask = response_mask * valid_reward_mask[:, None]
             num_actions = response_mask.sum()
             mean = (advantages * response_mask).sum() / num_actions.clamp(min=1)
             std = ((advantages - mean).pow(2) * response_mask).sum()
-            rstd = (std / num_actions).clamp(min=1e-8).rsqrt()
-            data["advantages"] = (advantages - mean) * rstd
+            rstd = (std / num_actions.clamp(min=1)).clamp(min=1e-8).rsqrt()
+            normalized = (advantages - mean) * rstd
+            if valid_reward_mask is not None:
+                normalized = normalized * valid_reward_mask[:, None]
+            data["advantages"] = normalized
 
         # Step 2: Loss reduction normalization per mini-batch
         normalized_advantages = torch.zeros_like(advantages)
