@@ -173,7 +173,6 @@ def _pack_stacked_experts(adapter_manager, stacked, peft_helper, weights_mapper,
         getattr(adapter_manager, "moe_ep_load_spec", None) is not None
         or getattr(adapter_manager, "_is_non_gated_moe", False)
         or getattr(adapter_manager, "_enable_moe_shared_loras", False)
-        or getattr(adapter_manager, "_enable_mixed_moe_lora_format", False)
     ):
         return {}, dict(stacked)
     packed_modules = getattr(adapter_manager, "packed_modules", {})
@@ -264,8 +263,14 @@ def _load_in_memory_adapter(manager, lora_request, staged: StagedLoRAAdapter):
     tensors = staged.tensors
     packed_experts: Dict[str, Any] = {}
     stacked = {k: v for k, v in tensors.items() if is_stacked_expert_key(k)}
-    # Per-expert rank or alpha patterns need one LoRALayerWeights per expert.
-    if stacked and not (staged.peft_config.get("rank_pattern") or staged.peft_config.get("alpha_pattern")):
+    # vLLM converts a 3D-format adapter itself, and per-expert rank or alpha patterns need one
+    # LoRALayerWeights per expert.
+    per_expert_only = (
+        lora_request.is_3d_lora_weight
+        or staged.peft_config.get("rank_pattern")
+        or staged.peft_config.get("alpha_pattern")
+    )
+    if stacked and not per_expert_only:
         packed_experts, stacked = _pack_stacked_experts(
             adapter_manager, stacked, peft_helper, weights_mapper, skip_prefixes, device, dtype
         )

@@ -212,7 +212,7 @@ def _gated_moe_manager(**attributes):
         lora_config=SimpleNamespace(max_expert_lora_rank=None),
         _is_non_gated_moe=False,
         _enable_moe_shared_loras=False,
-        _enable_mixed_moe_lora_format=False,
+        _enable_mixed_moe_lora_format=True,  # SkyRL always turns it on for LoRA sync
     )
     for name, value in {**values, **attributes}.items():
         setattr(adapter_manager, name, value)
@@ -220,10 +220,12 @@ def _gated_moe_manager(**attributes):
     return manager
 
 
-def _load(manager, tensors, **peft):
+def _load(manager, tensors, is_3d=False, **peft):
     config = {**_peft_config(RANK), "target_modules": ["q_proj", *PROJECTIONS], **peft}
     patch.stage_in_memory_adapter("t", tensors, config)
-    return patch._load_in_memory_adapter(manager, _request("t"), patch._STAGED["t"])
+    request = _request("t")
+    request.is_3d_lora_weight = is_3d
+    return patch._load_in_memory_adapter(manager, request, patch._STAGED["t"])
 
 
 def _stacked(tensors):
@@ -249,7 +251,7 @@ def test_stacked_experts_load_like_one_tensor_per_expert(no_pinning):
         assert torch.equal(a, b)
 
 
-@pytest.mark.parametrize("case", ["ep", "shared", "other_model_layout", "rank_pattern"])
+@pytest.mark.parametrize("case", ["ep", "shared", "other_model_layout", "3d_format", "rank_pattern"])
 def test_stacked_experts_that_do_not_fit_are_loaded_per_expert(case, no_pinning):
     attributes, peft = {}, {}
     if case == "ep":
@@ -258,6 +260,8 @@ def test_stacked_experts_that_do_not_fit_are_loaded_per_expert(case, no_pinning)
         attributes["_enable_moe_shared_loras"] = True
     elif case == "other_model_layout":
         attributes["packed_modules"] = {}
+    elif case == "3d_format":
+        peft["is_3d"] = True
     else:
         peft["rank_pattern"] = {"down_proj": RANK}
     manager = _gated_moe_manager(**attributes)

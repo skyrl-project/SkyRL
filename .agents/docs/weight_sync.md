@@ -313,8 +313,8 @@ bytes, then sets the sync time. `stack_expert_tensors` sends the keys `...expert
 as one `...experts.*.<suffix>` tensor with a leading expert dimension, which is vLLM's packed
 layout. A set stays per expert if it is incomplete, has different shapes or dtypes, has aliases,
 or does not fit the packed transfer buffer. The worker splits a stacked tensor into per-expert
-views when vLLM needs another layout: engine EP > 1, non-gated or shared-outer experts, mixed
-2D/3D adapters, and rank or alpha patterns. Stacking copies the adapter once on the trainer GPU.
+views when vLLM needs another layout: engine EP > 1, non-gated or shared-outer experts,
+3D-format adapters, and rank or alpha patterns. Stacking copies the adapter once on the trainer GPU.
 
 Arming lasts exactly one round — `finish_weight_update` disarms — so a missing or failed
 arm can never apply an adapter stream to the base model, or the reverse.
