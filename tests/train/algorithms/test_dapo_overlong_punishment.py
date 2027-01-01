@@ -9,12 +9,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from examples.train.algorithms.dapo import main_dapo_fully_async
 from examples.train.algorithms.dapo.main_dapo import (
     DAPOConfig,
     DAPOTrainer,
     apply_soft_overlong_punishment,
 )
-from examples.train.algorithms.dapo.main_dapo_fully_async import FullyAsyncDAPOTrainer
+from examples.train.algorithms.dapo.main_dapo_fully_async import (
+    FullyAsyncDAPOTrainer,
+    PartialRolloutDAPOTrainer,
+)
 from skyrl.train.generators.base import GeneratorOutput
 
 # Responses longer than MAX_RESPONSE_LENGTH - OVERLONG_BUFFER_LEN = 6 tokens are penalized.
@@ -184,6 +188,16 @@ def test_dapo_trainer_rejects_step_wise_trajectories():
     trainer = _make_dapo_trainer(cfg)
     with pytest.raises(ValueError, match="step_wise_trajectories"):
         trainer.postprocess_generator_output(_make_generator_output([2], [[0.0, 1.0]]), ["uid1"])
+
+
+@pytest.mark.parametrize("colocate_all, expected", [(True, PartialRolloutDAPOTrainer), (False, FullyAsyncDAPOTrainer)])
+def test_fully_async_dapo_selects_the_trainer_for_the_gpu_placement(monkeypatch, colocate_all, expected):
+    for cls in (PartialRolloutDAPOTrainer, FullyAsyncDAPOTrainer):
+        monkeypatch.setattr(cls, "__init__", lambda self, **kwargs: None)
+    exp = main_dapo_fully_async.FullyAsyncDAPOExp.__new__(main_dapo_fully_async.FullyAsyncDAPOExp)
+    exp.cfg = _make_config(batch_size=1)
+    exp.cfg.trainer.placement.colocate_all = colocate_all
+    assert type(exp.get_trainer(cfg=exp.cfg)) is expected
 
 
 def test_fully_async_dapo_trainer_shared_per_token_rewards():

@@ -33,7 +33,10 @@ from skyrl.backends.skyrl_train.utils.numerics import (
     selected_log_softmax,
 )
 from skyrl.backends.skyrl_train.utils.packed_tensor import lengths_from_offsets
-from skyrl.train.fused_lm_head import FusedLmHeadBackend
+from skyrl.train.fused_lm_head import (
+    CUSTOM_FUSED_LM_HEAD_BACKENDS,
+    FusedLmHeadBackend,
+)
 
 
 @torch.no_grad()
@@ -531,6 +534,21 @@ def _fused_lm_head_logprob_apply(
     """
     if entropy_requires_grad and not compute_entropy:
         raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
+    if backend in CUSTOM_FUSED_LM_HEAD_BACKENDS:
+        return CUSTOM_FUSED_LM_HEAD_BACKENDS[backend](
+            hidden=hidden,
+            weight=weight,
+            target=target,
+            vocab_start_index=vocab_start_index,
+            vocab_end_index=vocab_end_index,
+            chunk_size=chunk_size,
+            tp_group=tp_group,
+            active_mask=active_mask,
+            compute_entropy=compute_entropy,
+            entropy_requires_grad=entropy_requires_grad,
+            softcap=softcap,
+            temperature=temperature,
+        )
     triton_backends = (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE)
     if backend in triton_backends and softcap is not None:
         warnings.warn(
@@ -854,7 +872,7 @@ def from_parallel_hidden_to_logprobs(
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
-    if temperature != 1.0 and softcap is None:
+    if temperature != 1.0 and softcap is None and fused_backend not in CUSTOM_FUSED_LM_HEAD_BACKENDS:
         lm_head_weight = lm_head_weight / temperature
     if active_mask is not None:
         expected_shape = (target.shape[0], target.shape[1] - 1)
@@ -996,7 +1014,7 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
-    if temperature != 1.0 and softcap is None:
+    if temperature != 1.0 and softcap is None and fused_backend not in CUSTOM_FUSED_LM_HEAD_BACKENDS:
         lm_head_weight = lm_head_weight / temperature
     if active_mask is not None:
         if active_mask.shape != target.shape:
