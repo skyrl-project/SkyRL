@@ -14,6 +14,8 @@ from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
 )
 from skyrl.backends.skyrl_train.distributed.utils import get_free_port
 
+pytestmark = pytest.mark.megatron
+
 
 @pytest.fixture(scope="module")
 def tp_group():

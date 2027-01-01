@@ -24,7 +24,10 @@ from skyrl.backends.skyrl_train.workers.megatron.adapter_store import (
     LoraSignature,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+pytestmark = [
+    pytest.mark.megatron,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+]
 
 _SIG = LoraSignature(
     rank=8,
@@ -74,8 +77,11 @@ def test_swap_with_offloaded_grads_does_not_crash(store_env):
     store.create("B", [buf], opt, _SIG)  # seeded from pristine
     pristine_params = buf.param_data.clone()
 
-    # "Train" A, then offload grads exactly like offload_after_step does.
+    # "Train" A, then offload with a gradient still pending. As in the worker's offload_to_cpu, park_grads saves the
+    # gradient to A's slot before the grad storage is freed.
     buf.param_data.add_(1.0)
+    buf.grad_data.fill_(2.0)
+    store.park_grads([buf])
     buf.free_grad_storage()
 
     # Previously: torch.AcceleratorError CUDA invalid argument in _restore.
@@ -88,9 +94,9 @@ def test_swap_with_offloaded_grads_does_not_crash(store_env):
     # A's slot still captured the trained params (param storage was live) ...
     a_params = store._slots["A"].cpu_param_data[0][0]
     assert torch.equal(a_params, (pristine_params + 1.0).cpu())
-    # ... while its grads were recorded as zero instead of reading freed memory.
+    # ... while the swap left the parked grads alone instead of reading freed memory.
     a_grads = store._slots["A"].cpu_grad_data[0][0]
-    assert torch.count_nonzero(a_grads) == 0
+    assert torch.equal(a_grads, torch.full_like(a_grads, 2.0))
 
 
 def test_create_after_delete_does_not_adopt_live_state(store_env):
