@@ -31,7 +31,8 @@ class SQLCodeExecutorToolGroup(ToolGroup):
                     cursor = conn.cursor()
                     conn.execute("BEGIN TRANSACTION;")
                     cursor.execute(sql)
-                    execution_res = frozenset(cursor.fetchall())
+                    # Keep the rows as a list: the model reads them, so order and duplicates matter.
+                    execution_res = cursor.fetchall()
                     conn.rollback()
                     result = execution_res
                 except Exception as e:
@@ -72,7 +73,7 @@ class SQLCodeExecutorToolGroup(ToolGroup):
                 return f"SQL Timeout:\n{sql}"
 
             res = res_holder["value"]
-            if isinstance(res, frozenset):
+            if isinstance(res, list):
                 df = pd.DataFrame(res)
                 res = df.to_string(index=False)
                 # NOTE: observation too long, just truncate
