@@ -26,6 +26,7 @@ from openhands.core.exceptions import (
 )
 from skyrl_agent.tasks.base import BaseTask
 from skyrl_agent.dispatcher.async_utils import call_sync_from_async
+from .patch_utils import patch_application_command
 
 DOCKER_IMAGE_PREFIX = os.environ.get("EVAL_DOCKER_IMAGE_PREFIX", "docker.io/xingyaoww/")
 logger.info(f"Using docker image prefix: {DOCKER_IMAGE_PREFIX}")
@@ -790,26 +791,12 @@ def evaluate_result(runtime, instance, run_results, instance_id, trajectory_id, 
     logger.info(obs, extra={"msg_type": "OBSERVATION"})
     assert obs.exit_code == 0
 
-    # Apply patch
+    # Apply patch after fetching and checking out the task branch for SWE-smith.
+    exec_command = "cd /testbed && "
     if "swe-smith" in dataset:
-        # need to fetch and checkout the branch first
-        exec_command = (
-            "cd /testbed && "
-            "git fetch && "
-            f"git checkout {instance['instance_id']} && "
-            "(git apply -v /tmp/patch.diff && echo 'APPLY_PATCH_PASS' || "
-            "(echo 'Failed to apply patch with git apply, trying with patch command...' && "
-            "(patch --batch --fuzz=5 -p1 -i /tmp/patch.diff && echo 'APPLY_PATCH_PASS' || "
-            "echo 'APPLY_PATCH_FAIL')))"
-        )
-    else:
-        exec_command = (
-            "cd /testbed && "
-            "(git apply -v /tmp/patch.diff && echo 'APPLY_PATCH_PASS' || "
-            "(echo 'Failed to apply patch with git apply, trying with patch command...' && "
-            "(patch --batch --fuzz=5 -p1 -i /tmp/patch.diff && echo 'APPLY_PATCH_PASS' || "
-            "echo 'APPLY_PATCH_FAIL')))"
-        )
+        exec_command += f"git fetch && git checkout {instance['instance_id']} && "
+    exec_command += patch_application_command("/tmp/patch.diff")
+
     action = CmdRunAction(command=exec_command)
     action.set_hard_timeout(600)
     obs = runtime.run_action(action)
