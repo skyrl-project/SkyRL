@@ -126,7 +126,7 @@ One adapter per routed expert, expert rank 4, B200:
 | Fork test `tests/lora/test_trtllm_bf16_lora_batch_invariant.py`, expert ranks 4, 8, 16 and 32 | passes |
 
 On the full model, 21,888 of the 30,720 expert `lora_B` tensors that the engine loads are nonzero after step 1. The
-engine results are from the same two fork commits on v0.36.0rc0. Expert parallel is not supported.
+engine results are from the same two fork commits on v0.36.0rc0. The engines need expert parallel 1.
 
 Training step, full model, GSM8K, 16 prompts with 4 samples, rank 32 for the other modules, median seconds of steps 2
 to 10:

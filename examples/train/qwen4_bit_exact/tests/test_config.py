@@ -62,6 +62,8 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     engine.engine_init_kwargs["max_expert_lora_rank"] = 4
     apply_bit_exact_cfg(cfg)
     assert kwargs["qwen4_bit_exact_max_expert_lora_rank"] == 4
+    cfg.trainer.policy.megatron_config.expert_model_parallel_size = 4  # the trainer may split the experts
+    apply_bit_exact_cfg(cfg)
     engine.data_parallel_size = engine.expert_parallel_size = 2
     with pytest.raises(ValueError, match="expert parallel"):
         apply_bit_exact_cfg(cfg)

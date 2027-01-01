@@ -1401,8 +1401,6 @@ def moe_reference(
         routed = native.routed_moe(x, w_gate_up, w_down, weights, experts, ep_group if is_ep else None)
         return routed.to(x.dtype), shared, shared_gate
     if expert_parallel.group_size(ep_group) > 1:
-        if has_expert_lora:
-            raise NotImplementedError("LoRA on the routed experts does not support expert parallel")
         routed = _routed_reference_ep(
             x,
             w_router,
@@ -1414,6 +1412,7 @@ def moe_reference(
             ep_counts,
             value_needed=routed_value,
             local_pairs=ep_local_pairs,
+            **expert_lora,
         )
         return routed, shared, shared_gate
 
@@ -1451,6 +1450,8 @@ def _routed_reference_ep(
     *,
     value_needed: bool = True,
     local_pairs: Optional[int] = None,
+    lora_gate_up: Optional[LoRAFactors] = None,
+    lora_down: Optional[LoRAFactors] = None,
 ) -> Tensor:
     """The routed output of this rank's tokens when every rank holds ``E / ep`` experts.
 
@@ -1459,6 +1460,7 @@ def _routed_reference_ep(
 
     ``value_needed=False`` returns zeros with the same gradient: ``GradientOnlyReduceScatterV`` skips the forward
     reduce-scatter and gathers the gradient in the dtype of ``x``. ``local_pairs``: see ``moe_reference``.
+    ``lora_gate_up`` and ``lora_down``: the adapters of this rank's experts (see ``_expert_mlp``).
     """
     x_all = expert_parallel.AllGatherV.apply(x, counts, group)
     t, hidden = x_all.shape
@@ -1484,7 +1486,10 @@ def _routed_reference_ep(
     order = local.index_select(0, torch.argsort(flat.index_select(0, local), stable=True))
     counts_e = torch.bincount(flat.index_select(0, order) - offset, minlength=local_experts)
     rows = x_all[:, None, :].expand(t, top_k, hidden).reshape(t * top_k, hidden).index_select(0, order)
-    out = _expert_mlp(rows, counts_e, w_gate_up, w_down, grouped=x.is_cuda and hasattr(torch, "_grouped_mm"))
+    grouped = x.is_cuda and hasattr(torch, "_grouped_mm")
+    out = _expert_mlp(
+        rows, counts_e, w_gate_up, w_down, grouped=grouped, lora_gate_up=lora_gate_up, lora_down=lora_down
+    )
     weighted = out.float() * weights.flatten().index_select(0, order)[:, None]
     partial = x_all.new_zeros((t, hidden), dtype=torch.float32).index_add(0, order // top_k, weighted)
     if not value_needed:
@@ -1601,8 +1606,8 @@ def moe_op(
 
     ``max_expert_lora_rank``: the rank of the engine's LoRA slots on the routed experts, 0 if it has none. An engine
     with such slots runs all requests, with or without an adapter, on another routed kernel
-    (``VLLMLoRAKernel.routed_experts``), and its bits differ. Not supported with expert parallel > 1, in the trainer
-    or in the engine.
+    (``VLLMLoRAKernel.routed_experts``), and its bits differ. Under expert parallel, the factors
+    cover this rank's experts only. Not supported for an engine with expert parallel > 1.
 
     ``frozen_experts`` replaces ``w_gate_up`` and ``w_down`` (pass None for both) when the expert weights get no
     gradient: the kernel takes the converted weights as given, and the reference asks for the plain ones.
@@ -1657,13 +1662,34 @@ def moe_op(
     if max_expert_lora_rank:
         if lora_kernel is None:
             raise ValueError("max_expert_lora_rank needs a lora_kernel (VLLMLoRAKernel)")
-        if ep_size > 1 or engine_ep_size > 1:
-            raise NotImplementedError("LoRA slots on the routed experts do not support expert parallel")
+        if engine_ep_size > 1:
+            raise NotImplementedError("LoRA slots on the routed experts do not support engines with expert parallel")
     # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
     # differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own way.
     selected_experts = []
     # The number of (token, k) pairs that this rank's experts serve, from the forward's split sizes.
     local_pairs = []
+
+    def send_expert_rows(slots, selected, weights, base, delta=None):
+        """Sends this rank's rows of the pairs that its experts serve, in (token, k) order, to the tokens' home ranks.
+
+        ``slots[t, k]`` is the row of a pair in ``base``; ``delta`` is ``[T, top_k, C]``. Returns the rows (base, and
+        delta if given) and the routing weights of this rank's tokens. The home rank sums the rows in the engine's order.
+        """
+        splits = expert_parallel.split_sizes(selected, ep_counts, local_experts, ep_group)
+        local_pairs[:] = [sum(splits[0])]
+        # A stable sort puts this rank's pairs first, in (token, k) order; the split sizes give their number,
+        # so no boolean mask (and its device sync) selects them.
+        mine = (selected.long() // local_experts == ep_rank).flatten()
+        pairs = torch.argsort((~mine).to(torch.int8), stable=True)[: sum(splits[0])]
+        rows = base.index_select(0, slots.flatten().index_select(0, pairs).long())
+        hidden = rows.shape[-1]
+        if delta is not None:
+            rows = torch.cat([rows, delta.flatten(0, 1).index_select(0, pairs)], dim=-1)
+        home = expert_parallel.send_rows_home(rows, selected, ep_counts, local_experts, ep_group, splits=splits)
+        start = sum(ep_counts[:ep_rank])
+        parts = tuple(part.contiguous() for part in home.split(hidden, dim=-1))
+        return parts, weights[start : start + ep_counts[ep_rank]]
 
     def kernel(inp, wr, *rest):
         wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
@@ -1682,7 +1708,7 @@ def moe_op(
                     factors = adapters.get(key)
                     if factors is None:
                         cols, rows = (inp.shape[-1], intermediate_size)[:: 1 if outs == 2 else -1]
-                        zeros = inp.new_zeros((num_experts, 1, cols)), inp.new_zeros((num_experts, rows, 1))
+                        zeros = inp.new_zeros((local_experts, 1, cols)), inp.new_zeros((local_experts, rows, 1))
                         factors = LoRAFactors((zeros[0],) * outs, (zeros[1],) * outs, 1.0)
                     fa, fb = stack_expert_lora_factors(
                         factors.a, factors.b, factors.scaling, max_expert_lora_rank, inp.dtype
@@ -1691,8 +1717,18 @@ def moe_op(
                     b.extend(fb)
                 stacked = (tuple(a), tuple(b))
             block_layout = frozen_experts.block_layout if frozen_experts else moe_block_layout(*rest[:2])
-            routed, selected = lora_kernel.routed_experts(inp, _vllm_linear(inp, wr), block_layout, top_k, *stacked)
+            if ep_size == 1:
+                routed, selected = lora_kernel.routed_experts(inp, _vllm_linear(inp, wr), block_layout, top_k, *stacked)
+                selected_experts[:] = [selected]
+                return _engine_block_output(routed, shared, shared_gate, merge_shared)
+            tokens = expert_parallel.all_gather_v(inp, ep_counts, ep_group)
+            rows, selected = lora_kernel.routed_experts(
+                tokens, _vllm_linear(tokens, wr), block_layout, top_k, *stacked, ep=(ep_rank, ep_size)
+            )
             selected_experts[:] = [selected]
+            parts, weights = send_expert_rows(rows.slots, selected, rows.weights, rows.base, rows.delta)
+            base, delta = parts if rows.delta is not None else (*parts, None)
+            routed = lora_kernel.finalize_expert_rows(base, delta, weights)
             return _engine_block_output(routed, shared, shared_gate, merge_shared)
         tokens = expert_parallel.all_gather_v(inp, ep_counts, ep_group) if ep_size > 1 else inp
         selected = torch.full((tokens.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
@@ -1736,28 +1772,14 @@ def moe_op(
                 engine_ep_size,
             )
             return _engine_block_output(routed, shared, shared_gate, merge_shared)
-        # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
-        # The home rank sums the rows of its tokens in the engine's order.
-        splits = expert_parallel.split_sizes(selected, ep_counts, local_experts, ep_group)
-        local_pairs[:] = [sum(splits[0])]
-        # A stable sort puts this rank's pairs first, in (token, k) order; the split sizes give their number,
-        # so no boolean mask (and its device sync) selects them.
-        mine = (selected.long() // local_experts == ep_rank).flatten()
-        pairs = torch.argsort((~mine).to(torch.int8), stable=True)[: sum(splits[0])]
-        permuted = unfinalized.expanded_idx_to_permuted_idx.flatten().index_select(0, pairs).long()
-        home_rows = expert_parallel.send_rows_home(
-            unfinalized.gemm2_permuted.index_select(0, permuted),
-            selected,
-            ep_counts,
-            local_experts,
-            ep_group,
-            splits=splits,
+        (home_rows,), weights = send_expert_rows(
+            unfinalized.expanded_idx_to_permuted_idx, selected, unfinalized.expert_weights, unfinalized.gemm2_permuted
         )
         start, count = sum(ep_counts[:ep_rank]), ep_counts[ep_rank]
         slots = torch.arange(count * top_k, dtype=torch.int32, device=inp.device).view(count, top_k)
         routed = _engine_finalize(
             home_rows,
-            unfinalized.expert_weights[start : start + count],
+            weights,
             slots,
             selected[start : start + count],
             num_experts,

@@ -5,9 +5,11 @@ kernel call. It has process-wide effects: vLLM replaces the CUDA ``softmax``, ``
 and ``mean`` kernels, turns TF32 off, and pins NCCL to one channel with a fixed algorithm.
 """
 
+import dataclasses
+import functools
 import os
 import sys
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -44,6 +46,28 @@ def vllm_linear(x: Tensor, weight: Tensor) -> Tensor:
     return linear_batch_invariant(x, weight, None)
 
 
+class ExpertRows(NamedTuple):
+    """The output rows of one expert parallel rank's experts, before the sum over the experts of a token."""
+
+    base: Tensor  # [rows, C]: the base output, in the kernel's order
+    delta: Optional[Tensor]  # [T, top_k, C]: the LoRA output of ``down``, already multiplied by the routing weight
+    weights: Tensor  # [T, top_k]: the routing weights
+    slots: Tensor  # [T, top_k]: the row of each (token, k) pair in ``base``, -1 if another rank serves it
+
+
+@functools.lru_cache(maxsize=None)
+def _row_experts(cls):
+    """``cls`` (vLLM's LoRA experts) that keeps its rows in ``rows`` and skips the sum over the experts of a token."""
+
+    class RowExperts(cls):
+        rows: Optional[ExpertRows] = None
+
+        def _finalize_with_w2_lora(self, output, base, weights, slots, delta, num_tokens, top_k, scale=1.0):
+            self.rows = ExpertRows(base, delta, weights.view(num_tokens, top_k), slots.view(num_tokens, top_k))
+
+    return RowExperts
+
+
 class VLLMLoRAKernel:
     """vLLM's GPU LoRA path (punica shrink + expand) with every token on one adapter.
 
@@ -62,6 +86,9 @@ class VLLMLoRAKernel:
         self._capacity = 0
         self._mapped = None
         self._experts = {}
+        # Maps the tokens that expert parallel gathers. Their number differs from the other layers' inputs, and a new
+        # number of tokens rebuilds the mapping.
+        self._gathered: Optional["VLLMLoRAKernel"] = None
         self._grow(max_tokens)
 
     def _grow(self, max_tokens: int) -> None:
@@ -110,13 +137,25 @@ class VLLMLoRAKernel:
         top_k: int,
         lora_a_stacked: Optional[Tuple[Tensor, ...]] = None,
         lora_b_stacked: Optional[Tuple[Tensor, ...]] = None,
-    ) -> Tuple[Tensor, Tensor]:
+        ep: Optional[Tuple[int, int]] = None,
+    ):
         """vLLM's routed experts in an engine that has LoRA slots on the experts: ``(output, expert ids)``.
 
         Runs the engine's router and its ``TrtLlmBf16LoRAExperts``. The factors are ``[1, E, rank, in]`` and
         ``[1, E, out, rank]`` in the order gate, up, down, with the engine's expert slot rank. Without factors, all
         tokens take the path of a request without an adapter.
+
+        ``ep``: ``(rank, size)`` when the weights and factors hold only the experts of one expert parallel rank. The
+        first result is then an ``ExpertRows`` with the rows of the (token, k) pairs that these experts serve, before
+        the sum over the experts of a token.
         """
+        if ep is not None and self is not self._gathered:
+            if self._gathered is None:
+                self._gathered = VLLMLoRAKernel(self.device, self.max_lora_rank, x.shape[0])
+                self._gathered._gathered = self._gathered
+            return self._gathered.routed_experts(
+                x, router_logits, block_layout, top_k, lora_a_stacked, lora_b_stacked, ep
+            )
         from vllm.lora.ops.triton_ops import fused_moe_lora_op
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
         from vllm.model_executor.layers.fused_moe.experts.lora_context import (
@@ -129,7 +168,8 @@ class VLLMLoRAKernel:
         w_gate_up, w_down = block_layout
         num_experts, hidden_size = w_down.shape[0], x.shape[-1]
         intermediate_size = w_down.shape[1] * w_down.shape[3]
-        experts = self._expert_kernels(num_experts, top_k, hidden_size, intermediate_size)
+        ep_rank, ep_size = ep or (0, 1)
+        experts = self._expert_kernels(num_experts, top_k, hidden_size, intermediate_size, ep_rank, ep_size)
         has_adapter = lora_a_stacked is not None
         self._map_tokens(x.shape[0], adapter=int(has_adapter))
         a, b = (lora_a_stacked, lora_b_stacked) if has_adapter else ((None,) * 3, (None,) * 3)
@@ -152,6 +192,24 @@ class VLLMLoRAKernel:
             )
         )
         topk_weights, topk_ids, _ = fused_topk(x, router_logits, top_k, renormalize=True)
+        if ep is not None and not has_adapter:
+            experts.set_lora_context(None)
+            base, weights, slots, *_ = experts.invoke_routed_moe(
+                hidden_states=x,
+                w1=w_gate_up,
+                w2=w_down,
+                topk_ids_and_weights=(topk_ids, topk_weights),
+                gemm1_lora_delta=None,
+                global_num_experts=num_experts * ep_size,
+                a1q_scale=None,
+                output=None,
+            )
+            return ExpertRows(base, None, weights.view(-1, top_k), slots.view(-1, top_k)), topk_ids
+        expert_map = None
+        if ep is not None:
+            expert_map = torch.full((num_experts * ep_size,), -1, dtype=torch.int32, device=self.device)
+            local = torch.arange(num_experts, dtype=torch.int32, device=self.device)
+            expert_map[ep_rank * num_experts : (ep_rank + 1) * num_experts] = local
         output = torch.empty_like(x)
         empty = x.new_empty(0)
         cached = set(fused_moe_lora_op._LORA_PTR_DICT)
@@ -164,8 +222,8 @@ class VLLMLoRAKernel:
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 activation=MoEActivation.SILU,
-                global_num_experts=num_experts,
-                expert_map=None,
+                global_num_experts=num_experts * ep_size,
+                expert_map=expert_map,
                 a1q_scale=None,
                 a2_scale=None,
                 workspace13=empty,
@@ -178,9 +236,41 @@ class VLLMLoRAKernel:
             for key in set(fused_moe_lora_op._LORA_PTR_DICT) - cached:
                 del fused_moe_lora_op._LORA_PTR_DICT[key]
             experts.set_lora_context(None)
+        if ep is not None:
+            rows, experts.rows = experts.rows, None
+            return rows, topk_ids
         return output, topk_ids
 
-    def _expert_kernels(self, num_experts: int, top_k: int, hidden_size: int, intermediate_size: int):
+    @staticmethod
+    def finalize_expert_rows(base: Tensor, delta: Optional[Tensor], weights: Tensor) -> Tensor:
+        """The engine's sum over the experts of a token: ``[T, C]`` from ``[T * top_k, C]`` rows in (token, k) order."""
+        from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
+            bi_trtllm_moe_finalize,
+        )
+        from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
+            TrtLlmBf16LoRAExperts,
+        )
+
+        tokens, top_k = weights.shape
+        slots = torch.arange(tokens * top_k, dtype=torch.int32, device=base.device)
+        if delta is None:
+            return bi_trtllm_moe_finalize(base, weights, slots.view(tokens, top_k))
+        output = base.new_empty((tokens, base.shape[-1]))
+        TrtLlmBf16LoRAExperts._finalize_with_w2_lora(
+            output, base, weights, slots, delta.view(tokens, top_k, -1), tokens, top_k
+        )
+        return output
+
+    def _expert_kernels(
+        self,
+        num_experts: int,
+        top_k: int,
+        hidden_size: int,
+        intermediate_size: int,
+        ep_rank: int = 0,
+        ep_size: int = 1,
+    ):
+        """``num_experts`` is the number of experts on this expert parallel rank."""
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
         from vllm.model_executor.layers.fused_moe.config import (
             FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -192,22 +282,24 @@ class VLLMLoRAKernel:
             TrtLlmBf16LoRAExperts,
         )
 
-        key = (num_experts, top_k, hidden_size, intermediate_size)
+        key = (num_experts, top_k, hidden_size, intermediate_size, ep_rank, ep_size)
         if key not in self._experts:
             if not TrtLlmBf16LoRAExperts._supports_batch_invariance():
                 raise RuntimeError("Bit-exact LoRA on the routed experts needs the vLLM fork that this folder pins")
+            parallel = dataclasses.replace(FusedMoEParallelConfig.make_no_parallel(), ep_rank=ep_rank, ep_size=ep_size)
             config = FusedMoEConfig(
-                num_experts=num_experts,
+                num_experts=num_experts * ep_size,
                 experts_per_token=top_k,
                 hidden_dim=hidden_size,
                 intermediate_size=intermediate_size,
                 num_local_experts=num_experts,
-                num_logical_experts=num_experts,
-                moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+                num_logical_experts=num_experts * ep_size,
+                moe_parallel_config=parallel,
                 activation=MoEActivation.SILU,
                 in_dtype=torch.bfloat16,
                 device=self.device,
                 routing_method=RoutingMethodType.Renormalize,
             )
-            self._experts[key] = TrtLlmBf16LoRAExperts(config, FUSED_MOE_UNQUANTIZED_CONFIG)
+            cls = TrtLlmBf16LoRAExperts if ep_size == 1 else _row_experts(TrtLlmBf16LoRAExperts)
+            self._experts[key] = cls(config, FUSED_MOE_UNQUANTIZED_CONFIG)
         return self._experts[key]

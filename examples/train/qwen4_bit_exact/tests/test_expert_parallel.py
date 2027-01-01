@@ -133,7 +133,48 @@ def _reference_worker(rank, world, init_file):
     torch.testing.assert_close(w_router.grad, full["w_router"].grad)
 
 
-@pytest.mark.parametrize("worker", [_send_rows_home_worker, _reference_worker, _gradient_only_worker])
+def _expert_lora_worker(rank, world, init_file):
+    group = _init(rank, world, init_file)
+    t = _inputs()
+    per_rank = EXPERTS // world
+    start, count = sum(COUNTS[:rank]), COUNTS[rank]
+    experts_slice = slice(rank * per_rank, (rank + 1) * per_rank)
+    g = torch.Generator().manual_seed(2)
+    shapes = [(2, HIDDEN), (2 * INTER, 2), (2, INTER), (HIDDEN, 2)]
+    adapters = [torch.randn(EXPERTS, *shape, generator=g) / 4 for shape in shapes]
+    weights = (t["w_router"], t["w_gate_up"], t["w_down"])
+
+    def run(x, weights, factors, grad, **kwargs):
+        x = x.clone().requires_grad_(True)
+        a, b, a2, b2 = factors = [f.clone().requires_grad_(True) for f in factors]
+        lora = dict(
+            expert_gate_up=ops.LoRAFactors((a, a), b.chunk(2, dim=1), 0.5),
+            expert_down=ops.LoRAFactors((a2,), (b2,), 0.5),
+        )
+        routed, _, _ = ops.moe_reference(x, *weights, *t["shared"], top_k=TOP_K, lora=lora, **kwargs)
+        routed.backward(grad)
+        return routed.detach(), x.grad, [f.grad for f in factors]
+
+    full = run(t["x"], weights, adapters, t["grad"])
+    own = slice(start, start + count)
+    ep = run(
+        t["x"][own],
+        (weights[0], weights[1][experts_slice], weights[2][experts_slice]),
+        [f[experts_slice] for f in adapters],
+        t["grad"][own],
+        ep_group=group,
+        ep_counts=COUNTS,
+    )
+    torch.testing.assert_close(ep[0], full[0][own])
+    torch.testing.assert_close(ep[1], full[1][own])
+    for got, want in zip(ep[2], full[2], strict=True):
+        assert want.abs().sum() > 0
+        torch.testing.assert_close(got, want[experts_slice])
+
+
+@pytest.mark.parametrize(
+    "worker", [_send_rows_home_worker, _reference_worker, _gradient_only_worker, _expert_lora_worker]
+)
 def test_expert_parallel(worker, tmp_path):
     import torch.multiprocessing as mp
 

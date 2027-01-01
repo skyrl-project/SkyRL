@@ -103,11 +103,11 @@ def _validate_and_fill(cfg: SkyRLTrainConfig) -> None:
         mc.transformer_config_kwargs["qwen4_bit_exact_max_lora_rank"] = int(lora_cfg.max_lora_rank or lora_cfg.rank)
         if not mc.lora_config.merge_lora:
             expert_rank = _engine_expert_lora_rank(cfg, engine_kwargs)
-            if expert_rank and (engine.expert_parallel_size > 1 or mc.expert_model_parallel_size > 1):
+            if expert_rank and engine.expert_parallel_size > 1:
                 raise ValueError(
-                    f"{name} does not support LoRA slots on the routed experts with expert parallel > 1. Leave "
-                    "'experts' out of engine_init_kwargs.lora_target_modules, or set expert_parallel_size=1 and "
-                    "expert_model_parallel_size=1"
+                    f"{name} does not support LoRA slots on the routed experts in engines with expert parallel > 1. "
+                    "Leave 'experts' out of engine_init_kwargs.lora_target_modules, or set "
+                    "generator.inference_engine.expert_parallel_size=1"
                 )
             if expert_rank and lora_cfg.share_expert_adapters and _targets_routed_experts(lora_cfg.target_modules):
                 raise ValueError(
