@@ -140,6 +140,13 @@ class ExternalInferenceClient:
         want_prompt_logprobs = bool(request.prompt_logprobs) or topk_prompt_logprobs > 0
         if want_prompt_logprobs:
             payload["prompt_logprobs"] = topk_prompt_logprobs
+        # SamplingParams.stop is polymorphic (list[str] | list[int]).
+        stop = request.sampling_params.stop
+        if stop:
+            if all(isinstance(s, int) for s in stop):
+                payload["stop_token_ids"] = list(stop)
+            elif all(isinstance(s, str) for s in stop):
+                payload["stop"] = list(stop)
 
         # Pass X-Session-ID for deterministic routing
         headers = {}
