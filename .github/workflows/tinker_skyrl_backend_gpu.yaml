@@ -25,6 +25,13 @@ permissions:
   checks: write   # for status checks to appear
   contents: read
 
+# One run at a time per group, so merges close together don't compete for the L4 nodes: the wait for GPUs counts
+# toward GitHub's 6h job limit. A newer run waits instead of cancelling the one in progress, and replaces any run
+# still pending. Same key as gpu_ci_h100.yaml, which explains it.
+concurrency:
+  group: skyrl-gpu-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: false
+
 jobs:
 
   tinker_skyrl_backend_gpu_tests:
