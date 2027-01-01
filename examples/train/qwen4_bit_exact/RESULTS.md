@@ -114,27 +114,39 @@ in_proj out_proj *.shared_experts.linear_fc1 *.shared_experts.linear_fc2`). With
 
 With `experts` in `lora_target_modules`, the engine runs `TrtLlmBf16LoRAExperts` for all requests, with and without an
 adapter. The patch makes this path batch invariant. The trainer calls the same class
-(`VLLMLoRAKernel.routed_experts`). The trainer against the engine is not tested on a GPU yet.
+(`VLLMLoRAKernel.routed_experts`). Its bits differ from `TrtLlmBf16ExpertsMonolithic`, also for base requests.
 
-GPU results of the engine alone (one B200, full model, random rank-4 expert adapters, random prompts, 96 requests). They are from the same
-two commits on the v0.36.0rc0 fork. The v0.36.0 branch is not tested on a GPU yet.
+One B200, one adapter per routed expert, expert rank 4:
 
-- Decode vs prefill at concurrency 32 and 1: 0 / 24,576 mismatches for base requests and for a batch of base requests
-  and two adapters.
-- `tests/lora/test_trtllm_bf16_lora_batch_invariant.py` of the fork passes for expert ranks 4, 8, 16 and 32.
-- The bits differ from `TrtLlmBf16ExpertsMonolithic`, also for base requests.
+| check | result |
+|---|---|
+| Trainer vs engine: 4-layer slice, per-request LoRA training, 5 steps | 0 / 81,896 mismatches |
+| Engine, full model: decode vs prefill at concurrency 32 and 1, base requests and adapters | 0 / 24,576 mismatches in each check |
+| Fork test `tests/lora/test_trtllm_bf16_lora_batch_invariant.py`, expert ranks 4, 8, 16 and 32 | passes |
 
-| engine | decode, base requests | decode, adapters | prefill, base requests | prefill, adapters |
-|---|---|---|---|---|
-| without `experts` | 5,868 tok/s | - | 99.1k tok/s | - |
-| with `experts` | 5,794 tok/s | 3,914 tok/s | 92.3k tok/s | 43.5k tok/s |
-| with `experts`, without the patch (`TritonExperts`) | 4,876 tok/s | 3,539 tok/s | 73.2k tok/s | 37.9k tok/s |
+In the slice run, 2,907 of the 3,072 expert `lora_B` tensors that the engine loads are nonzero after step 1. The
+trainer against the engine is not tested on the full model. The full-model engine results are from the same two fork
+commits on v0.36.0rc0. Expert parallel is not supported.
 
-In the adapter columns, two of three requests use an adapter, and the adapters cover only the routed experts.
+Engine, full model, every request uses one random adapter, 96 concurrent requests, tok/s:
 
-With `experts` in `lora_target_modules` the MoE moves to `TritonExperts` with `FusedMoEWithLoRA`. That engine is
-also self-consistent (0 mismatches), but its base path differs from the engine without LoRA, and the trainer does
-not mirror it.
+| adapter covers | bit-exact mode | decode | prefill |
+|---|---|---|---|
+| attention, GDN, shared expert | on | 4,651 | 59.1k |
+| attention, GDN, shared expert | off | 5,779 | 70.0k |
+| the same and the routed experts | on | 3,902 | 41.5k |
+| the same and the routed experts | off | 4,713 | 48.9k |
+
+Bit-exact mode costs 17% to 20% of decode and about 15% of prefill, with and without expert LoRA. Expert LoRA costs 16%
+to 18% of decode and 30% of prefill, with bit-exact mode on and off.
+
+Trainer, one MoE layer at full-model shapes, frozen base weights, forward and backward:
+
+| tokens | without expert LoRA | with expert LoRA | peak extra memory |
+|---|---|---|---|
+| 4,096 | 4.3 ms | 8.4 ms | 1.0 GB, 1.5 GB |
+| 16,384 | 10.9 ms | 22.4 ms | 4.1 GB, 5.7 GB |
+| 32,768 | 20.5 ms | 42.4 ms | 8.2 GB, 11.4 GB |
 
 ## Source
 
