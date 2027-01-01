@@ -52,6 +52,7 @@ class AsyncRayPPOTrainer(RayPPOTrainer):
         self.global_step += 1
         self._profiler_start()
         generator_task = None
+        stop_training = False
         try:
             for epoch in range(start_epoch, self.cfg.trainer.epochs):
                 # while this is just off by one, you can image a more general queue based approach
@@ -112,6 +113,16 @@ class AsyncRayPPOTrainer(RayPPOTrainer):
                     self.all_timings = {}
                     self.global_step += 1
 
+                    if (
+                        self.cfg.trainer.max_training_steps is not None
+                        and self.global_step > self.cfg.trainer.max_training_steps
+                    ):
+                        logger.info(
+                            f"Reached max_training_steps={self.cfg.trainer.max_training_steps}, stopping early."
+                        )
+                        stop_training = True
+                        break
+
                 if self.cfg.trainer.update_ref_every_epoch and self.ref_model is not None:
                     with Timer("update_ref_with_policy", self.all_timings):
                         await asyncio.to_thread(self.update_ref_with_policy)
@@ -120,6 +131,8 @@ class AsyncRayPPOTrainer(RayPPOTrainer):
                 generator_task.cancel()
                 await asyncio.gather(generator_task, return_exceptions=True)
                 generation_failure.raise_if_failed()
+                if stop_training:
+                    break
         except BaseException:
             if generator_task is not None:
                 await cancel_background_tasks([generator_task])
