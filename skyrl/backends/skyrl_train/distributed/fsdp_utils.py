@@ -270,15 +270,45 @@ def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
 
 
 def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, foreach=None):
-    """torch.nn.utils.clip_grad_norm_ can't run on cpu parameter DTensor"""
+    """Fast local-shard FSDP2 L2 grad clip (1 all_reduce + _foreach_norm/_foreach_mul_)."""
+    from torch.distributed.tensor import DTensor
     from torch.nn.utils.clip_grad import _clip_grads_with_norm_, _get_total_norm
 
-    if isinstance(parameters, torch.Tensor):
-        parameters = [parameters]
-    else:
-        # prevent generators from being exhausted
-        parameters = list(parameters)
+    parameters = [parameters] if isinstance(parameters, torch.Tensor) else list(parameters)
     grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return torch.tensor(0.0, device=torch.cuda.current_device())
+    if (
+        norm_type == 2.0
+        and all(isinstance(g, DTensor) and g.device.type == "cuda" for g in grads)
+        and all(len(g.placements) == 1 for g in grads)
+    ):
+        mesh = grads[0].device_mesh
+        if all(g.device_mesh == mesh for g in grads):
+            local_grads = [g.to_local() for g in grads]
+            sharded_sq = []
+            replicated_sq = []
+            norms = torch._foreach_norm(local_grads, 2.0)
+            for g, n in zip(grads, norms):
+                sq = n.float().square()
+                if g.placements[0].is_shard():
+                    sharded_sq.append(sq)
+                else:
+                    replicated_sq.append(sq)
+            dev = local_grads[0].device
+            sq_sum = torch.stack(sharded_sq).sum() if sharded_sq else torch.zeros((), dtype=torch.float32, device=dev)
+            if sharded_sq:
+                torch.distributed.all_reduce(sq_sum, op=torch.distributed.ReduceOp.SUM, group=mesh.get_group(0))
+            if replicated_sq:
+                sq_sum = sq_sum + torch.stack(replicated_sq).sum()
+            total_norm = sq_sum.sqrt()
+            if error_if_nonfinite and not torch.isfinite(total_norm):
+                raise RuntimeError(f"The total norm of order {norm_type} for gradients is non-finite: {total_norm}")
+            clip_coef = max_norm / (total_norm + 1e-6)
+            clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+            same_dtype = all(lg.dtype == local_grads[0].dtype for lg in local_grads)
+            torch._foreach_mul_(local_grads, clip_coef_clamped.to(local_grads[0].dtype) if same_dtype else clip_coef_clamped)
+            return total_norm
     total_norm = _get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
     total_norm = total_norm.to(device_module().current_device(), non_blocking=True)
     _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)

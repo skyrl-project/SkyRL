@@ -267,6 +267,7 @@ class FSDPStrategy(DistributedStrategy):
                 lr=optim_config.lr,
                 betas=optim_config.adam_betas,
                 weight_decay=optim_config.weight_decay,
+                fused=torch.cuda.is_available() and not self.fsdp_config.cpu_offload,
             )
 
             lr_scheduler = get_scheduler(
