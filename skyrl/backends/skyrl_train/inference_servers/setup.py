@@ -340,6 +340,10 @@ def build_new_inference_client(
             if inference_ft_enabled(cfg.trainer.fault_tolerance)
             else 0.0
         ),
+        generate_api=ie_cfg.external_generate_api,
+        api_key_env=ie_cfg.external_api_key_env,
+        extra_body=dict(ie_cfg.external_extra_body),
+        lora_uri_field=(ie_cfg.external_lora_uri_field if cfg.trainer.policy.model.lora.sync_mode == "uri" else None),
     )
 
 

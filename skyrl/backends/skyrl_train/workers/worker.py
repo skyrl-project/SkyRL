@@ -575,6 +575,13 @@ class Worker(DistributedTorchRayActor):
         # (server URLs, cfg flags); the driver's live copy owns weight_version.
         self._weight_sync_inference_client = inference_engine_client
 
+        if self.cfg.policy.model.lora.sync_mode == "uri":
+            # The adapter is uploaded and named per request; the external service gets no weight
+            # transfer, so there is no transfer engine to build and no handshake with the servers.
+            self._weight_sync_engine = None
+            torch.distributed.barrier()
+            return
+
         # Fetch the total inference world size from the servers.
         inference_world_size, _ = await inference_engine_client.get_world_size()
 
