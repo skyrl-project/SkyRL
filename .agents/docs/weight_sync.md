@@ -287,6 +287,8 @@ trainer (all ranks)  source.prepare()
                        bridge.export_adapter_weights(cpu=False)  collective, tensors stay on GPU
                        dedupe_shared_expert_adapters             one tensor per EP-rank expert group,
                                                                   verified with torch.equal; rest -> aliases
+                       stack_expert_tensors                       one [E, ...] tensor per projection whose
+                                                                  adapters differ per expert
                        finalize_adapter                          rank-scale fold, 3D->flat MoE rewrite,
                                                                   adapter_config -- the same rewrites, in the
                                                                   same order, as the disk path
@@ -299,10 +301,20 @@ worker               start:  no layerwise reload (the base model is untouched)
                              then skyrl_release_receive_buffers (IPC: close the packed-buffer importer)
 rank 0               POST /skyrl/v1/load_lora_adapter {lora_name, in_memory: true}
 API server           add_lora(LoRARequest(lora_path="skyrl-memory://<name>", load_inplace=True))
-worker (patched)     WorkerLoRAManager._load_adapter -> from_lora_tensors(device=GPU) from the stage
+worker (patched)     WorkerLoRAManager._load_adapter -> from_lora_tensors(device=GPU) from the stage;
+                       stacked experts become vLLM's packed w1/w2/w3 weights directly
                      add_adapter: pack + activate into the LoRA slots, then
                        offload_in_memory_adapter                 LoRAModel + stage -> pinned host
 ```
+
+**Stacked expert adapters.** With `share_expert_adapters=false` every expert has its own
+adapter: 61,440 tensors on a 40-layer model with 256 experts. The work per tensor, not the
+bytes, then sets the sync time. `stack_expert_tensors` sends the keys `...experts.{i}.<suffix>`
+as one `...experts.*.<suffix>` tensor with a leading expert dimension, which is vLLM's packed
+layout. A set stays per expert if it is incomplete, has different shapes or dtypes, has aliases,
+or does not fit the packed transfer buffer. The worker splits a stacked tensor into per-expert
+views when vLLM needs another layout: engine EP > 1, non-gated or shared-outer experts, mixed
+2D/3D adapters, and rank or alpha patterns. Stacking copies the adapter once on the trainer GPU.
 
 Arming lasts exactly one round — `finish_weight_update` disarms — so a missing or failed
 arm can never apply an adapter stream to the base model, or the reverse.

@@ -65,7 +65,10 @@ import torch
 from loguru import logger
 
 from skyrl.backends.skyrl_train.weight_sync.lora_target import (
+    expert_key,
+    is_stacked_expert_key,
     lora_name_from_in_memory_path,
+    unstack_expert_tensors,
 )
 
 _PATCHED = False
@@ -154,6 +157,67 @@ def _check_unexpected_modules(
         )
 
 
+def _pack_stacked_experts(adapter_manager, stacked, peft_helper, weights_mapper, skip_prefixes, device, dtype):
+    """Build vLLM's packed expert LoRA directly from stacked tensors.
+
+    Returns ``(packed, rest)``: the ``PackedLoRALayerWeights`` per ``experts`` module, equal to what
+    ``pack_moe`` builds from one tensor per expert, and the stacked tensors that do not fit this layout.
+    The packed weights share storage with ``stacked``.
+    """
+    from vllm.lora.lora_model import LoRAModel
+    from vllm.lora.lora_weights import LoRALayerWeights, PackedLoRALayerWeights
+    from vllm.lora.utils import parse_fine_tuned_lora_name
+
+    # These modes need another layout than one w1/w2/w3 triplet of all experts.
+    if (
+        getattr(adapter_manager, "moe_ep_load_spec", None) is not None
+        or getattr(adapter_manager, "_is_non_gated_moe", False)
+        or getattr(adapter_manager, "_enable_moe_shared_loras", False)
+        or getattr(adapter_manager, "_enable_mixed_moe_lora_format", False)
+    ):
+        return {}, dict(stacked)
+    packed_modules = getattr(adapter_manager, "packed_modules", {})
+
+    # module name of ``experts`` -> {module name of expert 0's projection: {is_lora_a: key}}
+    modules: Dict[str, Dict[str, Dict[bool, str]]] = {}
+    for key in stacked:
+        first = expert_key(key, 0)
+        if skip_prefixes and LoRAModel._should_skip_module(first, skip_prefixes):
+            continue
+        projection, is_lora_a = parse_fine_tuned_lora_name(first, weights_mapper)
+        experts = projection[: projection.rfind(".experts.0.")] + ".experts"
+        modules.setdefault(experts, {}).setdefault(projection, {})[is_lora_a] = key
+
+    packed: Dict[str, Any] = {}
+    rest = dict(stacked)
+    for experts, projections in modules.items():
+        names = packed_modules.get(experts, [])
+        triplet = names[:3]  # vLLM's order of w1, w2, w3
+        if set(triplet) != set(projections) or any(len(keys) != 2 for keys in projections.values()):
+            continue
+        keys_a = [projections[name][True] for name in triplet]
+        keys_b = [projections[name][False] for name in triplet]
+        if {len(stacked[k]) * 3 for k in keys_a + keys_b} != {len(names)}:
+            continue
+        configs = []
+        for name, key in zip(triplet, keys_a):
+            peft_name, _ = parse_fine_tuned_lora_name(expert_key(key, 0))
+            configs.append(LoRALayerWeights.from_config(name, peft_helper, peft_name))
+        if any(config.scaling != 1 for config in configs):
+            continue  # vLLM would scale lora_b in place, and lora_b is the staged tensor.
+        packed[experts] = PackedLoRALayerWeights(
+            experts,
+            configs[0].rank,
+            [configs[0].lora_alpha] * 3,
+            [stacked[k].to(device=device, dtype=dtype) for k in keys_a],
+            [stacked[k].to(device=device, dtype=dtype) for k in keys_b],
+            scaling=[1, 1, 1],
+        )
+        for key in keys_a + keys_b:
+            del rest[key]
+    return packed, rest
+
+
 def _load_in_memory_adapter(manager, lora_request, staged: StagedLoRAAdapter):
     from vllm.lora.lora_model import _is_remote_expert_key
     from vllm.lora.peft_helper import PEFTHelper
@@ -182,32 +246,46 @@ def _load_in_memory_adapter(manager, lora_request, staged: StagedLoRAAdapter):
     skip_prefixes = getattr(model, "lora_skip_prefixes", None)
 
     _check_unexpected_modules(
-        staged.tensors.keys(),
+        # All experts of a stacked tensor have the same projection name.
+        [expert_key(k, 0) if is_stacked_expert_key(k) else k for k in staged.tensors],
         _expected_lora_modules(adapter_manager),
         weights_mapper,
         skip_prefixes,
         lora_request.lora_name,
     )
 
-    tensors = staged.tensors
-    moe_ep_spec = getattr(adapter_manager, "moe_ep_load_spec", None)
-    if moe_ep_spec is not None:
-        tensors = {k: v for k, v in tensors.items() if not _is_remote_expert_key(k, moe_ep_spec)}
-
     # Build where the staged tensors live: on the GPU right after a sync, on
     # the host once offload_in_memory_adapter has moved them (a rebuild after
     # an LRU eviction then works like a load from a directory).
     build_on_host = next(iter(staged.tensors.values())).device.type == "cpu"
+    device = "cpu" if build_on_host else manager.device
+    dtype = manager.lora_config.lora_dtype
+
+    tensors = staged.tensors
+    packed_experts: Dict[str, Any] = {}
+    stacked = {k: v for k, v in tensors.items() if is_stacked_expert_key(k)}
+    # Per-expert rank or alpha patterns need one LoRALayerWeights per expert.
+    if stacked and not (staged.peft_config.get("rank_pattern") or staged.peft_config.get("alpha_pattern")):
+        packed_experts, stacked = _pack_stacked_experts(
+            adapter_manager, stacked, peft_helper, weights_mapper, skip_prefixes, device, dtype
+        )
+    tensors = {k: v for k, v in tensors.items() if not is_stacked_expert_key(k)}
+    tensors.update(unstack_expert_tensors(stacked))
+    moe_ep_spec = getattr(adapter_manager, "moe_ep_load_spec", None)
+    if moe_ep_spec is not None:
+        tensors = {k: v for k, v in tensors.items() if not _is_remote_expert_key(k, moe_ep_spec)}
+
     lora = manager._lora_model_cls.from_lora_tensors(
         lora_model_id=lora_request.lora_int_id,
         tensors=tensors,
         peft_helper=peft_helper,
-        device="cpu" if build_on_host else manager.device,
-        dtype=manager.lora_config.lora_dtype,
+        device=device,
+        dtype=dtype,
         model_vocab_size=manager.vocab_size,
         weights_mapper=weights_mapper,
         skip_prefixes=skip_prefixes,
     )
+    lora.loras.update(packed_experts)
     lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
     if not build_on_host:
         _AWAITING_OFFLOAD.add(lora_request.lora_int_id)

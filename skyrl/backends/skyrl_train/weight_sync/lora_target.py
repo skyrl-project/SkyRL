@@ -33,6 +33,11 @@ adapter is many times larger than its unique bytes (30.77 GB vs 0.62 GB on
 GLM-5.3 at rank 32). Only unique tensors are sent; the receiver re-attaches the
 public names to the same GPU storage before handing the dict to vLLM.
 
+Adapters that differ per expert are stacked instead. ``stack_expert_tensors`` turns
+the keys ``...experts.0.<suffix>`` to ``...experts.{E-1}.<suffix>`` into one key
+``...experts.*.<suffix>`` with a leading expert dimension, so a sync moves a few
+tensors per layer instead of thousands.
+
 Imports torch only: the vLLM worker patch and the trainer-side source both read
 it, and it must stay importable in a process without the wheel.
 """
@@ -40,7 +45,7 @@ it, and it must stay importable in a process without the wheel.
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterable, Mapping, Optional, Tuple
+from typing import Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 
 import torch
 
@@ -50,6 +55,9 @@ LORA_RECEIVE_TARGET_KIND = "lora"
 # manager to build the adapter from tensors staged in the worker process
 # rather than from a directory. See ``patches/vllm/patch_lora_in_memory.py``.
 IN_MEMORY_LORA_PATH_PREFIX = "skyrl-memory://"
+
+# Stands for the expert index in the key of a stacked tensor.
+STACKED_EXPERTS = ".experts.*."
 
 _EXPERT_KEY = re.compile(r"^(?P<prefix>.*\.experts\.)(?P<index>\d+)(?P<suffix>\..*)$")
 
@@ -93,6 +101,76 @@ def expand_lora_aliases(tensors: Dict[str, torch.Tensor], aliases: Mapping[str, 
             raise KeyError(f"alias {public_key!r} refers to {sent_key!r}, which was not received")
         expanded[public_key] = tensors[sent_key]
     return expanded
+
+
+def is_stacked_expert_key(key: str) -> bool:
+    return STACKED_EXPERTS in key
+
+
+def expert_key(stacked_key: str, expert: int) -> str:
+    """The public key of one expert in a stacked tensor."""
+    return stacked_key.replace(STACKED_EXPERTS, f".experts.{expert}.", 1)
+
+
+def stack_expert_tensors(
+    tensors: Mapping[str, torch.Tensor], *, aliased: Collection[str], max_numel: int
+) -> Dict[str, torch.Tensor]:
+    """Replace each complete set of per-expert tensors with one ``[num_experts, ...]`` tensor.
+
+    A set is the keys that differ only in the expert index. It is stacked when the
+    indices are ``0 .. E-1`` with ``E > 1``, the shapes and dtypes are equal, no alias
+    refers to a member (``aliased``), and the result has at most ``max_numel``
+    elements. All other tensors pass through. A stacked tensor takes the place of
+    its first member, so the order is deterministic.
+    """
+    aliased = set(aliased)
+    groups: Dict[str, Dict[int, str]] = {}
+    for key in tensors:
+        match = _EXPERT_KEY.match(key)
+        if match is not None:
+            groups.setdefault(f"{match['prefix']}*{match['suffix']}", {})[int(match["index"])] = key
+
+    stacked_at: Dict[str, str] = {}
+    members = set()
+    for stacked_key, by_index in groups.items():
+        keys = [by_index[i] for i in range(len(by_index)) if i in by_index]
+        first = tensors[keys[0]] if keys else None
+        if (
+            len(keys) != len(by_index)
+            or len(keys) < 2
+            or first.numel() * len(keys) > max_numel
+            or not aliased.isdisjoint(keys)
+            or any(tensors[k].shape != first.shape or tensors[k].dtype != first.dtype for k in keys)
+        ):
+            continue
+        stacked_at[next(iter(by_index.values()))] = stacked_key
+        members.update(keys)
+
+    result: Dict[str, torch.Tensor] = {}
+    for key, tensor in tensors.items():
+        if key in stacked_at:
+            by_index = groups[stacked_at[key]]
+            result[stacked_at[key]] = torch.stack([tensors[by_index[i]] for i in range(len(by_index))])
+        elif key not in members:
+            result[key] = tensor
+    return result
+
+
+def public_adapter_keys(tensors: Mapping[str, torch.Tensor]) -> List[str]:
+    """The per-expert keys that ``tensors`` stands for."""
+    keys: List[str] = []
+    for key, tensor in tensors.items():
+        keys.extend([expert_key(key, e) for e in range(len(tensor))] if is_stacked_expert_key(key) else [key])
+    return keys
+
+
+def unstack_expert_tensors(tensors: Mapping[str, torch.Tensor]) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Inverse of :func:`stack_expert_tensors`. Yields views, copies nothing."""
+    for key, tensor in tensors.items():
+        if is_stacked_expert_key(key):
+            yield from ((expert_key(key, e), t) for e, t in enumerate(tensor.unbind(0)))
+        else:
+            yield key, tensor
 
 
 def _expert_alias_group(key: str, experts_per_shared_adapter: int) -> Optional[Tuple[str, int]]:

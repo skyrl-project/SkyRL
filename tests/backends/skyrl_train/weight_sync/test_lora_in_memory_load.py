@@ -20,12 +20,16 @@ import pytest
 import torch
 
 from skyrl.backends.skyrl_train.patches.vllm import patch_lora_in_memory as patch
-from skyrl.backends.skyrl_train.weight_sync.lora_target import in_memory_lora_path
+from skyrl.backends.skyrl_train.weight_sync.lora_target import (
+    in_memory_lora_path,
+    stack_expert_tensors,
+)
 
 pytest.importorskip("vllm", reason="drives vLLM's LoRAModel and LoRALayerWeights directly")
 pytestmark = pytest.mark.vllm
 
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec  # noqa: E402
+from vllm.lora.model_manager import LoRAModelManager  # noqa: E402
 
 RANK, HIDDEN, INTER = 4, 16, 8
 
@@ -166,3 +170,100 @@ def test_patch_wraps_add_adapter_of_both_worker_managers(monkeypatch):
     # LRUCacheWorkerLoRAManager overrides add_adapter without calling super(), so both are wrapped.
     for cls in (WorkerLoRAManager, LRUCacheWorkerLoRAManager):
         assert cls.__dict__["add_adapter"].__name__ == "_patched_add_adapter"
+
+
+NUM_EXPERTS, PROJECTIONS = 4, ("gate_proj", "down_proj", "up_proj")
+EXPERTS = "model.layers.0.mlp.experts"
+
+
+def _gated_moe_tensors() -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(0)
+    tensors = {k: v for k, v in _tensors().items() if "self_attn" in k}
+    for e in range(NUM_EXPERTS):
+        for p in PROJECTIONS:
+            n_in, n_out = (INTER, HIDDEN) if p == "down_proj" else (HIDDEN, INTER)
+            key = f"base_model.model.{EXPERTS}.{e}.{p}"
+            tensors[f"{key}.lora_A.weight"] = torch.randn(RANK, n_in, generator=g)
+            tensors[f"{key}.lora_B.weight"] = torch.randn(n_out, RANK, generator=g)
+    return tensors
+
+
+@pytest.fixture
+def no_pinning(monkeypatch):
+    """vLLM pins host tensors, which needs a CUDA driver."""
+    for module in ("lora_model", "model_manager"):
+        monkeypatch.setattr(f"vllm.lora.{module}.PIN_MEMORY", False)
+
+
+def _gated_moe_manager(**attributes):
+    """vLLM's real ``LoRAModelManager`` without a model: enough to load and pack an adapter."""
+    manager = _manager()
+    adapter_manager = LoRAModelManager.__new__(LoRAModelManager)
+    names = [f"experts.{e}.{p}" for e in range(NUM_EXPERTS) for p in PROJECTIONS]
+    values = dict(
+        supported_lora_modules=["qkv_proj", "experts"],
+        packed_modules_mapping={"qkv_proj": ["q_proj", "k_proj", "v_proj"], "experts": names},
+        packed_modules={EXPERTS: [f"model.layers.0.mlp.{n}" for n in names]},
+        modules={},
+        model=SimpleNamespace(hf_to_vllm_mapper=None, lora_skip_prefixes=None),
+        moe_ep_load_spec=None,
+        supports_mm=False,
+        is_pooling_model=False,
+        lora_config=SimpleNamespace(max_expert_lora_rank=None),
+        _is_non_gated_moe=False,
+        _enable_moe_shared_loras=False,
+        _enable_mixed_moe_lora_format=False,
+    )
+    for name, value in {**values, **attributes}.items():
+        setattr(adapter_manager, name, value)
+    manager._adapter_manager = adapter_manager
+    return manager
+
+
+def _load(manager, tensors, **peft):
+    config = {**_peft_config(RANK), "target_modules": ["q_proj", *PROJECTIONS], **peft}
+    patch.stage_in_memory_adapter("t", tensors, config)
+    return patch._load_in_memory_adapter(manager, _request("t"), patch._STAGED["t"])
+
+
+def _stacked(tensors):
+    stacked = stack_expert_tensors(tensors, aliased=(), max_numel=10**9)
+    assert len(stacked) == 2 + 2 * len(PROJECTIONS)
+    return stacked
+
+
+def test_stacked_experts_load_like_one_tensor_per_expert(no_pinning):
+    manager = _gated_moe_manager()
+    tensors = _gated_moe_tensors()
+    stacked = _stacked(tensors)
+    loras = {"per_expert": _load(manager, tensors), "stacked": _load(manager, stacked)}
+    # The stacked tensors are in vLLM's packed layout before vLLM packs, and are not copied.
+    packed = loras["stacked"].loras[EXPERTS]
+    assert packed.lora_b[1] is stacked[f"base_model.model.{EXPERTS}.*.down_proj.lora_B.weight"]
+    for lora in loras.values():
+        manager._adapter_manager._create_merged_loras_inplace(lora)
+    assert set(loras["stacked"].loras) == set(loras["per_expert"].loras)
+    want, got = (loras[k].loras[EXPERTS] for k in ("per_expert", "stacked"))
+    assert (got.rank, got.scaling, got.lora_alphas) == (want.rank, want.scaling, want.lora_alphas)
+    for a, b in zip(want.lora_a + want.lora_b, got.lora_a + got.lora_b, strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("case", ["ep", "shared", "other_model_layout", "rank_pattern"])
+def test_stacked_experts_that_do_not_fit_are_loaded_per_expert(case, no_pinning):
+    attributes, peft = {}, {}
+    if case == "ep":
+        attributes["moe_ep_load_spec"] = MoEEPLoadSpec(ep_rank=1, local_num_experts=2, global_num_experts=4)
+    elif case == "shared":
+        attributes["_enable_moe_shared_loras"] = True
+    elif case == "other_model_layout":
+        attributes["packed_modules"] = {}
+    else:
+        peft["rank_pattern"] = {"down_proj": RANK}
+    manager = _gated_moe_manager(**attributes)
+    tensors = _gated_moe_tensors()
+    want, got = (_load(manager, t, **peft).loras for t in (tensors, _stacked(tensors)))
+    assert set(got) == set(want) and EXPERTS not in got
+    assert len([n for n in got if ".experts." in n]) == (6 if case == "ep" else 12)
+    for name in want:
+        assert torch.equal(got[name].lora_a, want[name].lora_a) and torch.equal(got[name].lora_b, want[name].lora_b)
