@@ -667,3 +667,57 @@ def test_delta_checkpoint_checksum_failure_marks_write_in_progress(tmp_path):
         _store_tensors(store)["a.weight"],
         updated_tensors["a.weight"],
     )
+
+
+@pytest.mark.parametrize("second_sync_dir", ["sync", "sync_2"])
+@pytest.mark.parametrize("first_run_versions", [1, 3])
+def test_local_checkpoint_store_restarts_from_base_for_a_new_run(tmp_path, first_run_versions, second_sync_dir):
+    """A relaunched trainer publishes from version 1 again, whatever version the local checkpoint is at."""
+    base_tensors = {"a.weight": torch.zeros(8, dtype=torch.bfloat16)}
+    base_dir = tmp_path / "base"
+    receiver_dir = tmp_path / "receiver"
+    _write_checkpoint(base_dir, base_tensors)
+
+    def run(run_id, sync_dir, values):
+        publisher = DeltaCheckpointPublisher(
+            base_model_path=str(base_dir),
+            sync_dir=str(tmp_path / sync_dir),
+            publish_staging_dir=str(tmp_path / "staging_dir"),
+        )
+        store = LocalCheckpointStore(
+            base_model_path=str(base_dir), local_checkpoint_dir=str(receiver_dir), run_id=run_id
+        )
+        for value in values:
+            tensors = {"a.weight": torch.full((8,), value, dtype=torch.bfloat16)}
+            update_info = publisher.publish(publisher.create_delta_files(_source(tensors)))
+            store.fetch(update_info["target_version"], sync_dir=update_info["sync_dir"], uri=update_info["uri"])
+            store.validate_ready(update_info["target_version"])
+            assert torch.equal(_store_tensors(store)["a.weight"], tensors["a.weight"])
+
+    run("run-1", "sync", [float(v) for v in range(1, first_run_versions + 1)])
+    run("run-2", second_sync_dir, [50.0, 51.0, 52.0, 53.0])
+
+
+def test_local_checkpoint_store_reinit_within_a_run_keeps_progress(tmp_path):
+    """Surviving servers are re-initialized when the server set changes and must not replay."""
+    base_dir = tmp_path / "base"
+    receiver_dir = tmp_path / "receiver"
+    _write_checkpoint(base_dir, {"a.weight": torch.zeros(8, dtype=torch.bfloat16)})
+    updated = {"a.weight": torch.ones(8, dtype=torch.bfloat16)}
+    publisher = DeltaCheckpointPublisher(
+        base_model_path=str(base_dir),
+        sync_dir=str(tmp_path / "sync"),
+        publish_staging_dir=str(tmp_path / "staging_dir"),
+    )
+    update_info = publisher.publish(publisher.create_delta_files(_source(updated)))
+
+    def open_store():
+        return LocalCheckpointStore(
+            base_model_path=str(base_dir), local_checkpoint_dir=str(receiver_dir), run_id="run-1"
+        )
+
+    open_store().fetch(update_info["target_version"], uri=update_info["uri"])
+    store = open_store()
+    assert _read_state(receiver_dir)["version"] == 1
+    store.validate_ready(1)
+    assert torch.equal(_store_tensors(store)["a.weight"], updated["a.weight"])

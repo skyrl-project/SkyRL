@@ -54,3 +54,11 @@ def test_update_servers_keeps_the_publisher_and_reinits_receivers(monkeypatch, i
     else:
         assert posts == []
     client.close()
+
+
+def test_run_id_is_stable_within_an_engine_and_unique_across_engines():
+    engine = make_engine(client=None)
+    run_id = engine._receiver_init_payload()["run_id"]
+    assert run_id
+    assert engine._receiver_init_payload()["run_id"] == run_id
+    assert make_engine(client=None)._receiver_init_payload()["run_id"] != run_id

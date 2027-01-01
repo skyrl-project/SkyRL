@@ -455,6 +455,8 @@ class CheckpointState:
     write_in_progress: bool = False
     target_version: Optional[int] = None
     base_model_path: str = ""
+    # Trainer run whose deltas `version` counts.
+    run_id: Optional[str] = None
 
     @classmethod
     def from_json(cls, data: dict) -> "CheckpointState":
@@ -463,6 +465,7 @@ class CheckpointState:
             write_in_progress=bool(data.get("write_in_progress", False)),
             target_version=(int(data["target_version"]) if data.get("target_version") is not None else None),
             base_model_path=str(data.get("base_model_path", "")),
+            run_id=data.get("run_id"),
         )
 
     def to_json(self) -> dict:
@@ -471,6 +474,7 @@ class CheckpointState:
             "write_in_progress": self.write_in_progress,
             "target_version": self.target_version,
             "base_model_path": self.base_model_path,
+            "run_id": self.run_id,
         }
 
 
@@ -558,10 +562,22 @@ def _tensor_locations(checkpoint_dir: Path) -> dict[str, TensorLocation]:
 
 
 class LocalCheckpointStore:
-    """Mutable host-local checkpoint used by fetch-before-pause delta sync."""
+    """Mutable host-local checkpoint used by fetch-before-pause delta sync.
 
-    def __init__(self, base_model_path: str, local_checkpoint_dir: str, cloud_download_workers: int = 4) -> None:
+    Versions are only comparable within one trainer run: every run publishes from version 1 against
+    the base checkpoint. Opening the store with a ``run_id`` other than the recorded one therefore
+    restarts it from base; the same ``run_id`` keeps its progress. ``None`` skips the check.
+    """
+
+    def __init__(
+        self,
+        base_model_path: str,
+        local_checkpoint_dir: str,
+        cloud_download_workers: int = 4,
+        run_id: Optional[str] = None,
+    ) -> None:
         self.base_model_path = base_model_path
+        self.run_id = run_id
         self.root = Path(local_checkpoint_dir)
         self.weights_dir = _weights_dir(self.root)
         self.deltas_dir = _deltas_dir(self.root)
@@ -595,6 +611,7 @@ class LocalCheckpointStore:
                 write_in_progress=False,
                 target_version=None,
                 base_model_path=self.base_model_path,
+                run_id=self.run_id,
             )
         )
 
@@ -602,7 +619,12 @@ class LocalCheckpointStore:
         with FileLock(self.lock_path):
             state = self._read_state()
             if state is not None:
-                return
+                if self.run_id is None or state.run_id == self.run_id:
+                    return
+                # A reused `sync_dir` gives the new run's deltas the same URIs, and so the same
+                # cache directories, as the previous run's.
+                shutil.rmtree(self.deltas_dir, ignore_errors=True)
+                self.deltas_dir.mkdir(parents=True, exist_ok=True)
             self._reset_from_base()
 
     def _current_checkpoint_dir(self) -> Path:
@@ -647,6 +669,7 @@ class LocalCheckpointStore:
                     write_in_progress=True,
                     target_version=target_version,
                     base_model_path=self.base_model_path,
+                    run_id=self.run_id,
                 )
             )
             try:
@@ -691,6 +714,7 @@ class LocalCheckpointStore:
                         write_in_progress=False,
                         target_version=None,
                         base_model_path=self.base_model_path,
+                        run_id=self.run_id,
                     )
                 )
             except Exception:
@@ -700,6 +724,7 @@ class LocalCheckpointStore:
                         write_in_progress=True,
                         target_version=target_version,
                         base_model_path=self.base_model_path,
+                        run_id=self.run_id,
                     )
                 )
                 raise
