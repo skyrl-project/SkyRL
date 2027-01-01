@@ -63,10 +63,10 @@ The layers follow `lora_config.merge_lora`:
   `engine_init_kwargs.lora_target_modules` to the adapted modules only.
   - Without the routed experts: list the trainer targets with `*.shared_experts.linear_fc1` and
     `*.shared_experts.linear_fc2`, as the script does with `LORA=1`.
-  - With one adapter per routed expert: use the trainer targets `linear_fc1` and `linear_fc2`, and add `experts` to
-    `lora_target_modules` (`EXPERT_LORA=1` in the script). Then the engine runs all requests on another MoE kernel, and
-    the trainer follows. Set `scale_moe_lora_rank=true` with `normalize_moe_lora=true` to give the experts smaller
-    slots. Expert parallel must be 1.
+  - With one adapter per routed expert (`EXPERT_LORA=1` in the script): use the trainer targets `linear_fc1` and
+    `linear_fc2`, add `experts` to `lora_target_modules`, and set `trainer.policy.model.lora.share_expert_adapters=false`.
+    Then the engine runs all requests on another MoE kernel, and the trainer follows. Set `scale_moe_lora_rank=true` with
+    `normalize_moe_lora=true` to give the experts smaller slots. Expert parallel must be 1.
 
 Router adapters and `experts_shared_outer_loras` are not supported.
 

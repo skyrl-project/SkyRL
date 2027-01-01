@@ -45,6 +45,9 @@ def test_config_check_requires_the_nvfp4_kv_cache_and_the_bit_exact_lm_head(monk
     cfg = _bit_exact_cfg()
     cfg.trainer.policy.model.lora.rank = 16
     cfg.trainer.policy.megatron_config.lora_config.merge_lora = False
+    with pytest.raises(ValueError, match="share_expert_adapters=false"):
+        apply_bit_exact_cfg(cfg)
+    cfg.trainer.policy.model.lora.share_expert_adapters = False
     apply_bit_exact_cfg(cfg)
     kwargs = cfg.trainer.policy.megatron_config.transformer_config_kwargs
     assert kwargs["qwen4_bit_exact_merge_lora"] is False and kwargs["qwen4_bit_exact_max_lora_rank"] == 16

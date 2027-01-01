@@ -46,6 +46,7 @@ if [ "${LORA:-0}" = "1" ]; then
       "trainer.policy.model.lora.target_modules=[linear_qkv,linear_proj,in_proj,out_proj,linear_fc1,linear_fc2]"
       # The experts train at rank 32 / top_k 8 = 4, and the engines size their expert slots to it.
       trainer.policy.megatron_config.lora_config.normalize_moe_lora=true
+      trainer.policy.model.lora.share_expert_adapters=false
       generator.inference_engine.scale_moe_lora_rank=true
     )
   fi
