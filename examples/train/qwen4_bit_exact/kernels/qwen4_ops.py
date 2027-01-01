@@ -2,7 +2,7 @@
 
 Each op runs the kernels the rollout engine runs for one packed prefill, and differentiates a PyTorch
 reference of the same math. The kernels need the patched vLLM
-that this folder pins and an SM100 GPU. The ``*_reference`` functions run anywhere.
+of the ``qwen4-bit-exact`` extra and an SM100 GPU. The ``*_reference`` functions run anywhere.
 
 All ops take packed tokens: activations are ``[T, ...]`` and ``cu_seqlens`` (``[num_seqs + 1]``) holds the
 sequence boundaries.

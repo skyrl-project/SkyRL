@@ -10,7 +10,7 @@
 3. Compares the response-token logprobs as FP32 bit patterns: decode vs prefill, and prefill at 1 vs 32.
 
 The script calls vLLM directly, so no ``min_tokens`` mask applies. For Qwen4 the engine needs the patched
-vLLM that this folder pins. ``RESULTS.md`` has reference results.
+vLLM of the ``qwen4-bit-exact`` extra. ``RESULTS.md`` has reference results.
 """
 
 import argparse

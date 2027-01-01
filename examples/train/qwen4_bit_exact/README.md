@@ -95,7 +95,8 @@ wheel of its base release, which `[tool.uv.extra-build-variables]` names. To cha
 
 1. Push the new fork commit.
 2. Change `rev` in `[tool.uv.sources]`.
-3. Change the wheel URL and the version in `[tool.uv.extra-build-variables]` if the base release changes.
+3. If the base release changes, change the `vllm` version in the extra, and the wheel URL and version in
+   `[tool.uv.extra-build-variables]`.
 4. Run `uv lock`.
 5. Run the GPU tests again.
 

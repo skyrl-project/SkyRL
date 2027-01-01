@@ -225,7 +225,8 @@ megatron = [
 # pins. Both extras share the overrides in [tool.uv], so a vLLM bump must also move the fork.
 qwen4-bit-exact = [
     "skyrl[megatron-base]",
-    "vllm; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # The base release of the fork. The fork's build reports this version.
+    "vllm==0.36.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 # Opt-in FlashAttention 4. NOT part of `megatron`, so the default install runs FA2.
