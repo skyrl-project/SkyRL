@@ -87,8 +87,20 @@ def test_the_check_is_off_by_default_when_the_rollouts_use_the_current_weights(m
     if staleness is not None:
         cfg.trainer.fully_async.enabled = True
         cfg.trainer.fully_async.max_staleness_steps = staleness
+        cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.policy_mini_batch_size
     apply_bit_exact_cfg(cfg)
     assert cfg.trainer.algorithm.check_logprobs_mismatch is expected
+
+
+def test_colocated_rollouts_that_span_a_weight_sync_keep_the_check(monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    cfg = _bit_exact_cfg()
+    cfg.generator.sampling_params.logprobs = 1
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.max_staleness_steps = 0
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.policy_mini_batch_size + 1
+    apply_bit_exact_cfg(cfg)
+    assert cfg.trainer.algorithm.check_logprobs_mismatch is True
 
 
 def test_only_the_policy_workers_import_the_bit_exact_model(monkeypatch):

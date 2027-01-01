@@ -1320,6 +1320,12 @@ class AlgorithmConfig(BaseConfig):
     ``None`` (default) means ``True``, but the forward pass is still skipped for a loss that does not read the
     ``old`` logprobs (for example ``rollout_is``); the entrypoints of ``examples/train/qwen4_bit_exact`` set ``False`` when
     every rollout uses the current weights."""
+    check_logprobs_mismatch_interval: int = 1
+    """With ``check_logprobs_mismatch=true``, run the check on step 1 and then on every n-th step after it.
+
+    The other steps train as with ``check_logprobs_mismatch=false``: the rollout logprobs are the ``old`` logprobs and
+    the policy forward pass is skipped. ``minibatch_rollout_logprobs_abs_diff_*`` needs no extra forward pass, so
+    every step still logs it. A value above 1 requires ``check_logprobs_mismatch=true``."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
     Mutually exclusive with ``use_kl_in_reward``."""

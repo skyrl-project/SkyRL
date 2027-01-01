@@ -1432,13 +1432,20 @@ class RayPPOTrainer:
         output = self.dispatch.forward(model, data_fwd_pass)
         return loss_fn_outputs_to_tensor(output.loss_fn_outputs, key=key)
 
+    def _check_logprobs_mismatch_now(self) -> Optional[bool]:
+        """`check_logprobs_mismatch` for the current step: `true` becomes `false` between two checks."""
+        algorithm = self.cfg.trainer.algorithm
+        if algorithm.check_logprobs_mismatch and (self.global_step - 1) % algorithm.check_logprobs_mismatch_interval:
+            return False
+        return algorithm.check_logprobs_mismatch
+
     def _skip_policy_forward(self, training_input: TrainingInputBatch) -> bool:
         """Whether the policy forward pass producing the "old" logprobs can be skipped.
 
         Safe only when the loss optimizes against rollout logprobs and nothing else reads the
         old logprobs: rollout logprobs are present (these losses fall back to old logprobs
         without them), the KL reward penalty is off, and off-policy correction is disabled.
-        An explicit `check_logprobs_mismatch=true` also reads them, for the comparison.
+        An explicit `check_logprobs_mismatch=true` also reads them, for the comparison, on the steps that check.
 
         `cispo` is anchor-dependent: with `cispo.cispo_anchor="rollout"` it optimizes against the
         rollout logprobs (like `rollout_is`) and never reads the old logprobs, so the forward can
@@ -1458,7 +1465,7 @@ class RayPPOTrainer:
             and training_input.get("rollout_logprobs", None) is not None
             and not algorithm.use_kl_in_reward
             and not off_policy_correction_enabled(algorithm.off_policy_correction)
-            and algorithm.check_logprobs_mismatch is not True
+            and self._check_logprobs_mismatch_now() is not True
         )
 
     @torch.no_grad()
@@ -1523,11 +1530,10 @@ class RayPPOTrainer:
 
         # Policy forward. Skipped for losses that optimize against rollout logprobs (see
         # `_skip_policy_forward`), where the resulting logprobs are never read.
-        # With `check_logprobs_mismatch=false`, the rollout logprobs are the old logprobs, so the policy forward is
-        # skipped too.
+        # With `check_logprobs_mismatch=false`, and on the steps between two checks, the rollout logprobs are the old
+        # logprobs, so the policy forward is skipped too.
         from_rollout = (
-            self.cfg.trainer.algorithm.check_logprobs_mismatch is False
-            and training_input.get("rollout_logprobs", None) is not None
+            self._check_logprobs_mismatch_now() is False and training_input.get("rollout_logprobs", None) is not None
         )
         if self._skip_policy_forward(training_input):
             action_log_probs = None

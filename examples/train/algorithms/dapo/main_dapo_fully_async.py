@@ -9,6 +9,7 @@ import torch
 from typing import List, Optional, Tuple
 
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+from skyrl.train.partial_rollout_trainer import PartialRolloutRayPPOTrainer
 from skyrl.train.utils import initialize_ray, validate_cfg
 from skyrl.train.entrypoints.main_base import BasePPOExp
 
@@ -17,7 +18,9 @@ from skyrl.train.generators.base import GeneratorOutput
 from examples.train.algorithms.dapo.main_dapo import DAPOConfig, apply_soft_overlong_punishment
 
 
-class FullyAsyncDAPOTrainer(FullyAsyncRayPPOTrainer):
+class _SoftOverlongPunishmentMixin:
+    """Adds DAPO's soft overlong punishment to a fully async trainer."""
+
     @torch.no_grad()
     def postprocess_generator_output(
         self,
@@ -58,9 +61,20 @@ class FullyAsyncDAPOTrainer(FullyAsyncRayPPOTrainer):
         )
 
 
+class FullyAsyncDAPOTrainer(_SoftOverlongPunishmentMixin, FullyAsyncRayPPOTrainer):
+    pass
+
+
+class PartialRolloutDAPOTrainer(_SoftOverlongPunishmentMixin, PartialRolloutRayPPOTrainer):
+    """For inference engines that share the GPUs with the trainer."""
+
+
 class FullyAsyncDAPOExp(BasePPOExp):
     def get_trainer(self, *args, **kwargs):
-        return FullyAsyncDAPOTrainer(*args, **kwargs)
+        # The same choice as in examples/train/fully_async/main_fully_async.py.
+        colocated = self.cfg.trainer.placement.colocate_all
+        trainer_cls = PartialRolloutDAPOTrainer if colocated else FullyAsyncDAPOTrainer
+        return trainer_cls(*args, **kwargs)
 
 
 @ray.remote(num_cpus=1)

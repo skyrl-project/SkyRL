@@ -31,8 +31,12 @@ By default the trainer trusts the rollout logprobs and does not compute its own 
 `trainer.algorithm.check_logprobs_mismatch=true` to compare them. `policy/rollout_train_logprobs_bit_mismatches` then
 counts the tokens whose FP32 logprobs differ, and it must be 0. `RESULTS.md` has the measured results.
 
+The check adds a policy forward pass. Set `trainer.algorithm.check_logprobs_mismatch_interval=n` to run it only on
+steps 1, n+1, 2n+1 and so on.
+
 In fully async training with `trainer.fully_async.max_staleness_steps` above 0, the count is not 0: rollouts use older
-weights than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0`.
+weights than the trainer, so their logprobs differ. To check fully async training, set `max_staleness_steps=0` and
+`trainer.fully_async.num_parallel_generation_workers` to `trainer.policy_mini_batch_size`.
 
 ## How it works
 

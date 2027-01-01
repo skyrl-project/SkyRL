@@ -198,14 +198,17 @@ class _Batch(dict):
         return {k: self[k] for k in keys}
 
 
-def _forward_trainer(check_logprobs_mismatch):
+def _forward_trainer(check_logprobs_mismatch, interval=1, global_step=1):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
+    from skyrl.train.trainer import RayPPOTrainer
 
     algorithm = AlgorithmConfig(
         policy_loss_type="dual_clip",
         off_policy_correction=OffPolicyCorrectionConfig(tis_ratio_type="token"),
         check_logprobs_mismatch=check_logprobs_mismatch,
+        check_logprobs_mismatch_interval=interval,
     )
     trainer = SimpleNamespace(
         cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm, fused_lm_head_logprob_backend="torch")),
@@ -213,9 +216,11 @@ def _forward_trainer(check_logprobs_mismatch):
         ref_model=None,
         dispatch=MagicMock(),
         all_metrics={},
+        global_step=global_step,
         _skip_policy_forward=lambda batch: False,
         _execute_forward_pass=MagicMock(return_value=torch.full((2, 3), -0.25)),
     )
+    trainer._check_logprobs_mismatch_now = lambda: RayPPOTrainer._check_logprobs_mismatch_now(trainer)
     batch = _Batch(
         sequences=torch.ones(2, 5, dtype=torch.long),
         attention_mask=torch.ones(2, 5, dtype=torch.long),
@@ -255,6 +260,27 @@ def test_an_explicit_mismatch_check_keeps_the_policy_forward_of_rollout_is(check
     from skyrl.train.trainer import RayPPOTrainer
 
     algorithm = AlgorithmConfig(policy_loss_type="rollout_is", check_logprobs_mismatch=check)
-    trainer = SimpleNamespace(cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)))
+    trainer = SimpleNamespace(cfg=SimpleNamespace(trainer=SimpleNamespace(algorithm=algorithm)), global_step=1)
+    trainer._check_logprobs_mismatch_now = lambda: RayPPOTrainer._check_logprobs_mismatch_now(trainer)
     batch = _Batch(rollout_logprobs=torch.zeros(1, 3))
     assert RayPPOTrainer._skip_policy_forward(trainer, batch) is skipped
+    # Between two checks, an explicit check does not need the forward either.
+    algorithm.check_logprobs_mismatch_interval = 3
+    trainer.global_step = 2
+    assert RayPPOTrainer._skip_policy_forward(trainer, batch) is True
+
+
+def test_the_interval_checks_step_1_and_every_nth_step_after_it():
+    from skyrl.train.trainer import RayPPOTrainer
+
+    checked = []
+    for step in range(1, 8):
+        trainer, batch = _forward_trainer(check_logprobs_mismatch=True, interval=3, global_step=step)
+        out = RayPPOTrainer.fwd_logprobs_values_reward(trainer, batch)
+        if trainer._execute_forward_pass.called:
+            checked.append(step)
+        else:
+            assert torch.equal(out["action_log_probs"], batch["rollout_logprobs"])
+        logged = "policy/rollout_train_logprobs_bit_mismatches" in trainer.all_metrics
+        assert logged is trainer._execute_forward_pass.called
+    assert checked == [1, 4, 7]

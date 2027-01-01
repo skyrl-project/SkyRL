@@ -1813,7 +1813,7 @@ def test_no_mismatch_check_requires_rollout_logprobs():
     cfg = _make_validated_test_config()
     cfg.trainer.algorithm.check_logprobs_mismatch = False
     cfg.generator.sampling_params.logprobs = None
-    with pytest.raises(ValueError, match="requires rollout logprobs"):
+    with pytest.raises(ValueError, match="rollout logprobs"):
         validate_cfg(cfg)
 
     cfg = _make_validated_test_config()
@@ -1822,6 +1822,28 @@ def test_no_mismatch_check_requires_rollout_logprobs():
     cfg.trainer.fully_async.enabled = True
     cfg.trainer.fully_async.max_staleness_steps = 1
     validate_cfg(cfg)  # allowed with stale rollouts
+
+
+@pytest.mark.parametrize(
+    "check, interval, logprobs, match",
+    [
+        (True, 0, 1, "at least 1"),
+        (None, 5, 1, "check_logprobs_mismatch=true"),
+        (False, 5, 1, "check_logprobs_mismatch=true"),
+        (True, 5, None, "rollout logprobs"),
+        (True, 5, 1, None),
+    ],
+)
+def test_mismatch_check_interval_validation(check, interval, logprobs, match):
+    cfg = _make_validated_test_config()
+    cfg.trainer.algorithm.check_logprobs_mismatch = check
+    cfg.trainer.algorithm.check_logprobs_mismatch_interval = interval
+    cfg.generator.sampling_params.logprobs = logprobs
+    if match is None:
+        validate_cfg(cfg)
+    else:
+        with pytest.raises(ValueError, match=match):
+            validate_cfg(cfg)
 
 
 def test_registered_fused_lm_head_backend_is_accepted():

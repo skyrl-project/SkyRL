@@ -27,11 +27,15 @@ def apply_bit_exact_cfg(cfg: SkyRLTrainConfig) -> None:
 def _default_check_logprobs_mismatch(cfg: SkyRLTrainConfig) -> None:
     """Trust the rollout logprobs unless the user chose: no recompute before training, no mismatch metrics.
 
-    Rollouts on older weights cannot match the trainer, so a fully async run with staleness keeps the recompute.
+    Rollouts on older weights cannot match the trainer, so a fully async run with such rollouts keeps the recompute.
+    With colocated engines, more generation workers than one mini-batch also give such rollouts, at any staleness limit.
     """
     algorithm, fully_async = cfg.trainer.algorithm, cfg.trainer.fully_async
     if algorithm.check_logprobs_mismatch is None:
-        on_current_weights = not (fully_async.enabled and fully_async.max_staleness_steps > 0)
+        on_current_weights = not fully_async.enabled or (
+            fully_async.max_staleness_steps == 0
+            and fully_async.num_parallel_generation_workers <= cfg.trainer.policy_mini_batch_size
+        )
         has_rollout_logprobs = cfg.generator.sampling_params.logprobs is not None
         algorithm.check_logprobs_mismatch = not (on_current_weights and has_rollout_logprobs)
 

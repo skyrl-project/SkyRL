@@ -792,11 +792,19 @@ def validate_cfg(cfg: SkyRLTrainConfig):
                 "`trainer.algorithm.off_policy_correction` doesn't support clip_cov or kl_cov policy loss types"
             )
 
-    if cfg.trainer.algorithm.check_logprobs_mismatch is False:
+    check_interval = cfg.trainer.algorithm.check_logprobs_mismatch_interval
+    if check_interval < 1:
+        raise ValueError(f"trainer.algorithm.check_logprobs_mismatch_interval must be at least 1, got {check_interval}")
+    if check_interval > 1 and cfg.trainer.algorithm.check_logprobs_mismatch is not True:
+        raise ValueError(
+            "trainer.algorithm.check_logprobs_mismatch_interval > 1 requires "
+            "trainer.algorithm.check_logprobs_mismatch=true"
+        )
+    if cfg.trainer.algorithm.check_logprobs_mismatch is False or check_interval > 1:
         if cfg.generator.sampling_params.logprobs is None:
             raise ValueError(
-                "trainer.algorithm.check_logprobs_mismatch=false requires rollout logprobs "
-                "(generator.sampling_params.logprobs)"
+                "trainer.algorithm.check_logprobs_mismatch=false and check_logprobs_mismatch_interval > 1 require "
+                "rollout logprobs (generator.sampling_params.logprobs)"
             )
 
     if cfg.trainer.policy.model.lora.rank > 0:
