@@ -22,6 +22,7 @@ from skyrl.backends.skyrl_train.workers.worker import CriticWorkerBase, PolicyWo
 from skyrl.backends.skyrl_train.workers.worker_utils import BatchIterator
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.trainer import RayPPOTrainer
+from skyrl.train.utils.trainer_utils import ResumeMode, cleanup_stale_checkpoints
 from skyrl.train.utils.utils import validate_batch_sizes
 from tests.backends.skyrl_train.sample_support_helpers import csr
 from tests.train.util import example_dummy_config
@@ -812,3 +813,89 @@ def test_save_checkpoints_marks_latest_only_once_write_is_durable(
         assert latest_at_finalize[-1] == "1"
         assert read_latest() == "2"
         assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_2", "global_step_3"]
+
+
+def test_load_checkpoints_removes_stale_newer_step_on_latest_resume(
+    dummy_config, dummy_tokenizer, dummy_generator, tmp_path
+):
+    """Resuming from `latest` removes stale higher-step checkpoint directories on all nodes and driver."""
+    (tmp_path / "global_step_10").mkdir()
+    torch.save({"global_step": 10}, tmp_path / "global_step_10" / "trainer_state.pt")
+    (tmp_path / "global_step_20").mkdir()
+    (tmp_path / "latest_ckpt_global_step.txt").write_text("10")
+
+    dummy_config.trainer.ckpt_path = str(tmp_path)
+    dummy_config.trainer.ckpt_interval = 10
+    dummy_config.trainer.max_ckpts_to_keep = 1
+    dummy_config.trainer.resume_mode = "latest"
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=dummy_tokenizer,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=dummy_generator,
+    )
+    trainer.train_dataloader = MagicMock()
+    trainer.train_dataloader.state_dict.return_value = {}
+    trainer.dispatch = MagicMock()
+    trainer.dispatch.save_checkpoint.return_value = True
+
+    mock_run_on_each_node = MagicMock(side_effect=lambda node_ids, fn, *args: fn(*args))
+    with patch("skyrl.train.trainer.run_on_each_node", mock_run_on_each_node):
+        resumed_step, _ = trainer.load_checkpoints()
+        assert resumed_step == 10
+        assert [p.name for p in tmp_path.glob("global_step_*")] == ["global_step_10"]
+        assert mock_run_on_each_node.call_args[0][1] is cleanup_stale_checkpoints
+
+        trainer.global_step = 15
+        trainer.save_checkpoints()
+        assert (tmp_path / "latest_ckpt_global_step.txt").read_text() == "15"
+        assert [p.name for p in tmp_path.glob("global_step_*")] == ["global_step_15"]
+
+
+def test_load_checkpoints_preserves_newer_step_when_not_latest_or_invalid(
+    dummy_config, dummy_tokenizer, dummy_generator, tmp_path
+):
+    """Explicit resume paths, failed consistency checks, and missing target dirs do not delete newer folders."""
+    (tmp_path / "global_step_10").mkdir()
+    torch.save({"global_step": 10}, tmp_path / "global_step_10" / "trainer_state.pt")
+    (tmp_path / "global_step_50").mkdir()
+    (tmp_path / "latest_ckpt_global_step.txt").write_text("10")
+
+    dummy_config.trainer.ckpt_path = str(tmp_path)
+    dummy_config.trainer.ckpt_interval = 10
+    dummy_config.trainer.resume_mode = "latest"
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=dummy_tokenizer,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=dummy_generator,
+    )
+    trainer.train_dataloader = MagicMock()
+    trainer.dispatch = MagicMock()
+
+    with patch("skyrl.train.trainer.run_on_each_node", lambda node_ids, fn, *args: fn(*args)):
+        with pytest.raises(ValueError, match="Inconsistent checkpoint folder"):
+            trainer.load_checkpoints()
+        assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_10", "global_step_50"]
+
+        trainer.resume_mode = ResumeMode.FROM_PATH
+        dummy_config.trainer.resume_path = str(tmp_path / "global_step_10")
+        resumed_step, _ = trainer.load_checkpoints()
+        assert resumed_step == 10
+        assert sorted(p.name for p in tmp_path.glob("global_step_*")) == ["global_step_10", "global_step_50"]
+
+        # If the target directory at `latest` is missing, raise FileNotFoundError without deleting newer dirs.
+        (tmp_path / "global_step_10" / "trainer_state.pt").unlink()
+        (tmp_path / "global_step_10").rmdir()
+        (tmp_path / "global_step_50").rmdir()
+        (tmp_path / "global_step_20").mkdir()
+        trainer.resume_mode = ResumeMode.LATEST
+        with pytest.raises(FileNotFoundError):
+            trainer.load_checkpoints()
+        assert [p.name for p in tmp_path.glob("global_step_*")] == ["global_step_20"]
