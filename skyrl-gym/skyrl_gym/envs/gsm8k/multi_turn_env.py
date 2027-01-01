@@ -15,11 +15,14 @@ class GSM8kMultiTurnEnv(BaseTextEnv):
         assert "ground_truth" in reward_spec, "reward_spec.ground_truth is required"
 
         self.ground_truth: str = reward_spec["ground_truth"]
+        # `SkyRLGymGenerator` writes `generator.max_turns` to `extras["max_turns"]`, so the
+        # dataset's `extra_info.max_turns` only applies when the env is built without it.
+        extra_info = extras.get("extra_info") or {}
         self.max_turns = 5
         if "max_turns" in extras:
             self.max_turns = int(extras["max_turns"])
-        elif "max_turns" in extras["extra_info"]:
-            self.max_turns = int(extras["extra_info"]["max_turns"])
+        elif "max_turns" in extra_info:
+            self.max_turns = int(extra_info["max_turns"])
 
         format_score = 0.2
         self.format_score_per_turn: float = format_score / self.max_turns
