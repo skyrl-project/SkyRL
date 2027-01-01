@@ -881,7 +881,25 @@ async def test_agent_loop_pads_a_stop_string_eos_support_row_in_single_turn_mode
 
 @pytest.mark.asyncio
 @patch("skyrl_gym.make")
-async def test_generate_batched(mock_make, mock_tokenizer, mock_llm, mock_env, generator_cfg, mock_env_cfg):
+@pytest.mark.parametrize(
+    "stop_reason,zero_reward,expected_reward",
+    [("stop", False, 1.0), ("stop", True, 1.0), ("length", False, 1.0), ("length", True, 0.0)],
+)
+async def test_generate_batched(
+    mock_make,
+    mock_tokenizer,
+    mock_llm,
+    mock_env,
+    generator_cfg,
+    mock_env_cfg,
+    stop_reason,
+    zero_reward,
+    expected_reward,
+):
+    generator_cfg.zero_reward_on_non_stop = zero_reward
+    response = mock_llm.generate.side_effect({"prompts": ["prompt"]})
+    response["stop_reasons"] = [stop_reason]
+    mock_llm.generate = AsyncMock(return_value=response)
     mock_make.return_value = mock_env
     mock_env.init.return_value = ([{"role": "user", "content": "Initial input"}], {})
 
@@ -907,8 +925,8 @@ async def test_generate_batched(mock_make, mock_tokenizer, mock_llm, mock_env, g
     # uses output from llm directly
     assert generator_output["response_ids"][0] == MOCK_LLM_OUTPUT_IDS
 
-    assert generator_output["rewards"][0] == 1.0
-    assert generator_output["stop_reasons"][0] == "stop"
+    assert generator_output["rewards"][0] == expected_reward
+    assert generator_output["stop_reasons"][0] == stop_reason
     assert generator_output["loss_masks"][0] == [1] * len(MOCK_LLM_OUTPUT_IDS)
 
 
