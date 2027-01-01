@@ -1,0 +1,32 @@
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update -y && apt-get install -y wget curl ca-certificates git kmod libxml2 build-essential libnuma-dev \
+    python3.12 python3.12-dev python3.12-venv
+
+RUN curl -LsSf https://astral.sh/uv/0.9.4/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+ENV RAY_RUNTIME_ENV_HOOK=ray._private.runtime_env.uv_runtime_env_hook.hook
+
+RUN apt-get update \
+    && apt-get install -y openssh-server iputils-ping net-tools iproute2 traceroute netcat-openbsd \
+    libopenexr-dev libxi-dev libglfw3-dev libglew-dev libomp-dev libxinerama-dev libxcursor-dev tzdata \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN apt update && apt install --fix-broken && apt install -y default-jre-headless openjdk-8-jdk \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Intel GPU user-space driver (Level Zero + OpenCL).
+# The OMIX pin selects a validated set of packages from Intel's apt repo.
+ARG INTEL_OMIX_VERSION=0.4.1
+RUN set -eux; \
+    apt-get update -y; \
+    apt-get install -y --no-install-recommends gnupg; \
+    curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key \
+        | gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg; \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
+        > /etc/apt/sources.list.d/intel-gpu-noble.list; \
+    apt-get update -y; \
+    apt-get install -y --no-install-recommends ocl-icd-libopencl1 intel-gpu-compute; \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
