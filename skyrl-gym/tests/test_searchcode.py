@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import skyrl_gym
 import pytest
 from omegaconf import DictConfig
@@ -59,3 +61,24 @@ def test_python_code_execution(action, expected_output):
     observation_content = output["observations"][0]["content"]
 
     assert expected_output == observation_content
+
+
+@pytest.mark.parametrize(
+    "observation, final_action, expected_reward",
+    [
+        ("#### 42", "<solution>#### 0</solution>", 0.0),
+        ("#### 0", "<solution>#### 42</solution>", 1.0),
+        ("#### 42", "No answer", 0.0),
+    ],
+)
+def test_searchcode_reward_ignores_tool_output(observation, final_action, expected_reward):
+    env = skyrl_gym.make("searchcode", extras={"reward_spec": {"ground_truth": "42"}, "max_turns": 2})
+    with patch.object(env, "_execute_tool", return_value=observation):
+        first = env.step("<tool><python>print(result)</python></tool>")
+    assert first["observations"][0]["content"] == observation
+    assert first["reward"] == 0
+
+    final = env.step(final_action)
+    assert final["done"]
+    assert env.chat_history[1] == first["observations"][0]
+    assert final["reward"] == expected_reward
