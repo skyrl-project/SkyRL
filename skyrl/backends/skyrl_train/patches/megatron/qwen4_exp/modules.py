@@ -160,10 +160,11 @@ class Qwen4ExpPLE(nn.Module):
     """HF ``Qwen4ExpTextPLELayer`` for packed (THD) sequences.
 
     The hashed n-gram table (``ple_embedding.ngram_embedding``, ~51B parameters) is frozen. Its
-    rows are sharded contiguously over the expert-parallel group (whose ranks already run every
-    forward in lockstep for the MoE all-to-all), any group size, and are loaded straight from the
-    HF safetensors shards rather than through the bridge, which would materialize all of it. The
-    shard lives in pinned host memory and is looked up on the CPU (a few MB per micro-batch).
+    rows are sharded contiguously over the expert-parallel group, or without expert parallelism over
+    the context-parallel group. The ranks of both groups run every forward in lockstep. The rows are
+    loaded straight from the HF safetensors shards rather than through the bridge, which would
+    materialize all of them. The shard lives in pinned host memory and is looked up on the CPU (a few
+    MB per micro-batch).
 
     Forward expects ``set_tokens(input_ids, cu_seqlens)`` to have been called for the current
     micro-batch (a forward pre-hook on the GPTModel does it, see ``provider.py``).

@@ -64,6 +64,9 @@ class Qwen4ExpModelProvider(GPTModelProvider):
 
         ples = [m.ple for m in model.modules() if isinstance(m, Qwen4ExpTransformerLayer) and m.ple is not None]
         group = parallel_state.get_expert_model_parallel_group() if torch.distributed.is_initialized() else None
+        if group is not None and torch.distributed.get_world_size(group) == 1 and self.context_parallel_size > 1:
+            # Without expert parallelism the context parallel ranks, which also run in lockstep, share one table.
+            group = parallel_state.get_context_parallel_group()
         for ple in ples:
             ple.load_table(group)
 
