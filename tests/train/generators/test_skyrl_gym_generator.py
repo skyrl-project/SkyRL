@@ -1470,6 +1470,65 @@ async def test_apply_overlong_filtering_batched(
 
 @pytest.mark.asyncio
 @patch("skyrl_gym.make")
+async def test_zero_reward_on_non_stop_batched(
+    mock_make,
+    mock_tokenizer,
+    mock_llm,
+    mock_env,
+    generator_cfg,
+    mock_env_cfg,
+):
+    """zero_reward_on_non_stop must also zero rewards in batched mode.
+
+    The flag is documented as applying to all environments, but generate_batched()
+    used to skip it. A truncated trajectory has to lose the environment reward,
+    while a trajectory that actually stopped keeps it.
+    """
+    mock_make.return_value = mock_env
+    generator_cfg.batched = True
+    generator_cfg.zero_reward_on_non_stop = True
+    mock_env.init.return_value = ([{"role": "user", "content": "Initial input"}], {})
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+
+    input_batch: GeneratorInput = {
+        "prompts": [[{"role": "user", "content": "Test prompt"}]],
+        "env_extras": [{"test": "value"}],
+        "env_classes": [mock_env_cfg.env_class],
+    }
+
+    # Truncated response: the environment still returns reward 1.0, which must be zeroed.
+    mock_llm.generate = AsyncMock(
+        return_value={
+            "responses": ["truncated response"],
+            "stop_reasons": ["length"],
+            "response_ids": [[10, 11, 12, 13]],
+        }
+    )
+    truncated_output = await generator.generate(input_batch)
+    assert truncated_output["stop_reasons"] == ["length"]
+    assert truncated_output["rewards"] == [0.0]
+
+    # Response that stopped normally keeps the environment reward.
+    mock_llm.generate = AsyncMock(
+        return_value={
+            "responses": ["normal response"],
+            "stop_reasons": ["stop"],
+            "response_ids": [[10, 11, 4]],
+        }
+    )
+    stopped_output = await generator.generate(input_batch)
+    assert stopped_output["stop_reasons"] == ["stop"]
+    assert stopped_output["rewards"] == [1.0]
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
 async def test_agent_loop_token_level_rewards_multi_turn(mock_make, mock_tokenizer, mock_llm, mock_env_cfg):
     """use_conversation_multi_turn=False; verify rewards at assistant turn ends across two steps."""
     # Tokenizer behavior
