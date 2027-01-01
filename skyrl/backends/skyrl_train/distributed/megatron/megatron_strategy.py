@@ -28,6 +28,9 @@ from torch import distributed as dist
 from torch import optim
 from transformers import PreTrainedTokenizer
 
+from skyrl.backends.skyrl_train.distributed.lora_import import (
+    mask_imported_lora_b_gradients,
+)
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     load_megatron_grads_to_gpu,
     load_megatron_model_to_gpu,
@@ -310,6 +313,7 @@ class MegatronStrategy(DistributedStrategy):
         **kwargs,
     ) -> Optional[Float[torch.Tensor, "1"]]:
         """Perform optimizer step"""
+        mask_imported_lora_b_gradients(model.actor_module)
         _, grad_norm, _ = optimizer.step()
         scheduler.step(1)
         optimizer.zero_grad()

@@ -27,6 +27,7 @@ from skyrl.backends.skyrl_train.distributed.lora_import import (
     fold_peft_patterns_for_vllm,
     fold_tinker_gdn_aliases,
     hf_name_variants,
+    mask_imported_lora_b_gradients,
     parse_peft_adapter,
     peft_module_scale,
     peft_pattern_value,
@@ -307,6 +308,60 @@ def test_fold_tinker_gdn_aliases_builds_in_proj_qkv_block_adapter():
     assert adapter.pieces[f"{prefix}.out_proj"].lora_a is state[f"{PEFT_PREFIX}{prefix}.out_proj{LORA_A_SUFFIX}"]
     # Re-folding is a no-op.
     assert fold_tinker_gdn_aliases(adapter) is adapter
+
+
+def test_folded_gdn_backward_and_update_match_split_adapters():
+    prefix = "model.layers.0.linear_attn"
+    names = [f"{prefix}.in_proj_{proj}" for proj in ("q", "k", "v")]
+    state = _state(*(_lora(name, 6, seed=i) for i, name in enumerate(names)))
+    split = parse_peft_adapter(_config(), state)
+    folded = fold_tinker_gdn_aliases(split).pieces[f"{prefix}.in_proj_qkv"]
+    assert torch.count_nonzero(folded.trainable_b_mask) == 3 * 6 * R
+
+    a = torch.nn.Parameter(folded.lora_a.clone())
+    b = torch.nn.Parameter(folded.lora_b.clone())
+    split_params = [
+        (torch.nn.Parameter(split.pieces[name].lora_a.clone()), torch.nn.Parameter(split.pieces[name].lora_b.clone()))
+        for name in names
+    ]
+    x = torch.randn(2, HIDDEN, generator=torch.Generator().manual_seed(10))
+    upstream = torch.randn(2, 18, generator=torch.Generator().manual_seed(11))
+    fused_output = folded.scale * (x @ a.T @ b.T)
+    split_output = torch.cat(
+        [split.pieces[name].scale * (x @ pa.T @ pb.T) for name, (pa, pb) in zip(names, split_params)], dim=-1
+    )
+    torch.testing.assert_close(fused_output, split_output)
+    (fused_output * upstream).sum().backward()
+    (split_output * upstream).sum().backward()
+    assert torch.count_nonzero(b.grad[~folded.trainable_b_mask.bool()]) > 0
+
+    holder = torch.nn.Module()
+    holder.register_parameter("b", b)
+    b.main_grad = b.grad.clone()
+    b.grad = None
+    b.skyrl_lora_b_grad_mask = folded.trainable_b_mask.bool()
+    mask_imported_lora_b_gradients([holder])
+    assert torch.count_nonzero(b.main_grad[~b.skyrl_lora_b_grad_mask]) == 0
+    for i, (pa, pb) in enumerate(split_params):
+        rows = slice(i * 6, (i + 1) * 6)
+        cols = slice(i * R, (i + 1) * R)
+        torch.testing.assert_close(a.grad[cols], pa.grad)
+        torch.testing.assert_close(b.main_grad[rows, cols], pb.grad)
+
+    with torch.no_grad():
+        a -= 1e-4 * a.grad
+        b -= 1e-4 * b.main_grad
+        for pa, pb in split_params:
+            pa -= 1e-4 * pa.grad
+            pb -= 1e-4 * pb.grad
+    updated_fused = folded.scale * (x @ a.T @ b.T)
+    updated_split = torch.cat(
+        [split.pieces[name].scale * (x @ pa.T @ pb.T) for name, (pa, pb) in zip(names, split_params)], dim=-1
+    )
+    torch.testing.assert_close(updated_fused, updated_split, atol=1e-5, rtol=1e-5)
+
+    nested = stack_lora_pieces([folded, _pieces(("z", 6, R, folded.scale))[0]], target_scale=folded.scale)
+    torch.testing.assert_close(nested.trainable_b_masks[0][:, : folded.rank], folded.trainable_b_mask)
 
 
 @pytest.mark.parametrize("use_rslora", [False, True])

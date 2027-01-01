@@ -265,11 +265,24 @@ def load_peft_adapter_into_megatron(
             lora_b_full = _place_lora_b(
                 model_bridge, unwrapped, base_prefix, base_hf_names, pieces, stacked.lora_bs, out_features, rank
             )
+            b_mask_full = _place_lora_b(
+                model_bridge,
+                unwrapped,
+                base_prefix,
+                base_hf_names,
+                pieces,
+                stacked.trainable_b_masks,
+                out_features,
+                rank,
+            )
 
             local_a = task.linear_in_task.mapping.hf_to_megatron(stacked.lora_a, chunk)
             task.linear_in_task.param_weight.data.copy_(local_a)
             local_b = task.linear_out_task.mapping.hf_to_megatron(lora_b_full, chunk)
             task.linear_out_task.param_weight.data.copy_(local_b)
+            if not torch.all(b_mask_full):
+                local_mask = task.linear_out_task.mapping.hf_to_megatron(b_mask_full, chunk)
+                task.linear_out_task.param_weight.skyrl_lora_b_grad_mask = local_mask.bool()
             loaded += 1
             if rank != lora_cls.dim:
                 widened += 1
