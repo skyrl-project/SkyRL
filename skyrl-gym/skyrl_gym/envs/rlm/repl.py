@@ -1,14 +1,15 @@
 import io
 import shutil
 import signal
+import sys
 import tempfile
 import threading
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
-
 
 # ---------------------------------------------------------------------------
 # Safe builtins — blocks eval/exec/compile/input/globals/locals
@@ -129,9 +130,75 @@ class REPLResult:
     final_answer: Optional[str]  # set if FINAL_VAR() was called during execution
 
 
+_STDIO_LOCK = threading.Lock()
+_STDIO_LOCAL = threading.local()
+
+
+class _ThreadLocalStreamProxy:
+    """File-like proxy that routes writes to a thread-local buffer when active,
+    falling back to the wrapped stream otherwise."""
+
+    def __init__(self, fallback: Any, attr_name: str):
+        self._fallback = fallback
+        self._attr_name = attr_name
+
+    def _target(self) -> Any:
+        buf = getattr(_STDIO_LOCAL, self._attr_name, None)
+        return buf if buf is not None else self._fallback
+
+    def write(self, data: str) -> int:
+        return self._target().write(data)
+
+    def writelines(self, lines) -> None:
+        self._target().writelines(lines)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def isatty(self) -> bool:
+        target = self._target()
+        return target.isatty() if hasattr(target, "isatty") else False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+
+def _ensure_stdio_proxies() -> None:
+    """Ensure sys.stdout and sys.stderr are wrapped by thread-local routing proxies."""
+    with _STDIO_LOCK:
+        if not isinstance(sys.stdout, _ThreadLocalStreamProxy):
+            sys.stdout = _ThreadLocalStreamProxy(sys.stdout, "stdout")
+        if not isinstance(sys.stderr, _ThreadLocalStreamProxy):
+            sys.stderr = _ThreadLocalStreamProxy(sys.stderr, "stderr")
+
+
+@contextmanager
+def _capture_stdio(stdout_buf: io.StringIO, stderr_buf: io.StringIO):
+    """Route current thread's stdout/stderr writes into the given buffers."""
+    _ensure_stdio_proxies()
+    prev_stdout = getattr(_STDIO_LOCAL, "stdout", None)
+    prev_stderr = getattr(_STDIO_LOCAL, "stderr", None)
+    _STDIO_LOCAL.stdout = stdout_buf
+    _STDIO_LOCAL.stderr = stderr_buf
+    try:
+        yield
+    finally:
+        _STDIO_LOCAL.stdout = prev_stdout
+        _STDIO_LOCAL.stderr = prev_stderr
+
+
+def _format_timeout(timeout: float) -> str:
+    return str(int(timeout)) if float(timeout).is_integer() else str(timeout)
+
+
 def _can_use_sigalrm() -> bool:
     """SIGALRM is only usable from the main thread on Unix."""
-    return hasattr(signal, "SIGALRM") and threading.current_thread() is threading.main_thread()
+    return (
+        hasattr(signal, "SIGALRM")
+        and hasattr(signal, "setitimer")
+        and hasattr(signal, "ITIMER_REAL")
+        and threading.current_thread() is threading.main_thread()
+    )
 
 
 class PersistentREPL:
@@ -407,10 +474,16 @@ class PersistentREPL:
             raise TimeoutError("Code execution timed out")
 
         old_alarm = None
+        prev_delay = 0.0
+        prev_interval = 0.0
+        start_time = time.monotonic()
+        timer_armed = False
         try:
             old_alarm = signal.signal(signal.SIGALRM, _raise_timeout)
-            signal.alarm(int(self.timeout))
-            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            if self.timeout > 0:
+                prev_delay, prev_interval = signal.setitimer(signal.ITIMER_REAL, self.timeout)
+                timer_armed = True
+            with _capture_stdio(stdout_buf, stderr_buf):
                 combined = {**self.globals, **self.locals}
                 self._exec_combined = combined
                 exec(code, combined, combined)
@@ -421,14 +494,20 @@ class PersistentREPL:
                 self._restore_scaffold()
         except TimeoutError:
             self._exec_combined = None
-            return f"Timeout after {int(self.timeout)} seconds\n"
+            return f"Timeout after {_format_timeout(self.timeout)} seconds\n"
         except Exception:
             self._exec_combined = None
             return traceback.format_exc()
         finally:
-            signal.alarm(0)
+            if timer_armed:
+                signal.setitimer(signal.ITIMER_REAL, 0)
             if old_alarm is not None:
                 signal.signal(signal.SIGALRM, old_alarm)
+            if timer_armed and prev_delay > 0:
+                remaining = prev_delay - (time.monotonic() - start_time)
+                signal.setitimer(signal.ITIMER_REAL, remaining if remaining > 0 else 1e-6, prev_interval)
+            elif timer_armed and prev_interval > 0:
+                signal.setitimer(signal.ITIMER_REAL, prev_interval, prev_interval)
         return None
 
     def _execute_with_thread_timeout(
@@ -439,7 +518,7 @@ class PersistentREPL:
 
         def _run():
             try:
-                with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                with _capture_stdio(stdout_buf, stderr_buf):
                     combined = {**self.globals, **self.locals}
                     self._exec_combined = combined
                     exec(code, combined, combined)
@@ -456,7 +535,7 @@ class PersistentREPL:
         t.start()
         t.join(timeout=self.timeout)
         if t.is_alive():
-            return f"Timeout after {int(self.timeout)} seconds\n"
+            return f"Timeout after {_format_timeout(self.timeout)} seconds\n"
         return result["error"]
 
     # ------------------------------------------------------------------

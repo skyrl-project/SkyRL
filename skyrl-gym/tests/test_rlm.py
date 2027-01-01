@@ -9,7 +9,6 @@ from skyrl_gym.envs.registration import register, registry
 from skyrl_gym.envs.rlm.env import BaseRLMEnv
 from skyrl_gym.envs.rlm.repl import PersistentREPL
 
-
 # ---------------------------------------------------------------------------
 # Test subclass — BaseRLMEnv is abstract (not registered); these tests only
 # need the inherited REPL / lm_callback / step-loop plumbing, so subclass with
@@ -280,3 +279,182 @@ class TestRLMEnvWithLMCallback:
         step_out = env.step(action)
         obs_text = " ".join(o["content"] for o in step_out["observations"])
         assert "NameError" in obs_text or "name 'llm_query' is not defined" in obs_text
+
+
+# ---------------------------------------------------------------------------
+# 4. PersistentREPL — thread-local stdio isolation and sub-second timeouts
+# ---------------------------------------------------------------------------
+
+
+class TestPersistentREPLThreadSafetyAndTimeout:
+    def test_concurrent_non_lifo_threads_do_not_cross_talk_or_hijack_stdio(self):
+        import io
+        import sys
+        import threading
+        from contextlib import redirect_stderr, redirect_stdout
+
+        a_started = threading.Event()
+        b_started = threading.Event()
+        a_done = threading.Event()
+
+        def _sync_a():
+            a_started.set()
+            assert b_started.wait(timeout=5)
+
+        def _sync_b():
+            b_started.set()
+            assert a_done.wait(timeout=5)
+
+        def _write_err(msg):
+            sys.stderr.write(msg)
+
+        repl_a = PersistentREPL(custom_tools={"sync_a": _sync_a, "write_err": _write_err})
+        repl_b = PersistentREPL(custom_tools={"sync_b": _sync_b, "write_err": _write_err})
+        results = {}
+
+        def _run_a():
+            results["a"] = repl_a.execute(
+                "print('A1')\n" "write_err('ERR_A1\\n')\n" "sync_a()\n" "print('A2')\n" "FINAL_VAR('missing_a')\n"
+            )
+            a_done.set()
+
+        def _run_b():
+            assert a_started.wait(timeout=5)
+            results["b"] = repl_b.execute(
+                "print('B1')\n" "write_err('ERR_B1\\n')\n" "sync_b()\n" "print('B2')\n" "write_err('ERR_B2\\n')\n"
+            )
+
+        outer_out = io.StringIO()
+        outer_err = io.StringIO()
+        with redirect_stdout(outer_out), redirect_stderr(outer_err):
+            t_a = threading.Thread(target=_run_a)
+            t_b = threading.Thread(target=_run_b)
+            t_a.start()
+            t_b.start()
+            t_a.join(timeout=10)
+            t_b.join(timeout=10)
+            assert not t_a.is_alive() and not t_b.is_alive()
+
+            # After non-LIFO exit, writes outside REPL must still reach outer streams.
+            print("OUTER_OK")
+            sys.stderr.write("OUTER_ERR_OK\n")
+
+        assert "A1\nA2\n" in results["a"].stdout
+        assert "Variable 'missing_a' not found" in results["a"].stdout
+        assert "B1" not in results["a"].stdout
+        assert "B2" not in results["a"].stdout
+        assert results["a"].stderr == "ERR_A1\n"
+
+        assert results["b"].stdout == "B1\nB2\n"
+        assert results["b"].stderr == "ERR_B1\nERR_B2\n"
+        assert "A1" not in results["b"].stdout
+        assert "A2" not in results["b"].stdout
+
+        assert outer_out.getvalue() == "OUTER_OK\n"
+        assert outer_err.getvalue() == "OUTER_ERR_OK\n"
+
+    def test_concurrent_stress_no_stdio_leakage(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _worker(worker_id: int):
+            repl = PersistentREPL()
+            for step in range(15):
+                token = f"w{worker_id}-s{step}"
+                res = repl.execute(f"print('{token}')")
+                assert res.stdout == f"{token}\n", f"Expected {token!r}, got {res.stdout!r}"
+                assert res.stderr == ""
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_worker, i) for i in range(8)]
+            for f in futures:
+                f.result(timeout=15)
+
+    def test_timed_out_daemon_thread_does_not_leak_into_other_repls(self):
+        import io
+        import threading
+        from contextlib import redirect_stdout
+
+        release_late = threading.Event()
+        late_done = threading.Event()
+
+        def _slow_then_print():
+            release_late.wait(timeout=5)
+            print("LATE_DAEMON_OUTPUT")
+            late_done.set()
+
+        repl_slow = PersistentREPL(timeout=0.05, custom_tools={"slow_then_print": _slow_then_print})
+        repl_fast = PersistentREPL(timeout=2.0)
+
+        slow_result = {}
+
+        def _run_slow_in_non_main_thread():
+            slow_result["res"] = repl_slow.execute("slow_then_print()")
+
+        outer = io.StringIO()
+        with redirect_stdout(outer):
+            t = threading.Thread(target=_run_slow_in_non_main_thread)
+            t.start()
+            t.join(timeout=5)
+            assert not t.is_alive()
+            assert "Timeout after" in slow_result["res"].stderr
+
+            release_late.set()
+            assert late_done.wait(timeout=5)
+            fast_res = repl_fast.execute("print('FAST_OK')")
+            print("OUTER_CLEAN")
+
+        assert fast_res.stdout == "FAST_OK\n"
+        assert "LATE_DAEMON_OUTPUT" not in fast_res.stdout
+        assert outer.getvalue() == "OUTER_CLEAN\n"
+
+    def test_subsecond_timeout_on_main_thread_triggers_sigalrm(self):
+        import time
+
+        repl = PersistentREPL(timeout=0.1)
+        start = time.monotonic()
+        res = repl.execute("while True:\n    pass")
+        elapsed = time.monotonic() - start
+        assert "Timeout after" in res.stderr
+        assert elapsed < 1.0
+
+    def test_outer_itimer_preserved_after_sigalrm_execute(self):
+        import signal
+        import time
+
+        if not (hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")):
+            return
+
+        fired = []
+        old_handler = signal.signal(signal.SIGALRM, lambda *_: fired.append(time.monotonic()))
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.3)
+            repl = PersistentREPL(timeout=2.0)
+            res = repl.execute("print('fast')")
+            assert res.stdout == "fast\n"
+
+            deadline = time.monotonic() + 1.0
+            while not fired and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(fired) == 1
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+
+    def test_capsys_and_nested_rlm_query_child_repl(self, capsys):
+        def _child_subcall(prompt, context=None):
+            child = PersistentREPL()
+            child_res = child.execute(f"print('child:{prompt}')")
+            return child_res.stdout.strip()
+
+        print("before")
+        repl = PersistentREPL(lm_callback=_mock_lm_callback, subcall_fn=_child_subcall)
+        res = repl.execute(
+            "print('parent_start')\n" "out = rlm_query_batched(['x', 'y'])\n" "print('parent_end', out)\n"
+        )
+        print("after")
+
+        captured = capsys.readouterr()
+        assert captured.out == "before\nafter\n"
+        assert "parent_start\n" in res.stdout
+        assert "parent_end ['child:x', 'child:y']\n" in res.stdout
+        assert "child:x\n" not in res.stdout
