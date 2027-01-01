@@ -10,8 +10,10 @@ Each recompute mode's parameter gradients are compared with a no-recompute basel
 pass gives the noise floor: the bf16 kernels (FLA's KDA, grouped GEMM, the routers' near ties without
 replay) are not deterministic, so two identical passes differ by about 1-3% in relative L2.
 
+The file carries ``pytest.mark.h100``: the no-recompute baseline peaks at 65 GiB, which the 24 GB L4 CI GPUs cannot hold.
+
 Run with:
-uv run --isolated --extra dev --extra megatron pytest -s tests/backends/skyrl_train/gpu/gpu_ci/patches/megatron/mcore_ext/test_mhc_full_recompute.py
+uv run --isolated --extra dev --extra megatron pytest -m h100 -s tests/backends/skyrl_train/gpu/gpu_ci/patches/megatron/mcore_ext/test_mhc_full_recompute.py
 """
 
 import json
@@ -21,7 +23,7 @@ import pytest
 import ray
 import torch
 
-pytestmark = pytest.mark.megatron
+pytestmark = [pytest.mark.megatron, pytest.mark.h100]
 
 MODEL = "eatang/GLM-5.3-Flash-4layer"
 TOKENS = 4096

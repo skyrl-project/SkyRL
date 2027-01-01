@@ -5,7 +5,8 @@ asks for. This runs SkyRL's training step (``forward_backward``, then ``optim_st
 random weights (``SKYRL_MEGATRON_RANDOM_INIT``): KDA, DSA, KDA, DSA attention, a dense MLP then three MoE layers with
 16 of the checkpoint's 288 experts, and mHC on every block.
 
-Layouts: each of DP, TP (with sequence parallelism), PP, CP and EP at 2 on 2 GPUs, then TP2 x PP2 x CP2 x EP2 on 8.
+Layouts: each of DP, TP (with sequence parallelism), PP, CP and EP at 2 on 2 GPUs, then TP2 x PP2 x CP2 x EP2 on 8
+(skipped on a node with fewer GPUs, such as the 4xH100 CI node).
 At each layout the same batch trains twice from the same weights: with full recompute (SkyRL's default) and without
 recompute. The worker must have built full recompute, and the policy loss and grad norm must agree.
 
@@ -21,6 +22,7 @@ import shutil
 
 import pytest
 import ray
+import torch
 
 from skyrl.backends.skyrl_train.workers.megatron.megatron_worker import (
     MegatronPolicyWorkerBase,
@@ -116,6 +118,8 @@ def _train_step(model_dir, gpus, tp, pp, cp, ep, recompute):
     ],
 )
 def test_full_recompute_trains_like_no_recompute(model_dir, gpus, tp, pp, cp, ep):
+    if torch.cuda.device_count() < gpus:
+        pytest.skip(f"needs {gpus} GPUs")
     runs = {}
     for name, recompute in (("full", FULL), ("none", NO_RECOMPUTE)):
         with ray_init({"SKYRL_MEGATRON_RANDOM_INIT": "1"}):
