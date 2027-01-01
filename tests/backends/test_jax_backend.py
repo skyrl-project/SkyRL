@@ -679,6 +679,25 @@ def test_adapter_reuse_initializes_lora_adapter():
     assert (lora_layer.lora_B[adapter_idx] == 0.0).all(), "lora_B should be zeros"
 
 
+def test_adapter_reuse_discards_accumulated_gradients():
+    """A model that reuses an adapter slot must not train on the deleted model's gradients."""
+    # Slot 0 is reserved for the base model, so both models get slot 1.
+    backend = create_backend(max_lora_adapters=2)
+
+    adapter_idx = create_model(backend, "model_1")
+    backend.forward_backward(
+        prepare_model_pass_batch({"1": ("model_1", make_fwd_bwd_input([[1, 2, 3, 4], [5, 6, 7, 8]]))})
+    )
+    assert backend.accumulated_grads.counts[adapter_idx] == 2
+    backend.delete_model("model_1")
+
+    assert create_model(backend, "model_2") == adapter_idx
+    assert backend.accumulated_grads.counts[adapter_idx] == 0
+    adam_params = api.AdamParams(learning_rate=1e-3, beta1=0.9, beta2=0.95, eps=1e-12).to_types()
+    output = backend.optim_step("model_2", OptimStepInput(adam_params=adam_params))
+    assert output.metrics["skyrl.ai/grad_norm"] == 0.0
+
+
 def test_mixed_train_unembed_adapters():
     """Test that chunked and non-chunked paths produce same results with train_unembed adapters."""
 
