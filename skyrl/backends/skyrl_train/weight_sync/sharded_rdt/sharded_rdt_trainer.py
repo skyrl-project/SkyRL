@@ -51,6 +51,11 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_base import 
     WeightSource,
     layerwise_groups,
 )
+from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum import (
+    first_sync_id,
+    wire_bytes,
+    write_trailer,
+)
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (
     ALLOWED_OPS,
     TrainerCopy,
@@ -157,6 +162,8 @@ class _SharedPack:
     packing: bool = False
     done: bool = False
     error: BaseException | None = None
+    seq: int = 0
+    """The consumers' issue index itself, stamped into the blob's checksum trailer."""
 
 
 @dataclass
@@ -200,6 +207,9 @@ class SkyRLShardedRDTTrainerInitInfo(TrainerInitInfo):
     stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     """Seconds of no publish/serve/free progress before the producer fails the
     sync (see ``DEFAULT_STALL_TIMEOUT_S``)."""
+    checksum: bool = False
+    """Append a checksum trailer to every packed blob and check it on the workers
+    (see ``sharded_rdt_checksum``)."""
 
 
 class _RDTProducerServer:
@@ -223,6 +233,8 @@ class _RDTProducerServer:
         stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S,
         workers_per_replica: int = 0,
         producer_lane: list[int] | None = None,
+        checksum: bool = False,
+        trainer_rank: int = 0,
     ) -> None:
         import gc
 
@@ -297,6 +309,12 @@ class _RDTProducerServer:
         # trainer memory outlives the sync that made it.
         self._base_cache: dict[tuple, torch.Tensor] = {}
 
+        # Checksum trailer (see sharded_rdt_checksum). ``_trainer_rank`` is the
+        # index the consumers route by; ``_sync_id`` arrives with begin_sync.
+        self._checksum = bool(checksum)
+        self._trainer_rank = int(trainer_rank)
+        self._sync_id = 0
+
         # Freeze the static post-init object graph so gen-2 GC never stops the
         # world mid-serve, which shows up as serve stragglers.
         gc.collect()
@@ -361,7 +379,7 @@ class _RDTProducerServer:
 
     # ---------------- engine-facing (per sync) ----------------
 
-    def begin_sync(self, consumer_count: int, consumer_ids: list | None = None) -> None:
+    def begin_sync(self, consumer_count: int, consumer_ids: list | None = None, sync_id: int = 0) -> None:
         """Reset per-sync free/backpressure state and set this sync's barrier
         target.
 
@@ -376,11 +394,15 @@ class _RDTProducerServer:
         sizes each slot-sharing group's rendezvous; a count cannot, since a group
         is a specific set of ids. ``None`` leaves every group a singleton.
 
+        ``sync_id`` identifies this sync in the checksum trailers; unused when
+        checksums are off.
+
         The packed-destination cache deliberately survives: the layout repeats
         every sync. So does ``_plan_digests``, which is init-time state.
         """
         with self._cache_cond:
             self._gather_error = None
+            self._sync_id = int(sync_id)
             self._consumer_count = max(1, int(consumer_count))
             self._consumer_ids = set(int(c) for c in consumer_ids) if consumer_ids is not None else None
             # Sharing is on only when the geometry shows several deployments;
@@ -616,7 +638,7 @@ class _RDTProducerServer:
             gens = self._gens.setdefault(sg, {})
             gen = gens.get(seq)
             if gen is None:
-                gen = gens[seq] = _SharedPack(group=sg, slot=seq % self._nring)
+                gen = gens[seq] = _SharedPack(group=sg, slot=seq % self._nring, seq=seq)
             gen.arrived.add(consumer_id)
             if gen.packing or gen.done or not gen.arrived >= self._sharers_of(sg):
                 return gen, False
@@ -738,7 +760,8 @@ class _RDTProducerServer:
             pack_cur = off + t.numel() * t.element_size()
             sliced.append((off, t))
 
-        buffer = self._serve_slot(gen.group, gen.slot, pack_cur)
+        total = wire_bytes(pack_cur) if self._checksum else pack_cur
+        buffer = self._serve_slot(gen.group, gen.slot, total)
 
         # The destination views are a pure function of the packed
         # layout, which is byte-identical every sync, so build them once per
@@ -765,7 +788,11 @@ class _RDTProducerServer:
             dsts = cached[1]
         torch._foreach_copy_(dsts, [t for _off, t in sliced])
 
-        blob = buffer[:pack_cur]
+        blob = buffer[:total]
+        if self._checksum:
+            # After the pack, on the same stream, so it reads the packed bytes. Ray
+            # synchronizes the device before it ships the blob's descriptor.
+            write_trailer(blob, pack_cur, (self._sync_id, self._trainer_rank, gen.seq))
         with self._cache_cond:
             gen.blob = blob
             gen.done = True
@@ -799,6 +826,9 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
     """
 
     init_info_cls = SkyRLShardedRDTTrainerInitInfo
+    # This sync's id in the checksum trailers. Every rank sets the same start at
+    # trainer_init and counts its own send_weights calls, which run in lockstep.
+    _sync_id = 0
 
     # Worker capability probes (see workers/worker.py).
     #
@@ -1011,6 +1041,7 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
         # init calls reserve_serve_buffer back on ALL producer servers). The
         # all-gather of server names doubles as that barrier.
         server_names = engine._all_gather_server_names(world, rank)
+        engine._sync_id = first_sync_id(server_names)
 
         if engine.is_sender:
             worker_init = engine._build_worker_init_info(server_names)
@@ -1278,6 +1309,8 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             stall_timeout_s=ii.stall_timeout_s,
             workers_per_replica=ii.workers_per_replica,
             producer_lane=self._producer_lane,
+            checksum=ii.checksum,
+            trainer_rank=ii.rank,
         )
 
     def _build_worker_init_info(self, server_names: list[str]):
@@ -1303,6 +1336,7 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             num_consumers=self._init_info.num_consumers,
             num_rdt_buffers=self._init_info.num_rdt_buffers,
             buffer_presize_gb=self._init_info.buffer_presize_gb,
+            checksum=self._init_info.checksum,
         )
 
     # ---------------- per-round ----------------
@@ -1316,6 +1350,7 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
         """
         assert self.source is not None
         consumer_ids = list(range(self._init_info.num_consumers))
+        self._sync_id += 1
         if not self.is_sender:
             self._run_gather_loop(update_future=None, consumer_ids=consumer_ids)
             return
@@ -1326,11 +1361,13 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             SkyRLShardedRDTWeightTransferUpdateInfo,
         )
 
-        empty_update = asdict(SkyRLShardedRDTWeightTransferUpdateInfo())
+        update = asdict(
+            SkyRLShardedRDTWeightTransferUpdateInfo(sync_id=self._sync_id if self._init_info.checksum else None)
+        )
         with ThreadPoolExecutor(max_workers=1) as exe:
             # The workers block inside update_weights until they've pulled every
             # group, so it runs concurrently with the gather/publish loop.
-            future = exe.submit(self.client.update_weights, empty_update)
+            future = exe.submit(self.client.update_weights, update)
             self._run_gather_loop(update_future=future, consumer_ids=consumer_ids)
             future.result()  # surface inference-side errors
 
@@ -1349,7 +1386,7 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
         # The IDS ride along with the count: the free barrier needs only the
         # count, but the slot-sharing rendezvous needs to know WHICH consumers
         # take part.
-        self._rpc("begin_sync", len(consumer_ids), consumer_ids)
+        self._rpc("begin_sync", len(consumer_ids), consumer_ids, self._sync_id)
         # One generator resume per GROUP: `iter_groups` yields (names, tensors)
         # per owned group in metadata order. Every owner must reach a group in the
         # same order or their shared gather collective mismatches.

@@ -1397,6 +1397,7 @@ def build_rdt_trainer_init_info(
         buffer_presize_gb=float(_knob("SKYRL_RDT_BUFFER_PRESIZE_GB", _DEFAULT_BUFFER_PRESIZE_GB)),
         gather_lookahead=int(_knob("SKYRL_RDT_LOOKAHEAD", _DEFAULT_GATHER_LOOKAHEAD)),
         stall_timeout_s=float(_knob("SKYRL_RDT_STALL_TIMEOUT_S", _DEFAULT_STALL_TIMEOUT_S)),
+        checksum=os.environ.get("SKYRL_RDT_CHECKSUM", "0") not in ("0", "false", "False"),
     )
 
 

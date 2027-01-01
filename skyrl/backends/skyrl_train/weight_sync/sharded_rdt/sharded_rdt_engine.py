@@ -67,6 +67,11 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.logger import init_logger
 
+from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_checksum import (
+    describe_mismatch,
+    read_trailer,
+    wire_bytes,
+)
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (
     RdtRouter,
     buffer_alloc_bytes,
@@ -163,6 +168,7 @@ class _ProcItem:
     chunk: "_Chunk"
     results: "dict[FetchKey, torch.Tensor]"
     slot: int
+    blob: "torch.Tensor | None" = None  # the whole landed buffer, trailer included
 
 
 class _Drafter(NamedTuple):
@@ -274,17 +280,25 @@ class SkyRLShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     uniform fleet (every replica has the same worker count). Set alongside
     ``replica_rank``, by the driver."""
 
+    checksum: bool = False
+    """Every blob carries a checksum trailer, which this worker checks (see
+    ``sharded_rdt_checksum``). Must match the producer's setting: the trailer is
+    part of the blob's size."""
+
 
 @dataclass
 class SkyRLShardedRDTWeightTransferUpdateInfo(WeightTransferUpdateInfo):
-    """Update info for the sharded RDT backend: intentionally EMPTY.
+    """Update info for the sharded RDT backend: empty unless checksums are on.
 
     The chunk/free plan is a pure function of the baked plan and the driver's
     gather-group partition, both fixed for the engine's lifetime, so it is built
     once at ``init_transfer_engine`` from ``SkyRLShardedRDTWeightTransferInitInfo``'s
     ``names`` + ``group_lens``. ONE ``update_weights`` per sync then just re-runs
-    that plan; there is nothing per-sync to carry.
+    that plan. The one per-sync value is the checksum trailers' sync id.
     """
+
+    sync_id: int | None = None
+    """This sync's id, which every blob's trailer must carry. None = checksums off."""
 
 
 class SkyRLShardedRDTWeightTransferEngine(
@@ -318,6 +332,13 @@ class SkyRLShardedRDTWeightTransferEngine(
     # layout, so a separate draft session cannot reuse it. A spec-decode drafter
     # syncs in the target's own sessions instead (skyrl_set_draft_model).
     supports_draft_weight_update = False
+
+    # Checksum state (see sharded_rdt_checksum), set at init when enabled.
+    _checksum = False
+    _sync_id: int | None = None
+    # This sync's (chunk, ``read_trailer`` result on the GPU), appended by the
+    # scatter thread and read once in finish_weight_update, after that thread is joined.
+    _trailer_checks: "list[tuple[_Chunk, torch.Tensor]]" = []
 
     def __init__(
         self,
@@ -463,6 +484,10 @@ class SkyRLShardedRDTWeightTransferEngine(
         check_ray_rdt_version()
         self._configure_ring(init_info)
         self._resolve_producers(init_info)
+        self._checksum = bool(init_info.checksum)
+        self._trailer_checks = []
+        if self._checksum:
+            logger.info("[RDT-CHECKSUM] checking every pulled chunk")
 
         # A pure dry run: the trainer's gather cache is empty at init, so nothing
         # can (or does) get pulled -- we only record how each slice is fetched and
@@ -631,12 +656,17 @@ class SkyRLShardedRDTWeightTransferEngine(
             len(self._cached_plan.chunks),
         )
 
+    def _wire_bytes(self, chunk: "_Chunk") -> int:
+        """Bytes one pull of ``chunk`` transfers: its slices, plus the checksum
+        trailer when enabled."""
+        return wire_bytes(chunk.pack_bytes) if self._checksum else chunk.pack_bytes
+
     def _preregister_at_init(self) -> None:
         """Register every NIXL buffer this worker will use at init, before any
         transfer runs, so nothing registers during the sync-0 RDMA churn.
 
         Both sides are sized from the static plan: receive buffers are
-        ``ring_depth`` slots at the largest chunk's ``pack_bytes``, and each bound
+        ``ring_depth`` slots at the largest chunk's wire size, and each bound
         producer is asked to pre-register a serve ring at the max bytes this
         consumer will pull from it. A no-op when this worker has no chunks."""
         plan = self._cached_plan
@@ -645,7 +675,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         from ray.experimental import register_nixl_memory
 
         # (a) consumer receive buffers — one per ring slot, at the largest chunk.
-        max_pack = max(c.pack_bytes for c in plan.chunks)
+        max_pack = max(self._wire_bytes(c) for c in plan.chunks)
         alloc = buffer_alloc_bytes(max_pack, self._buffer_presize)
         for slot in range(self._ring_depth):
             buffer = self._dest_buffers[slot].get(torch.uint8)
@@ -661,7 +691,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         serve_bytes = [0] * self._router.num_producers
         per_owner_keys: list[list] = [[] for _ in range(self._router.num_producers)]
         for c in plan.chunks:
-            serve_bytes[c.owner] = max(serve_bytes[c.owner], c.pack_bytes)
+            serve_bytes[c.owner] = max(serve_bytes[c.owner], self._wire_bytes(c))
             per_owner_keys[c.owner].append(c.keys)
         digests = [_plan_digest(keys) for keys in per_owner_keys]
         import ray
@@ -722,6 +752,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         )
 
         self.drain_pending()
+        self._raise_trailer_mismatches()
         with torch.device(self.device):
             finalize_layerwise_reload(self.model, self.model_config)
             if self._draft is not None:
@@ -758,7 +789,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         The chunk/free plan is STATIC across syncs — a pure function of the baked
         plan and the driver's group partition — so it was built once at init and
         every sync just re-runs the pipeline over its self-describing chunks, with
-        no per-sync bookkeeping and an empty ``update_info``.
+        no per-sync bookkeeping. ``update_info`` carries only the checksum's sync id.
 
         Assumes each baked module's source names fall within one gather group,
         which the per-layer / pre / post partition guarantees (a leaf module's
@@ -767,7 +798,10 @@ class SkyRLShardedRDTWeightTransferEngine(
         pipeline already freed, which parks the pull until the producer's stall
         watchdog fires.
         """
-        del update_info  # the plan is static; nothing arrives per sync
+        if self._checksum and update_info.sync_id is None:
+            raise RuntimeError("Sharded RDT checksums are on, but update_weights carried no sync_id.")
+        self._sync_id = update_info.sync_id
+        self._trailer_checks = []  # an earlier sync that failed may have left some
         if self._router is None:
             raise RuntimeError("Sharded RDT engine not initialized. Call init_transfer_engine() first.")
         # Surface any error the background thread hit on a prior item promptly.
@@ -828,7 +862,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         # keys order, under one NIXL descriptor. ``chunk.pack_layout`` mirrors the
         # producer's rule byte-exactly; ``targets`` carves the dtype views back out.
         keys = chunk.keys
-        cur = chunk.pack_bytes
+        cur = self._wire_bytes(chunk)
         buffers = self._dest_buffers[slot]
         buffer = buffers.get(torch.uint8)
         if buffer is None or buffer.numel() < cur:
@@ -1389,7 +1423,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         def drain_one() -> None:
             pending, chunk = inflight.popleft()
             results = self._complete_pull(pending)
-            self._dispatch_item(_ProcItem(chunk=chunk, results=results, slot=pending.slot))
+            self._dispatch_item(_ProcItem(chunk=chunk, results=results, slot=pending.slot, blob=pending.blob))
             # Each gather group whose LAST chunk this is: its read is done, so
             # this consumer is finished with the group -> signal every owner
             # (fire-and-forget, off the critical path).
@@ -1445,6 +1479,8 @@ class SkyRLShardedRDTWeightTransferEngine(
             # scattered params. Releasing the slot right after the scatters lets
             # the NEXT chunk's RDMA overwrite the buffer while quant still runs.
             try:
+                if self._checksum:
+                    self._queue_trailer_check(item)
                 for layer in chunk.materialize:
                     info = LAYERWISE_INFO.get(layer)
                     if info is None or not info.can_load():
@@ -1485,6 +1521,41 @@ class SkyRLShardedRDTWeightTransferEngine(
                     self._run_quant(chunk.quant, ready)
                 else:
                     self._quant_queue.put((chunk.quant, ready))
+
+    def _queue_trailer_check(self, item: "_ProcItem") -> None:
+        """Queue the checksum of a landed blob on the process stream, ahead of its
+        scatters. Runs there because the slot's read-done event then covers it, so
+        the next read cannot overwrite the bytes first. Does not wait: the results
+        are read once per sync, in ``_raise_trailer_mismatches``."""
+        self._trailer_checks.append((item.chunk, read_trailer(item.blob, item.chunk.pack_bytes)))
+
+    def _raise_trailer_mismatches(self) -> None:
+        """Fail the sync if any chunk's trailer was wrong, or was not checked. The
+        chunk is already in the model by then, so this must run before the sync is
+        finalized."""
+        if not self._checksum:
+            return
+        checks, self._trailer_checks = self._trailer_checks, []
+        planned = sum(1 for c in self._cached_plan.chunks if c.keys)
+        if len(checks) != planned:
+            raise RuntimeError(
+                f"Sharded RDT checksums are on, but sync {self._sync_id} checked {len(checks)} of {planned} chunks."
+            )
+        if not checks:
+            return  # this worker pulls nothing
+        errors = []
+        for (chunk, _), (checksum, *received) in zip(checks, torch.stack([t for _, t in checks]).tolist()):
+            expected = (checksum, self._sync_id, chunk.owner, chunk.seq)
+            why = describe_mismatch(expected, received)
+            if why is not None:
+                errors.append(
+                    f"chunk {chunk.seq} from trainer rank {chunk.owner} (first name {chunk.keys[0][0]!r}): {why}"
+                )
+        if errors:
+            raise RuntimeError(
+                f"Sharded RDT checksum mismatch in {len(errors)} of {len(checks)} chunks of sync {self._sync_id}. "
+                "The model now holds bad weights. First: " + " | ".join(errors[:3])
+            )
 
     def _run_quant(self, layers: "list[Any]", ready: "torch.cuda.Event") -> None:
         """Quant/kernel-copy/reset the given COMPLETED leaf modules, exactly as
