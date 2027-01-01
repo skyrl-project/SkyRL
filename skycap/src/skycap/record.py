@@ -18,8 +18,10 @@ each array's offset, dtype and shape, so a reader needs only a typed-array view.
 Every file is written to a temporary name and renamed, sidecars first, so a
 document on disk always has its sidecars beside it.
 
-This is durability for viewing, not fault tolerance: nothing is written while a
-trajectory runs, and a crash loses the trajectories that were open.
+Nothing is written while a trajectory runs, so a crash loses the trajectories
+that were open. A finished trajectory's record keeps the samples its finish
+returned (``load_samples``), so a trainer that resumes can train on it again
+without rerunning it.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ import orjson
 import zstandard
 
 from skycap.graph import CallInfo, NodeTokens
+from skycap.paths import Row
+from skycap.samples import Sample, samples_for
 from skycap.tokens.renderer import Media
 from skycap.trajectory import Failure, Trajectory
 
@@ -253,12 +257,18 @@ def read_sidecar(record_dir: Path, document: dict[str, Any], kind: str) -> dict[
 
 def load(record_dir: Path, trajectory_id: str) -> Trajectory:
     """Rebuild a written trajectory, graph and arrays included."""
+    return _load(record_dir, trajectory_id, require_sidecars=False)
+
+
+def _load(record_dir: Path, trajectory_id: str, *, require_sidecars: bool) -> Trajectory:
     document = read_document(record_dir, trajectory_id)
     arrays: dict[str, dict[str, np.ndarray] | None] = {}
     for kind in SIDECAR_KINDS:
         try:
             arrays[kind] = read_sidecar(record_dir, document, kind)
         except FileNotFoundError:
+            if require_sidecars:
+                raise ValueError(f"record {trajectory_id}: its {kind} sidecar is missing") from None
             # A copy (e.g. a mirror with `exclude`) may lack a sidecar its manifest lists: read it as absent.
             logger.warning("record %s: its %s sidecar is missing; reading it as absent", trajectory_id, kind)
             arrays[kind] = None
@@ -273,6 +283,8 @@ def load(record_dir: Path, trajectory_id: str) -> Trajectory:
         finished_at=document["finished_at"],
         ended=document["ended"],
         samples=document.get("samples"),
+        # Absent in records written before it.
+        routed_layers=document.get("routed_layers"),
     )
     retries = document.get("retries") or {}
     trajectory.replay.replayed = retries.get("replayed", 0)
@@ -293,6 +305,25 @@ def load(record_dir: Path, trajectory_id: str) -> Trajectory:
         assert node.id == entry["id"], "record nodes are stored in creation order"
         node.calls.extend(CallInfo(**call) for call in entry["calls"])
     return trajectory
+
+
+def load_samples(record_dir: Path, trajectory_id: str) -> list[Sample]:
+    """The samples a ``finish`` recorded for a written trajectory, rebuilt from its record.
+
+    They are the rows the finish's path rule picked, as a repeat finish answers them, their routes labelled with
+    the record's ``routed_layers`` (none in a record written before it). Raises ``ValueError``
+    for a trajectory written without samples (never finished, or its rule raised), with a sidecar its document
+    lists missing (``load`` reads it as absent), or with images, whose processed arrays the record does not keep.
+    """
+    trajectory = _load(record_dir, trajectory_id, require_sidecars=True)
+    if trajectory.samples is None:
+        raise ValueError(f"record {trajectory_id} has no recorded samples")
+    graph = trajectory.graph
+    rows = [Row(graph.path_to(row["leaf"]), row["targets"]) for row in trajectory.samples["rows"]]
+    samples = samples_for(graph, rows, routed_layers=trajectory.routed_layers)
+    if any(sample.media for sample in samples):
+        raise ValueError(f"record {trajectory_id} has images, whose processed arrays its record does not keep")
+    return samples
 
 
 def _node_tokens(meta: dict[str, Any] | None, arrays: dict[str, dict[str, np.ndarray] | None]) -> NodeTokens | None:
