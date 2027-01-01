@@ -17,13 +17,15 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     dppo_policy_loss,
     rollout_is_policy_loss,
 )
-from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.backends.skyrl_train.workers.worker_utils import (
+    MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY,
+    MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY,
     MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY,
+    MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY,
     compute_minibatch_rollout_logprob_diff_metrics,
     reduce_metrics,
 )
@@ -110,8 +112,7 @@ def test_off_policy_correction_enabled():
 
 
 def test_minibatch_metric_values_match_manual():
-    """The worker metric reports the masked abs diff moments/extremes via the same masked_mean /
-    `* loss_mask` pattern as the off-policy `is_ratio_*` metrics."""
+    """The helper emits masked sums/count for pooling, with unchanged extremes."""
     action_log_probs = torch.tensor([[-1.0, -2.0, -3.0], [-0.5, -1.5, -2.5]])
     rollout_logprobs = torch.tensor([[-1.5, -1.0, -3.0], [-0.5, -2.0, -1.0]])
     loss_mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
@@ -120,8 +121,9 @@ def test_minibatch_metric_values_match_manual():
 
     abs_diff = (action_log_probs - rollout_logprobs).abs()
     masked = abs_diff * loss_mask
-    assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY] == masked_mean(abs_diff, loss_mask).item()
-    assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY] == masked_mean(abs_diff.square(), loss_mask).item()
+    assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY] == masked.sum().item()
+    assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY] == (abs_diff.square() * loss_mask).sum().item()
+    assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY] == loss_mask.sum().item()
     assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY] == masked.max().item()
     assert metrics[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY] == masked.min().item()
 
@@ -137,8 +139,9 @@ def test_minibatch_metric_emitted_unconditionally_when_rollout_present():
     fully_masked = torch.zeros_like(alp)
     masked_metrics = compute_minibatch_rollout_logprob_diff_metrics(alp, rlp, fully_masked)
     assert set(masked_metrics) == {
-        MINIBATCH_ROLLOUT_LOGPROB_DIFF_MEAN_KEY,
-        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY,
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SUM_KEY,
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_SUM_KEY,
+        MINIBATCH_ROLLOUT_LOGPROB_DIFF_COUNT_KEY,
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY,
         MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY,
     }
