@@ -797,7 +797,9 @@ def _run_bf16_layers_pp_checks(port: int):
     return queue.get()
 
 
+# The check asks Ray for 4 GPUs. With fewer, Ray never schedules it and the test waits without end.
 @pytest.mark.megatron
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="requires four CUDA devices")
 def test_bf16_layers_follow_the_global_layer_number_under_pp(ray_init_fixture):
     stages = ray.get(_run_bf16_layers_pp_checks.remote(29581))
     print(stages)
