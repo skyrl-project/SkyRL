@@ -163,6 +163,26 @@ class _StateFile:
         self._staging = torch.empty(staging_bytes, dtype=torch.uint8, pin_memory=True)
         self._host = self._staging.numpy()
 
+    def _drop_page_cache(self, offset: int, nbytes: int, *, flush: bool = False) -> None:
+        """Advise the kernel to evict streamed bytes from the page cache.
+
+        Streaming tens to hundreds of GiB of optimizer state through preadv/pwritev
+        otherwise fills the Linux page cache and creates memory pressure on nodes with
+        limited host RAM or unified memory. ``POSIX_FADV_DONTNEED`` only evicts clean
+        pages on Linux, so writes flush first.
+        """
+        if nbytes <= 0 or not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+            return
+        try:
+            if flush:
+                if hasattr(os, "fdatasync"):
+                    os.fdatasync(self.fd)
+                else:
+                    os.fsync(self.fd)
+            os.posix_fadvise(self.fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
     def read(self, offset: int, out: torch.Tensor) -> None:
         """Fill the contiguous tensor ``out`` with the bytes at ``offset``."""
         data = out.view(-1).view(torch.uint8)
@@ -171,6 +191,7 @@ class _StateFile:
             n = min(step, data.numel() - pos)
             _transfer_all(os.preadv, self.fd, offset + pos, self._host[:n])
             data[pos : pos + n].copy_(self._staging[:n])
+        self._drop_page_cache(offset, data.numel(), flush=False)
 
     def write(self, offset: int, tensor: torch.Tensor) -> int:
         """Write the bytes of the contiguous tensor ``tensor`` at ``offset``."""
@@ -180,6 +201,7 @@ class _StateFile:
             n = min(step, data.numel() - pos)
             self._staging[:n].copy_(data[pos : pos + n])
             _transfer_all(os.pwritev, self.fd, offset + pos, self._host[:n])
+        self._drop_page_cache(offset, data.numel(), flush=True)
         return data.numel()
 
     def close(self) -> None:
