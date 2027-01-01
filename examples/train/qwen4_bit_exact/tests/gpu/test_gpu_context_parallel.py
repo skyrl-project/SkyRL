@@ -4,7 +4,7 @@ with whole sequences.
 Each process is one CP rank on its own GPU and holds its zigzag chunks of every sequence, as megatron-core splits
 them. Both ops split their heads over the ranks (see ``kernels/context_parallel.py``). Qwen4-35B-A3B's
 shapes, sm_100, patched vLLM. Run alone, so that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
-VLLM_BATCH_INVARIANT=1 uv run --frozen --project examples/train/qwen4_bit_exact --extra dev pytest examples/train/qwen4_bit_exact/tests/gpu/test_gpu_context_parallel.py
+VLLM_BATCH_INVARIANT=1 uv run --frozen --extra qwen4-bit-exact --extra dev pytest examples/train/qwen4_bit_exact/tests/gpu/test_gpu_context_parallel.py
 """
 
 import os

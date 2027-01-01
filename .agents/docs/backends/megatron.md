@@ -74,7 +74,8 @@ Megatron GPU tests need: `NVTE_FLASH_ATTN=0`
 
 ## Bit-exact Qwen4 trainer (`examples/train/qwen4_bit_exact/`)
 
-An example with its own `pyproject.toml` and vLLM fork pin, whose trainer logprobs equal the rollout's bit for bit. It
+An example whose trainer logprobs equal the rollout's bit for bit. The root extra `qwen4-bit-exact` installs its vLLM
+fork; use it instead of `megatron`. It
 subclasses the provider, layers and bridges in `patches/megatron/qwen4_exp/`, and it uses two core hooks:
 `megatron_config.import_modules` and `register_fused_lm_head_backend` (`skyrl/train/fused_lm_head.py`). When you change
 one of these, run the tests in that folder (see its README).

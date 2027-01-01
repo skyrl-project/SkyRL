@@ -4,7 +4,8 @@ This example trains Qwen4-35B-A3B with SkyRL's Megatron backend. The trainer giv
 rollout engine, bit for bit. It supports full fine-tuning, merged LoRA and per-request LoRA, in sync and fully async
 training.
 
-The example has its own environment, because it needs a patched vLLM. The root `pyproject.toml` keeps its own vLLM pin.
+The example needs a patched vLLM. The `qwen4-bit-exact` extra of the root `pyproject.toml` installs it. That extra is the
+`megatron` extra with the vLLM fork instead of the vLLM release. The other extras do not change.
 
 ## Run
 
@@ -17,7 +18,7 @@ MODEL_PATH=/path/to/Qwen4-35B-A3B-4layer bash examples/train/qwen4_bit_exact/run
 
 `LORA=1` selects per-request LoRA. To write your own command, start from that script and keep these parts:
 
-- the environment: `uv run --frozen --project examples/train/qwen4_bit_exact`;
+- the environment: `uv run --frozen --extra qwen4-bit-exact`;
 - the entrypoint: `-m examples.train.qwen4_bit_exact.main`, or `main_dapo` for the DAPO trainer. Both run fully async
   training with `trainer.fully_async.enabled=true`;
 - the settings that `config.py` checks: `VLLM_BATCH_INVARIANT=1`, `kv_cache_dtype=nvfp4`, `indexer_kv_dtype=fp8`,
@@ -42,7 +43,6 @@ weights than the trainer, so their logprobs differ. To check fully async trainin
 
 | File | Content |
 |---|---|
-| `pyproject.toml`, `uv.lock` | The environment. vLLM is a pinned fork commit. |
 | `kernels/` | One op per Qwen4 layer part. The value comes from the vLLM kernel, the gradient from a PyTorch reference (`vjp.py`). |
 | `layers.py`, `model.py` | The Megatron layer forward on those ops, and the provider and bridge subclasses that use it. |
 | `logprobs.py` | The `vllm_bit_exact` LM-head backend. |
@@ -83,17 +83,21 @@ Router adapters and `experts_shared_outer_loras` are not supported.
 ## Tests
 
 ```bash
-uv run --frozen --project examples/train/qwen4_bit_exact --extra dev pytest examples/train/qwen4_bit_exact/tests --ignore=examples/train/qwen4_bit_exact/tests/gpu
+uv run --frozen --extra qwen4-bit-exact --extra dev pytest examples/train/qwen4_bit_exact/tests --ignore=examples/train/qwen4_bit_exact/tests/gpu
 ```
 
 Run each file in `tests/gpu` in its own process with `VLLM_BATCH_INVARIANT=1`.
 
-## Update the environment
+## Update the vLLM fork
 
-After a dependency change in the root `pyproject.toml`, copy it to this folder's `pyproject.toml`. Then lock from the
-root's versions, so that vLLM stays the only shared package that differs:
+The root `pyproject.toml` pins the fork commit in `[tool.uv.sources]`. The fork takes its compiled extensions from the
+wheel of its base release, which `[tool.uv.extra-build-variables]` names. To change the fork:
 
-```bash
-cp uv.lock examples/train/qwen4_bit_exact/uv.lock
-uv lock --project examples/train/qwen4_bit_exact
-```
+1. Push the new fork commit.
+2. Change `rev` in `[tool.uv.sources]`.
+3. Change the wheel URL and the version in `[tool.uv.extra-build-variables]` if the base release changes.
+4. Run `uv lock`.
+5. Run the GPU tests again.
+
+The fork and the `megatron` extra share the dependency overrides. So a vLLM bump in `megatron` must move the fork to the
+same release.

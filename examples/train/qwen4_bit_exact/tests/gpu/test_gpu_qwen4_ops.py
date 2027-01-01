@@ -2,7 +2,7 @@
 
 Needs the patched vLLM that this folder pins. Run alone, so
 that ``VLLM_BATCH_INVARIANT`` is set before vLLM is imported:
-VLLM_BATCH_INVARIANT=1 uv run --frozen --project examples/train/qwen4_bit_exact --extra dev pytest examples/train/qwen4_bit_exact/tests/gpu/test_gpu_qwen4_ops.py
+VLLM_BATCH_INVARIANT=1 uv run --frozen --extra qwen4-bit-exact --extra dev pytest examples/train/qwen4_bit_exact/tests/gpu/test_gpu_qwen4_ops.py
 """
 
 import os

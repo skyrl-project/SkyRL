@@ -1,6 +1,6 @@
 """Check that one vLLM engine gives bit-identical logprobs for decode, prefill and any batch size.
 
-    VLLM_BATCH_INVARIANT=1 uv run --frozen --project examples/train/qwen4_bit_exact \
+    VLLM_BATCH_INVARIANT=1 uv run --frozen --extra qwen4-bit-exact \
         examples/train/qwen4_bit_exact/check_vllm_self_consistency.py <model> <out.json> \
         --engine-json '{"kv_cache_dtype": "nvfp4", "attention_config": {"indexer_kv_dtype": "fp8"}}'
 

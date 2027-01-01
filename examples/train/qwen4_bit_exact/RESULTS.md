@@ -1,7 +1,7 @@
 # Engine kernels and GPU results
 
-The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0` of https://github.com/xinyuangui2/vllm. This
-folder's `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
+The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0` of https://github.com/xinyuangui2/vllm. The
+root `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
 vLLM `v0.36.0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
 does not depend on the batch, on prefill vs decode, or on chunking.
 

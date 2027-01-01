@@ -12,7 +12,7 @@ set -x
 # `max_num_seqs` sizes the engine's GDN chunk buffer pool (about 96 MiB of GPU memory per request slot on the 40-layer
 # model), so it is set to the number of concurrent requests that the engine must serve.
 #
-# `uv run --project` builds the environment of this folder, with the patched vLLM. Run from the repository root.
+# `--extra qwen4-bit-exact` installs the patched vLLM. Run from the repository root.
 #
 # Usage:
 #
@@ -39,7 +39,7 @@ if [ "${LORA:-0}" = "1" ]; then
   )
 fi
 
-uv run --frozen --project examples/train/qwen4_bit_exact -m examples.train.qwen4_bit_exact.main \
+uv run --frozen --extra qwen4-bit-exact -m examples.train.qwen4_bit_exact.main \
   data.train_data="['$DATA_DIR/train.parquet']" \
   data.val_data="['$DATA_DIR/validation.parquet']" \
   trainer.strategy=megatron \

@@ -1,7 +1,7 @@
 """
 ``main.py`` with the DAPO trainer (soft overlong punishment) and its config fields.
 
-uv run --project examples/train/qwen4_bit_exact -m examples.train.qwen4_bit_exact.main_dapo <overrides>
+uv run --extra qwen4-bit-exact -m examples.train.qwen4_bit_exact.main_dapo <overrides>
 """
 
 from examples.train.algorithms.dapo import main_dapo, main_dapo_fully_async

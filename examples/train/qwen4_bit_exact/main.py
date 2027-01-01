@@ -1,7 +1,7 @@
 """
 Qwen4 training with bit-equal rollout and trainer logprobs, sync or fully async.
 
-uv run --project examples/train/qwen4_bit_exact -m examples.train.qwen4_bit_exact.main <overrides>
+uv run --extra qwen4-bit-exact -m examples.train.qwen4_bit_exact.main <overrides>
 """
 
 import sys
