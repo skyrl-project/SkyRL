@@ -27,7 +27,20 @@ hf download seeklhy/OmniSQL-datasets data.zip --repo-type dataset --local-dir $H
 unzip $HOME/data/sql/db_files/data.zip -d $HOME/data/sql/db_files/
 ```
 
-If you modify the db_files path, update `DB_PATH` in `run_sql_fsdp.sh` accordingly.
+If you modify the db_files path, update `DB_PATH` in your training script accordingly.
+
+## Filter the training split
+
+The `run_skyrl_sql.sh` recipe uses `train_nonempty.parquet`. When a gold query returns no rows, matching its result does not tell us whether the predicted SQL answered the question. Run the filter against the same database files you will use for training.
+
+```bash
+uv run --isolated --extra skyrl-train examples/train/text_to_sql/filter_empty_gold.py \
+  --train "$HOME/data/sql/train.parquet" \
+  --db-path "$HOME/data/sql/db_files/data" \
+  --output "$HOME/data/sql/train_nonempty.parquet"
+```
+
+The command reports empty results and query failures separately and excludes both from the output. A missing SQLite file stops the command with the missing path. The downloaded training and validation files are unchanged.
 
 ## Training
 
@@ -36,5 +49,5 @@ See the bash scripts in this repo to launch training. Take a look at the file of
 To start training, run:
 
 ```bash
-bash examples/text_to_sql/<run_XXX>.sh
+bash examples/train/text_to_sql/run_skyrl_sql.sh
 ```

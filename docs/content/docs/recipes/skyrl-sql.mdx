@@ -35,20 +35,35 @@ You can download the datasets from:
 
 The datasets include BIRD, Spider, ScienceBenchmark, EHRSQL, Spider2-SQLite, Spider-DK, Spider-Realistic, Spider-Syn, and SynSQL-2.5M. In our training pipeline, we only need to access databases from SynSQL-2.5M and Spider. 
 
-Unzip `data.zip` in this folder, and set the corresponding `DB_PATH` in the training script below. You can download and unzip the data by running
+Download and extract `data.zip`, then set `DB_PATH` in the training script to the extracted `data` directory.
 
 ```bash
-hf download seeklhy/OmniSQL-datasets data.zip --repo-type dataset --local-dir <path_to_file.zip>
-unzip <path_to_file.zip>
+hf download seeklhy/OmniSQL-datasets data.zip --repo-type dataset --local-dir "$HOME/data/sql/db_files"
+unzip "$HOME/data/sql/db_files/data.zip" -d "$HOME/data/sql/db_files"
 
 ```
 
+## Filter the training split
+
+An empty gold result does not distinguish a correct SQL query from an unrelated query that also returns no rows. Use the OmniSQL files you will train against to keep only training examples with a non-empty gold result.
+
+```bash
+uv run --isolated --extra skyrl-train examples/train/text_to_sql/filter_empty_gold.py \
+  --train "$HOME/data/sql/train.parquet" \
+  --db-path "$HOME/data/sql/db_files/data" \
+  --output "$HOME/data/sql/train_nonempty.parquet"
+```
+
+The command counts empty results and query failures separately and excludes both from the output. If a SQLite file is missing, it stops and reports the missing path. The original training and validation files are unchanged.
+
 ## Running the scripts
 
-We provide a script `examples/train/text_to_sql/run_skyrl_sql.sh` for reproducing the results for SkyRL-SQL-7B. Make sure to substitute the `DB_PATH`  and `DATA_PATH` variables with your own.
+The script `examples/train/text_to_sql/run_skyrl_sql.sh` uses the filtered training file by default. Set `DB_PATH` and `DATA_DIR` in the script to match your local paths.
 
 ```bash
 export WANDB_API_KEY=<wandb-api-key>
 bash examples/train/text_to_sql/run_skyrl_sql.sh
 
 ```
+
+To use the unfiltered split from the original SkyRL-SQL-7B recipe, set `TRAIN_DATA` to the path of the downloaded `train.parquet`.
