@@ -21,6 +21,10 @@ Three recipes run on a single 8×H100 node, and one is multi-node:
 - **`run_search_megatron_mimo_7b_specdecode.sh`** — multi-turn GRPO SearchR1 with `XiaomiMiMo/MiMo-7B-RL`.
 - **`run_megatron_dapo_glm5.3_specdecode.sh`** — DAPO on `dapo-math-17k` with `zai-org/GLM-5.3-BF16` (753B MoE) on 8×8 B200; see [below](#multi-node-recipe-glm-53).
 
+A larger recipe needs 8 nodes of 8×B200:
+
+- **`run_megatron_dapo_glm5.3_specdecode_8node.sh`** — DAPO on `dapo-math-17k` with GLM-5.3 (full fine-tuning), 6 trainer nodes and 2 engine nodes, `sharded_rdt` weight sync. Measured: 1.35x faster steps and 1.91x faster rollouts than the same recipe with `MTP_ENABLED=false`.
+
 See [the docs](https://docs.skyrl.ai/docs/examples/spec_decode) for the full walkthrough, configuration reference, and results (~2x rollout speedup with no effect on policy training).
 
 ## Quick start
