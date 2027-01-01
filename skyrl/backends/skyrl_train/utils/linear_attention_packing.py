@@ -30,8 +30,8 @@ def packed_sequence_kwargs(position_ids: torch.Tensor) -> dict[str, Any]:
     starts = (flat == 0).nonzero().view(-1).to(torch.int32)
     total = torch.tensor([flat.numel()], dtype=torch.int32, device=flat.device)
     cu_seqlens = torch.cat([starts, total])
-    # One device sync per micro-batch here replaces the per-attention-layer sync transformers
-    # pays when it derives these from position_ids itself.
+    # Derive boundaries once per micro-batch rather than in each attention layer.
+    # The start check, nonzero(), and scalar extraction synchronize CUDA with the host.
     max_length = int(cu_seqlens.diff().max())
     return {
         CU_SEQ_LENS_KWARG: cu_seqlens,
@@ -55,11 +55,11 @@ _KERNELS = {
 
 
 def check_boundaries_consumed(gdn: torch.nn.Module) -> None:
-    """Raise if ``gdn`` or the kernels it resolves would ignore packed-sequence boundaries.
+    """Check forward metadata and installed kernel signatures for boundary support.
 
-    Passing the boundaries is only safe if they are actually read; a transformers bump that
-    stops consuming ``cu_seq_lens_q``, or a missing varlen kernel that falls back to the
-    boundary-blind torch path, would silently reintroduce the cross-sequence leak.
+    These are compatibility heuristics, not proof that the active kernels consume boundaries:
+    transformers may retain different kernel references or resolve a fallback. Real-kernel
+    regression tests must validate sequence isolation in the supported training environment.
     """
     # Read the kwarg from the compiled code object rather than the source file: source may be
     # unavailable (compiled, frozen, or exec'd classes), and skipping the check there would
