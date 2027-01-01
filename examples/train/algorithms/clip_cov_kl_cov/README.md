@@ -15,7 +15,7 @@ Both methods improve training stability by using covariance-based token selectio
 
 1. Prepare GSM8K data:
 ```bash
-uv run examples/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
+uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
 ```
 
 2. Set up Weights & Biases (optional):
@@ -26,7 +26,7 @@ export WANDB_API_KEY=<your_key_here>
 ### Running Clip-Cov
 
 ```bash
-bash examples/algorithms/clip_cov_kl_cov/run_clip_cov.sh
+bash examples/train/algorithms/clip_cov_kl_cov/run_clip_cov.sh
 ```
 
 **Key parameters:**
@@ -38,7 +38,7 @@ bash examples/algorithms/clip_cov_kl_cov/run_clip_cov.sh
 ### Running KL-Cov
 
 ```bash
-bash examples/algorithms/clip_cov_kl_cov/run_kl_cov.sh
+bash examples/train/algorithms/clip_cov_kl_cov/run_kl_cov.sh
 ```
 
 **Key parameters:**

@@ -2820,7 +2820,7 @@ def make_config(
 
     Convenience helper to avoid boilerplate when extending configs for custom
     algorithms or generators. For full IDE autocomplete on custom fields, use
-    explicit subclassing instead (see examples/algorithms/dapo/main_dapo.py).
+    explicit subclassing instead (see examples/train/algorithms/dapo/main_dapo.py).
 
     Args:
         algorithm_cls: Custom AlgorithmConfig subclass. If provided without

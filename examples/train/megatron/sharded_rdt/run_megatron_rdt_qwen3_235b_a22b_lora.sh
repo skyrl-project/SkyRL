@@ -24,7 +24,7 @@ set -x
 #
 # uv run examples/train/gsm8k/gsm8k_dataset.py --output_dir $HOME/data/gsm8k
 # export WANDB_API_KEY=<your_key_here>
-# bash examples/train/megatron/run_megatron_rdt_qwen3_235b_a22b_lora.sh
+# bash examples/train/megatron/sharded_rdt/run_megatron_rdt_qwen3_235b_a22b_lora.sh
 #
 # To run the same recipe with nccl broadcast weight sync for comparison:
 #   WEIGHT_SYNC_BACKEND=nccl bash ...run_megatron_rdt_qwen3_235b_a22b_lora.sh \
