@@ -29,6 +29,8 @@ class MinibatchLossNormalization:
     num_model_tokens: float
     num_segments: float
     min_segment_length: float
+    # Trained prompts, for the "prompt_mean" loss reduction. None: count the prompts of the batch at hand.
+    num_prompts: float | None = None
 
     @classmethod
     def from_batch(
