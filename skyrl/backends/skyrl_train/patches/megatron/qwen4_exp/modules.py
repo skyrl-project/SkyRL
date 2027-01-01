@@ -163,7 +163,7 @@ class Qwen4ExpPLE(nn.Module):
     rows are sharded contiguously over the expert-parallel group, or without expert parallelism over
     the context-parallel group. The ranks of both groups run every forward in lockstep. The rows are
     loaded straight from the HF safetensors shards rather than through the bridge, which would
-    materialize all of them. The shard lives in pinned host memory and is looked up on the CPU (a few
+    materialize all of them. The shard lives in host memory and is looked up on the CPU (a few
     MB per micro-batch).
 
     Forward expects ``set_tokens(input_ids, cu_seqlens)`` to have been called for the current
@@ -234,9 +234,10 @@ class Qwen4ExpPLE(nn.Module):
             (k for k in weight_map if k.startswith(prefix + "ngram_embedding.shard_")),
             key=lambda k: int(k.split("shard_")[1].split(".")[0]),
         )
-        # Pinned host memory, as vLLM does: the shard (~6.4 GB/rank at EP=16) is frozen and is not a
-        # parameter, so model offload would never move it off the GPU during rollout / weight sync.
-        table = torch.empty(row_hi - row_lo, self.head_dim, dtype=torch.bfloat16, pin_memory=True)
+        # Host memory: the shard (~6.4 GB/rank at EP=16) is frozen and is not a parameter, so model offload
+        # would never move it off the GPU during rollout / weight sync. Not pinned: the lookup runs on the
+        # CPU, and the pinned allocator rounds a block up to a power of two (41 GB would take 69 GB).
+        table = torch.empty(row_hi - row_lo, self.head_dim, dtype=torch.bfloat16)
         start = 0
         for name in shard_names:
             with safe_open(local(weight_map[name]), framework="pt") as f:
