@@ -793,3 +793,17 @@ class TestApplyLossReductionToAdvantagesMinibatch:
                 micro_batch_size=1,
                 max_seq_len=1,
             )
+
+
+def test_importance_sampling_loss_ratio_is_finite_for_a_padding_microbatch():
+    """Data parallelism pads with fully masked rows: their mean ratio must be 0, not NaN."""
+    from skyrl.backends.skyrl_train.utils.ppo_utils import importance_sampling_loss
+
+    log_probs = torch.tensor([[0.1, -0.2, 0.3]])
+    old_log_probs = torch.zeros_like(log_probs)
+    advantages = torch.ones_like(log_probs)
+    _, padding = importance_sampling_loss(log_probs, old_log_probs, advantages, None, torch.zeros_like(log_probs))
+    assert padding == {"importance_ratio": 0.0}
+
+    _, metrics = importance_sampling_loss(log_probs, old_log_probs, advantages, None, torch.tensor([[1.0, 1.0, 0.0]]))
+    assert metrics["importance_ratio"] == pytest.approx((math.exp(0.1) + math.exp(-0.2)) / 2)
