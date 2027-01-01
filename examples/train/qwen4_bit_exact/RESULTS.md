@@ -120,12 +120,12 @@ One adapter per routed expert, expert rank 4, B200:
 
 | check | result |
 |---|---|
-| Trainer vs engine: full model, per-request LoRA training, 10 steps, one trainer GPU and one engine GPU | 0 / 154,489 mismatches |
+| Trainer vs engine: full model, per-request LoRA training, 10 steps, one trainer GPU and one engine GPU | 0 / 185,768 mismatches |
 | Trainer vs engine: 4-layer slice, per-request LoRA training, 5 steps | 0 / 81,896 mismatches |
 | Engine, full model: decode vs prefill at concurrency 32 and 1, base requests and adapters | 0 / 24,576 mismatches in each check |
 | Fork test `tests/lora/test_trtllm_bf16_lora_batch_invariant.py`, expert ranks 4, 8, 16 and 32 | passes |
 
-On the full model, 24,132 of the 30,720 expert `lora_B` tensors that the engine loads are nonzero after step 1. The
+On the full model, 21,888 of the 30,720 expert `lora_B` tensors that the engine loads are nonzero after step 1. The
 engine results are from the same two fork commits on v0.36.0rc0. Expert parallel is not supported.
 
 Training step, full model, GSM8K, 16 prompts with 4 samples, rank 32 for the other modules, median seconds of steps 2
@@ -133,13 +133,14 @@ to 10:
 
 | | with expert LoRA | without expert LoRA |
 |---|---|---|
-| step | 28.98 | 20.45 |
-| generate | 11.51 | 9.98 |
-| policy train | 9.01 | 7.96 |
-| forward | 2.14 | 1.92 |
-| weight sync | 6.17 | 0.31 |
+| step | 23.02 | 20.45 |
+| generate | 8.91 | 9.98 |
+| policy train | 10.40 | 7.96 |
+| weight sync | 1.28 | 0.31 |
 
-The weight sync with expert LoRA sends 61,440 more tensors: 1.67 s to export, 2.79 s to transfer, 1.19 s to load.
+The two runs sample different responses, so the generate and train times are not a direct comparison. Expert LoRA has
+61,440 more adapter tensors. The sync sends them stacked, one tensor per projection: 0.99 s to export, 0.21 s to
+transfer, 0.08 s to load. Without stacking the sync takes 6.17 s.
 
 Engine, full model, every request uses one random adapter, 96 concurrent requests, tok/s:
 
