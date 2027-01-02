@@ -30,3 +30,19 @@ def test_qwen3_vl_model_class():
 
 def test_every_chunk_must_own_packing():
     assert not megatron_utils.model_owns_vlm_packing([_fake_qwen3_vl_model(), nn.Linear(2, 2)])
+
+
+class _DeclaresPacking(nn.Module):
+    owns_vlm_packing = True
+
+
+def test_model_declaring_owns_vlm_packing():
+    assert megatron_utils.model_owns_vlm_packing([_DeclaresPacking(), _DeclaresPacking()])
+    assert megatron_utils.model_owns_vlm_packing(_DeclaresPacking())
+
+
+def test_flag_must_be_true_on_every_chunk():
+    assert not megatron_utils.model_owns_vlm_packing([_DeclaresPacking(), nn.Linear(2, 2)])
+    off = _DeclaresPacking()
+    off.owns_vlm_packing = False
+    assert not megatron_utils.model_owns_vlm_packing([off])
