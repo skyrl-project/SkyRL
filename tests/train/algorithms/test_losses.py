@@ -9,6 +9,9 @@ import torch
 
 from skyrl.backends.skyrl_train.utils.ppo_utils import (
     PolicyLossRegistry,
+    PolicyLossType,
+    fipo_policy_loss,
+    score_centering_weight,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 from skyrl.train.config import (
@@ -80,6 +83,28 @@ def test_policy_loss_dual_clip():
     torch.testing.assert_close(actual_loss, expected_loss, rtol=1e-3, atol=1e-8)
     # close to hand calculated value
     assert actual_loss.item() == pytest.approx(12.5, abs=1e-4)
+
+
+def test_fipo_registry_lifecycle():
+    assert PolicyLossRegistry.get("fipo") is fipo_policy_loss
+    PolicyLossRegistry.unregister(PolicyLossType.FIPO)
+    PolicyLossRegistry.repopulate_registry()
+    assert PolicyLossRegistry.get("fipo") is fipo_policy_loss
+    with pytest.raises(ValueError, match="weighted relative to the sampler"):
+        score_centering_weight("fipo", AlgorithmConfig(policy_loss_type="fipo"))
+
+
+def test_policy_loss_fipo():
+    """A ratio of 1.44 raises both weights to 1.2 at a one-token half-life."""
+    config = AlgorithmConfig(policy_loss_type="fipo")
+    config.fipo.decay_rate = 1.0
+    ratios = torch.tensor([[1.0, 1.44, 4.0]])
+    advantages = torch.tensor([[1.0, 1.0, -1.0]])
+    loss, metrics = PolicyLossRegistry.get("fipo")(ratios.log(), torch.zeros_like(ratios), advantages, config)
+    # The last token does not participate and is dual-clipped with weight one.
+    assert loss.item() == pytest.approx(-1.2 - 1.2 * 1.2 + 3.0)
+    assert metrics["clip_ratio"] == pytest.approx(1 / 3)
+    assert metrics["fipo_safety_keep_ratio"] == pytest.approx(2 / 3)
 
 
 def test_policy_loss_cispo():

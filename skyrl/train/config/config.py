@@ -8,11 +8,13 @@ can be constructed from a Hydra DictConfig via SkyRLTrainConfig.from_dict_config
 import copy
 import dataclasses
 import json
+import math
 import os
 import typing
 from abc import ABC
 from dataclasses import asdict, dataclass, field
 from enum import Enum, StrEnum
+from numbers import Integral, Real
 from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar, Union
 
 import yaml
@@ -1261,6 +1263,68 @@ class DPPOConfig(BaseConfig):
             )
 
 
+@dataclass
+class FIPOConfig(BaseConfig):
+    """Future-KL Influenced Policy Optimization parameters (https://arxiv.org/abs/2603.19835)."""
+
+    decay_rate: float = 32.0
+    """Half-life in tokens for the discounted sum of future log ratios."""
+    clip_range: float | None = 0.2
+    """Maximum deviation of the influence weight from one, or ``None`` to disable clipping."""
+    clip_high_only: bool = True
+    """Floor clipped weights at one, so only increases are allowed before the safety clamp."""
+    safety_threshold: float | None = 2.0
+    """Limit weights for negative advantages above this importance ratio, or disable with ``None``."""
+    safety_min_weight: float = 0.8
+    """Lower bound of the safety clamp, whose upper bound is one."""
+    dual_clip_participation_mask: bool = True
+    """Exclude ratios above ``clip_ratio_c`` from the discounted sum."""
+    use_dual_clip: bool = True
+    """Apply Dual-Clip PPO to negative advantages in the weighted surrogate."""
+    max_future_kl: float = 20.0
+    """Bound the absolute future KL before exponentiation, subject to the dtype's safe limit."""
+    chunk_size: int = 128
+    """Number of tokens per block of the exact reverse scan."""
+
+    @staticmethod
+    def validate_scan_parameters(decay_rate: float, chunk_size: int) -> None:
+        """Validate the parameters shared with the standalone discounted scan."""
+        if (
+            isinstance(decay_rate, bool)
+            or not isinstance(decay_rate, Real)
+            or not math.isfinite(decay_rate)
+            or decay_rate <= 0
+        ):
+            raise ValueError(f"decay_rate must be finite and > 0, got {decay_rate!r}")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, Integral) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be an integer >= 1, got {chunk_size!r}")
+
+    def __post_init__(self):
+        self.validate_scan_parameters(self.decay_rate, self.chunk_size)
+        # Keep the serialized config compatible with OmegaConf when callers pass NumPy scalars.
+        self.decay_rate = float(self.decay_rate)
+        self.chunk_size = int(self.chunk_size)
+        for name in ("clip_range", "safety_threshold", "safety_min_weight", "max_future_kl"):
+            value = getattr(self, name)
+            if value is None and name in ("clip_range", "safety_threshold"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number, got {value!r}")
+            setattr(self, name, float(value))
+        if self.clip_range is not None and self.clip_range < 0:
+            raise ValueError(f"clip_range must be >= 0 or None, got {self.clip_range!r}")
+        if self.safety_threshold is not None and self.safety_threshold <= 0:
+            raise ValueError(f"safety_threshold must be > 0 or None, got {self.safety_threshold!r}")
+        if not 0 <= self.safety_min_weight <= 1:
+            raise ValueError(f"safety_min_weight must be in [0, 1], got {self.safety_min_weight!r}")
+        if self.max_future_kl <= 0:
+            raise ValueError(f"max_future_kl must be > 0, got {self.max_future_kl!r}")
+        for name in ("clip_high_only", "dual_clip_participation_mask", "use_dual_clip"):
+            value = getattr(self, name)
+            if type(value) is not bool:
+                raise ValueError(f"{name} must be a bool, got {value!r}")
+
+
 # see https://docs.skyrl.ai/docs/algorithms/off_policy_correction for more details
 @dataclass
 class OffPolicyCorrectionConfig(BaseConfig):
@@ -1362,6 +1426,7 @@ class AlgorithmConfig(BaseConfig):
     - ``"cispo"``: Clipped Importance Sampling Weight Policy Optimization, from MiniMax-M1
       (https://arxiv.org/abs/2506.13585).
     - ``"sapo"``: Soft Adaptive Policy Optimization (https://arxiv.org/html/2511.20347v1).
+    - ``"fipo"``: Future-KL Influenced Policy Optimization (https://arxiv.org/abs/2603.19835).
     - ``"rollout_is"``: the agentic loss from section 4.1.2 of the GLM-5 tech report
       (https://arxiv.org/pdf/2602.15763). Uses rollout logprobs and Icepop-style clipping with an
       additional stop gradient for masked tokens.
@@ -1456,6 +1521,8 @@ class AlgorithmConfig(BaseConfig):
     """Sequence-length normalization constant used for ``seq_mean_token_sum_norm`` loss reduction.
     Must be set explicitly for that reduction mode; otherwise can remain ``None``. This often
     matches the model context window / vLLM ``max_model_len`` when that is the intended budget."""
+    fipo: FIPOConfig = field(default_factory=FIPOConfig)
+    """Only used when ``policy_loss_type="fipo"``."""
 
 
 # ---------------------------------------------------------------------------

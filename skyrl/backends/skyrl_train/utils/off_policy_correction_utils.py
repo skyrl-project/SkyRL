@@ -414,6 +414,8 @@ def compute_off_policy_correction(
     rollout_logprobs: torch.Tensor,
     loss_mask: torch.Tensor,
     off_policy_correction: DictConfig,
+    *,
+    is_ratio_std_correction: int = 1,
 ) -> Tuple[Optional[torch.Tensor], dict, torch.Tensor]:
     """
     Compute TIS ratio, sequence mask, and outlier token mask for off policy correction.
@@ -426,6 +428,7 @@ def compute_off_policy_correction(
         rollout_logprobs: Log probabilities from the rollout policy.
         loss_mask: Mask indicating valid tokens.
         off_policy_correction: Off-policy correction config.
+        is_ratio_std_correction: Degrees of freedom subtracted in the IS ratio standard deviation.
 
     Returns:
         Tuple of (tis_ratio, metrics, loss_mask):
@@ -462,7 +465,7 @@ def compute_off_policy_correction(
     is_ratio = safe_exp_delta(old_log_probs - rollout_logprobs, clip=20.0, out_dtype=old_log_probs.dtype)
     metrics = {}
     metrics["is_ratio_mean"] = masked_mean(is_ratio, loss_mask).mean().detach().item()
-    metrics["is_ratio_std"] = (is_ratio * loss_mask).std().detach().item()
+    metrics["is_ratio_std"] = (is_ratio * loss_mask).std(correction=is_ratio_std_correction).detach().item()
     metrics["is_ratio_max"] = (is_ratio * loss_mask).max().detach().item()
     metrics["is_ratio_min"] = (is_ratio * loss_mask).min().detach().item()
 
@@ -509,6 +512,8 @@ def apply_off_policy_correction(
     rollout_logprobs: Optional[torch.Tensor],
     loss_mask: torch.Tensor,
     off_policy_correction: DictConfig,
+    *,
+    is_ratio_std_correction: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor, dict]:
     """
     Apply off-policy correction to the loss tensor.
@@ -522,6 +527,7 @@ def apply_off_policy_correction(
         rollout_logprobs: Log probabilities from the rollout policy (None if not available).
         loss_mask: Mask indicating valid tokens per sequence.
         off_policy_correction: Off-policy correction config.
+        is_ratio_std_correction: Use zero for a singleton to report a finite population standard deviation.
 
     Returns:
         Tuple of (corrected_loss, updated_loss_mask, metrics):
@@ -532,7 +538,11 @@ def apply_off_policy_correction(
     metrics = {}
     if rollout_logprobs is not None:
         tis_ratio, off_policy_metrics, loss_mask = compute_off_policy_correction(
-            old_log_probs, rollout_logprobs, loss_mask, off_policy_correction
+            old_log_probs,
+            rollout_logprobs,
+            loss_mask,
+            off_policy_correction,
+            is_ratio_std_correction=is_ratio_std_correction,
         )
         if tis_ratio is not None:
             loss = loss * tis_ratio

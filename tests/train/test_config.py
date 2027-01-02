@@ -4,14 +4,16 @@ uv run --isolated --extra dev pytest -s tests/train/test_config.py
 
 import pathlib
 import typing
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Annotated, Optional
 
+import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
 from skyrl.backends.skyrl_train.distributed.megatron import quantization_utils
+from skyrl.train.config import AlgorithmConfig, FIPOConfig
 from skyrl.train.config.config import (
     BaseConfig,
     DeltaWeightSyncConfig,
@@ -203,6 +205,100 @@ def test_algorithm_loss_defaults():
     assert algorithm.policy_loss_type == "dppo"
     assert algorithm.loss_reduction == "prompt_mean"
     assert algorithm.grpo_norm_by_std is False
+    assert AlgorithmConfig().policy_loss_type == "dppo"
+    assert asdict(algorithm.fipo) == {
+        "decay_rate": 32.0,
+        "clip_range": 0.2,
+        "clip_high_only": True,
+        "safety_threshold": 2.0,
+        "safety_min_weight": 0.8,
+        "dual_clip_participation_mask": True,
+        "use_dual_clip": True,
+        "max_future_kl": 20.0,
+        "chunk_size": 128,
+    }
+
+
+def test_fipo_cli_round_trip():
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "trainer.algorithm.policy_loss_type=fipo",
+            "trainer.algorithm.fipo.decay_rate=8.5",
+            "trainer.algorithm.fipo.clip_range=null",
+            "trainer.algorithm.fipo.clip_high_only=false",
+            "trainer.algorithm.fipo.safety_threshold=null",
+            "trainer.algorithm.fipo.safety_min_weight=0.0",
+            "trainer.algorithm.fipo.dual_clip_participation_mask=false",
+            "trainer.algorithm.fipo.use_dual_clip=false",
+            "trainer.algorithm.fipo.max_future_kl=100.0",
+            "trainer.algorithm.fipo.chunk_size=3",
+        ]
+    )
+    algorithm = cfg.trainer.algorithm
+    assert algorithm.policy_loss_type == "fipo"
+    assert algorithm.fipo == FIPOConfig(
+        decay_rate=8.5,
+        clip_range=None,
+        clip_high_only=False,
+        safety_threshold=None,
+        safety_min_weight=0.0,
+        dual_clip_participation_mask=False,
+        use_dual_clip=False,
+        max_future_kl=100.0,
+        chunk_size=3,
+    )
+    assert AlgorithmConfig.from_dict_config(OmegaConf.create(asdict(algorithm))) == algorithm
+    assert FIPOConfig.from_dict_config(OmegaConf.create(asdict(algorithm.fipo))) == algorithm.fipo
+    assert SkyRLTrainConfig.from_dict_config(OmegaConf.create(asdict(cfg))).trainer.algorithm == algorithm
+
+
+def test_fipo_numpy_scalars_round_trip():
+    config = FIPOConfig(
+        decay_rate=np.float64(32),
+        chunk_size=np.int64(128),
+        clip_range=np.float32(0.25),
+        safety_threshold=np.int32(2),
+        safety_min_weight=np.float16(0.5),
+        max_future_kl=np.int64(20),
+    )
+    assert FIPOConfig.from_dict_config(OmegaConf.create(asdict(config))) == config
+
+
+@pytest.mark.parametrize(
+    "name", ["decay_rate", "clip_range", "safety_threshold", "safety_min_weight", "max_future_kl", "chunk_size"]
+)
+@pytest.mark.parametrize("value", [True, False, np.bool_(True), "1", float("nan"), float("inf"), -float("inf"), -1])
+def test_fipo_invalid_numbers(name, value):
+    with pytest.raises(ValueError, match=name):
+        FIPOConfig(**{name: value})
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("decay_rate", 0),
+        ("decay_rate", None),
+        ("safety_threshold", 0),
+        ("safety_min_weight", 1.01),
+        ("safety_min_weight", None),
+        ("max_future_kl", 0),
+        ("max_future_kl", None),
+        ("chunk_size", 0),
+        ("chunk_size", 1.0),
+        ("chunk_size", np.float64(128)),
+        ("chunk_size", None),
+    ],
+)
+def test_fipo_invalid_bounds(name, value):
+    with pytest.raises(ValueError, match=name):
+        FIPOConfig(**{name: value})
+
+
+@pytest.mark.parametrize("name", ["clip_high_only", "dual_clip_participation_mask", "use_dual_clip"])
+@pytest.mark.parametrize("value", [0, 1, "false", None])
+def test_fipo_requires_booleans(name, value):
+    with pytest.raises(ValueError, match=name):
+        FIPOConfig(**{name: value})
 
 
 @pytest.mark.parametrize("ratio_cap", [0.0, 0.5])
@@ -2098,6 +2194,7 @@ def test_score_centering_accepts_every_sampler_anchored_loss(overrides):
         ("trainer.algorithm.enable_sample_support_replay=false", "requires enable_sample_support_replay"),
         ("trainer.algorithm.policy_loss_type=regular", "weighted relative to the sampler"),
         ("trainer.algorithm.policy_loss_type=gspo", "weighted relative to the sampler"),
+        ("trainer.algorithm.policy_loss_type=fipo", "weighted relative to the sampler"),
         ("trainer.algorithm.policy_loss_type=cispo", "weighted relative to the sampler"),
         ("trainer.algorithm.off_policy_correction.tis_ratio_type=token", "tis_ratio_type"),
         ("trainer.algorithm.off_policy_correction.tis_ratio_type=sequence", "tis_ratio_type"),
