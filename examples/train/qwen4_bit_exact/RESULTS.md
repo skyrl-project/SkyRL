@@ -137,8 +137,17 @@ With expert parallel (EP) in the trainer, the same adapters, and vLLM engines at
 | 3 training steps, 4 GPUs (context parallel 4, EP 1), sequences up to 67,066 tokens | 0 / 59,646 |
 | 3 steps of multi-turn terminal tasks (Tmax), 8 GPUs as above, 8 prompts with 32 samples, sequences up to 62,840 tokens | 0 / 5,463,348 |
 
-EP 4 lowers the peak GPU memory of the 67k run from 141 GB to 106 GB. One micro-batch of about 64k tokens took about 23 s
-with EP 4 and about 15 s with EP 1. These two runs had different nodes and a different number of GPUs.
+EP 4 uses less GPU memory than EP 1, but it is slower. Both runs below used the same node with 4 GPUs, context parallel 4,
+and the same prompts, with one run per setting. Both runs had 0 mismatches. Times are from steps 2 and 3:
+
+| | EP 1 | EP 4 |
+|---|---|---|
+| Peak GPU memory | 141 GB | 101 GB |
+| Seconds per micro-batch of about 64k tokens | 15.4, 15.0 | 21.9, 21.0 |
+| Forward and backward | 278 s, 210 s | 394 s, 294 s |
+| Training step | 344 s, 269 s | 497 s, 376 s |
+
+Use EP 1 if the model fits in the GPU memory.
 
 Training step, full model, GSM8K, 16 prompts with 4 samples, rank 32 for the other modules, median seconds of steps 2
 to 10:
