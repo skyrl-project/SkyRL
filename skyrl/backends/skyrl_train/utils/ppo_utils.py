@@ -1323,6 +1323,7 @@ def compute_reinforce_plus_plus_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
     gamma: float,
+    loss_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
@@ -1332,6 +1333,11 @@ def compute_reinforce_plus_plus_outcome_advantage(
     Args:
         - token_level_rewards: Float[torch.Tensor, "batch_size response_len"]
         - response_mask: Float[torch.Tensor, "batch_size response_len"]
+        - loss_mask: Optional[torch.Tensor, "batch_size response_len"]. Positions the policy is
+            trained on. In a multi-turn rollout the tokens the environment produced have
+            `response_mask == 1` and `loss_mask == 0`; they are not policy steps, so the running
+            return is carried across them instead of being reset, and they are excluded from the
+            whitening. `None` treats every response position as trainable (single-turn behaviour).
 
     Returns:
         - advantages: Float[torch.Tensor, "batch_size response_len"]
@@ -1341,14 +1347,30 @@ def compute_reinforce_plus_plus_outcome_advantage(
         returns = torch.zeros_like(token_level_rewards)
         running_return = 0
 
-        for t in reversed(range(token_level_rewards.shape[1])):
-            running_return = token_level_rewards[:, t] + gamma * running_return
-            returns[:, t] = running_return
-            # Reset after EOS
-            running_return = running_return * response_mask[:, t]
+        if loss_mask is None:
+            for t in reversed(range(token_level_rewards.shape[1])):
+                running_return = token_level_rewards[:, t] + gamma * running_return
+                returns[:, t] = running_return
+                # Reset after EOS
+                running_return = running_return * response_mask[:, t]
 
-        advantages = masked_whiten(returns, response_mask)
-        advantages = advantages * response_mask
+            trainable_mask = response_mask
+        else:
+            # Environment tokens sit inside the response but are not sampled by the policy.
+            env_mask = response_mask * (1.0 - loss_mask.to(response_mask.dtype))
+            trainable_mask = loss_mask.to(response_mask.dtype) * response_mask
+
+            for t in reversed(range(token_level_rewards.shape[1])):
+                candidate = token_level_rewards[:, t] + gamma * running_return
+                returns[:, t] = candidate
+                # Keep the running return flowing to the model token before the environment's
+                # tokens instead of resetting it on them.
+                running_return = torch.where(env_mask[:, t] > 0, running_return, candidate)
+                # Reset after EOS
+                running_return = running_return * response_mask[:, t]
+
+        advantages = masked_whiten(returns, trainable_mask)
+        advantages = advantages * trainable_mask
 
     return advantages, returns
 
@@ -1413,27 +1435,52 @@ def compute_gae_advantage_return(
     response_mask: Float[torch.Tensor, "batch_size response_len"],
     gamma: float,
     lambd: float,
+    loss_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> Tuple[Float[torch.Tensor, "batch_size response_len"], Float[torch.Tensor, "batch_size response_len"]]:
     """
     Compute advantage and return for GAE.
 
     Adapted from https://github.com/huggingface/trl/blob/main/trl/trainer/ppo_trainer.py
+
+    `loss_mask` is optional. When given, positions with `loss_mask == 0` inside the response are
+    the environment's tokens in a multi-turn rollout: they are not policy steps, so the value
+    bootstrap and the `gamma * lambd` recursion skip them and the whitening ignores them. The
+    `None` path keeps the original single-turn behaviour.
     """
     with torch.no_grad():
         lastgaelam = 0
         advantages_reversed = []
         gen_len = token_level_rewards.shape[-1]
 
-        for t in reversed(range(gen_len)):
-            nextvalues = values[:, t + 1] if t < gen_len - 1 else 0.0
-            delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
-            lastgaelam = delta + gamma * lambd * lastgaelam
-            advantages_reversed.append(lastgaelam)
+        if loss_mask is None:
+            for t in reversed(range(gen_len)):
+                nextvalues = values[:, t + 1] if t < gen_len - 1 else 0.0
+                delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
+                lastgaelam = delta + gamma * lambd * lastgaelam
+                advantages_reversed.append(lastgaelam)
+
+            trainable_mask = response_mask
+        else:
+            env_mask = response_mask * (1.0 - loss_mask.to(response_mask.dtype))
+            trainable_mask = loss_mask.to(response_mask.dtype) * response_mask
+            # Value of the first trainable position after `t`, carried across the environment's
+            # tokens so that `gamma` only advances on the model's own tokens.
+            nextvalues = torch.zeros_like(values[:, 0])
+            lastgaelam = torch.zeros_like(values[:, 0])
+
+            for t in reversed(range(gen_len)):
+                delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
+                candidate = delta + gamma * lambd * lastgaelam
+                is_env = env_mask[:, t] > 0
+                lastgaelam = torch.where(is_env, lastgaelam, candidate)
+                advantages_reversed.append(lastgaelam)
+                nextvalues = torch.where(is_env, nextvalues, values[:, t])
+
         advantages = torch.stack(advantages_reversed[::-1], dim=1)
 
         returns = advantages + values
-        advantages = masked_whiten(advantages, response_mask)
+        advantages = masked_whiten(advantages, trainable_mask)
     return advantages, returns
 
 
@@ -1540,8 +1587,17 @@ def compute_advantages_and_returns(
     grpo_norm_by_std: bool = True,
     gamma=1.0,
     lambd=1.0,
+    loss_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dispatch to the configured advantage estimator.
+
+    `loss_mask` marks the positions the policy is trained on. In a multi-turn rollout the
+    environment's tokens are inside the response but have `loss_mask == 0`; the estimators that
+    walk the response (GAE, REINFORCE++) skip them so they do not consume a `gamma`/`lambd` step
+    and are not counted by the whitening. Estimators that only broadcast an outcome advantage
+    ignore it through their `**kwargs`.
+    """
     estimator_func = AdvantageEstimatorRegistry.get(adv_estimator)
 
     return estimator_func(
@@ -1552,6 +1608,7 @@ def compute_advantages_and_returns(
         grpo_norm_by_std=grpo_norm_by_std,
         gamma=gamma,
         lambd=lambd,
+        loss_mask=loss_mask,
         config=config,
         **kwargs,
     )

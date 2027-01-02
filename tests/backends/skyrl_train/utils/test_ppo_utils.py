@@ -140,6 +140,42 @@ def test_compute_reinforce_plus_plus_outcome_advantage_gamma():
     assert adv.shape == token_level_rewards.shape
 
 
+def test_compute_reinforce_plus_plus_outcome_advantage_skips_environment_tokens():
+    """Environment tokens must not break the running return (issue #2963).
+
+    A multi-turn rollout marks them with `loss_mask == 0` while `response_mask == 1`.
+    The model's advantages and returns have to match the same response with those tokens
+    removed.
+    """
+    # model, model, tool, tool, tool, model, model -- the reward sits on the last token.
+    loss_mask = torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]])
+    response_mask = torch.ones_like(loss_mask)
+    trainable = loss_mask.bool()
+    token_level_rewards = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+
+    for gamma in (1.0, 0.99):
+        adv, ret = compute_reinforce_plus_plus_outcome_advantage(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            gamma=gamma,
+            loss_mask=loss_mask,
+        )
+        adv_ref, ret_ref = compute_reinforce_plus_plus_outcome_advantage(
+            token_level_rewards=token_level_rewards[trainable].unsqueeze(0),
+            response_mask=torch.ones(1, 4),
+            gamma=gamma,
+        )
+
+        assert torch.allclose(
+            adv[trainable], adv_ref[0], atol=1e-6
+        ), f"gamma={gamma}: advantages {adv[trainable]} != {adv_ref[0]}"
+        assert torch.allclose(
+            ret[trainable], ret_ref[0], atol=1e-6
+        ), f"gamma={gamma}: returns {ret[trainable]} != {ret_ref[0]}"
+        # The environment's positions are not trained on.
+        assert torch.all(adv[~trainable] == 0)
+
+
 def test_compute_rloo_outcome_advantage_basic():
     """RLOO should produce leave-one-out centered scores per group, broadcast across tokens."""
     # Three groups: [6.0, 3.0] -> [3.0, -3.0], [9.0, 12.0] -> [-3.0, 3.0]
@@ -309,6 +345,45 @@ def test_compute_gae_advantage_return_lam(advantage_test_data):
 
     expected_ret = torch.tensor([[3.6250, 4.2500, 3.0000]])
     assert torch.allclose(ret, expected_ret, atol=1e-5)
+
+
+def test_compute_gae_advantage_return_skips_environment_tokens():
+    """Environment tokens must not take a GAE step (issue #2963).
+
+    A multi-turn rollout marks them with `loss_mask == 0` while `response_mask == 1`.
+    The model's advantages and returns have to match the same response with those tokens
+    removed, for every gamma/lambd.
+    """
+    # model, model, tool, tool, tool, model, model -- the reward sits on the last token.
+    loss_mask = torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]])
+    response_mask = torch.ones_like(loss_mask)
+    trainable = loss_mask.bool()
+    token_level_rewards = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+    values = torch.tensor([[0.5, 0.6, 0.0, 0.0, 0.0, 0.7, 0.8]])
+
+    for gamma, lambd in ((1.0, 0.95), (0.99, 0.95), (1.0, 1.0)):
+        adv, ret = compute_gae_advantage_return(
+            token_level_rewards=token_level_rewards,
+            values=values,
+            response_mask=response_mask,
+            gamma=gamma,
+            lambd=lambd,
+            loss_mask=loss_mask,
+        )
+        adv_ref, ret_ref = compute_gae_advantage_return(
+            token_level_rewards=token_level_rewards[trainable].unsqueeze(0),
+            values=values[trainable].unsqueeze(0),
+            response_mask=torch.ones(1, 4),
+            gamma=gamma,
+            lambd=lambd,
+        )
+
+        assert torch.allclose(
+            ret[trainable], ret_ref[0], atol=1e-6
+        ), f"gamma={gamma} lambd={lambd}: returns {ret[trainable]} != {ret_ref[0]}"
+        assert torch.allclose(
+            adv[trainable], adv_ref[0], atol=1e-6
+        ), f"gamma={gamma} lambd={lambd}: advantages {adv[trainable]} != {adv_ref[0]}"
 
 
 def test_reduce_loss():
