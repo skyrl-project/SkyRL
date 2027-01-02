@@ -2,7 +2,8 @@
 
 Importing this module does not import vLLM. ``init_vllm_batch_invariance`` must run before the first
 kernel call. It has process-wide effects: vLLM replaces the CUDA ``softmax``, ``log_softmax``, ``bmm``
-and ``mean`` kernels, turns TF32 off, and pins NCCL to one channel with a fixed algorithm.
+and ``mean`` kernels, and turns TF32 off. vLLM also pins NCCL to one channel with a fixed algorithm, which
+``init_vllm_batch_invariance`` undoes.
 """
 
 import functools
@@ -14,11 +15,17 @@ import torch
 from torch import Tensor
 
 _ENV = "VLLM_BATCH_INVARIANT"
+# These do not slow down transfers, and NCCL must read them as vLLM set them.
+_KEPT_NCCL_ENV = ("NCCL_LAUNCH_MODE", "NCCL_NO_CACHE")
 _initialized = False
 
 
 def init_vllm_batch_invariance() -> None:
     """Turns on vLLM's batch-invariant mode in this process.
+
+    vLLM pins the channels, protocol and algorithm of NCCL to fix the order of its sums. The bit-exact forward uses
+    NCCL only to move data and adds in its own kernels, so this function restores the NCCL variables. One channel
+    limits the bandwidth of the context parallel and expert parallel exchanges. Call it before the first NCCL call.
 
     Raises:
         RuntimeError: ``VLLM_BATCH_INVARIANT`` is not ``1``, or vLLM's LoRA kernels were imported while
@@ -34,7 +41,13 @@ def init_vllm_batch_invariance() -> None:
         raise RuntimeError(f"vLLM's LoRA kernels were imported before {_ENV}=1 was set.")
     from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 
+    before = dict(os.environ)
     init_batch_invariance()
+    for name in [n for n in os.environ if n.startswith("NCCL_") and n not in _KEPT_NCCL_ENV]:
+        if name in before:
+            os.environ[name] = before[name]
+        else:
+            del os.environ[name]
     _initialized = True
 
 
