@@ -15,9 +15,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import atexit
 import dataclasses
 import pprint
+import signal
 import traceback
+import weakref
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -78,6 +81,43 @@ class Tracking:
         self._finished = False
         self.run_status = "running"
         self._vllm_history_metrics = set()
+        if backend == "mlflow" and self.logger.we_created_mlflow:
+            self._register_mlflow_cleanup()
+
+    def _register_mlflow_cleanup(self):
+        tracker_ref = weakref.ref(self)
+
+        def finish_at_exit():
+            tracker = tracker_ref()
+            if tracker is not None:
+                tracker.finish()
+
+        self._atexit_handler = finish_at_exit
+        atexit.register(finish_at_exit)
+        previous = signal.getsignal(signal.SIGTERM)
+        if previous in (None, signal.SIG_IGN):
+            return
+
+        def handle_sigterm(signum, frame):
+            try:
+                tracker = tracker_ref()
+                if tracker is not None:
+                    tracker.run_status = "killed"
+                    tracker.finish(exit_code=128 + signum)
+            finally:
+                if callable(previous):
+                    previous(signum, frame)
+                else:
+                    signal.signal(signum, signal.SIG_DFL)
+                    signal.raise_signal(signum)
+
+        try:
+            signal.signal(signal.SIGTERM, handle_sigterm)
+        except ValueError:
+            # Only the main thread can install a signal handler.
+            return
+        self._sigterm_handler = handle_sigterm
+        self._previous_sigterm_handler = previous
 
     def update_summary(self, data) -> None:
         """Write run summaries without adding another training history step."""
@@ -113,6 +153,14 @@ class Tracking:
                     logger.warning(f"Could not remove automatic metric summary {name}: {e}")
         self.update_summary({"run_status": self.run_status})
         self._finished = True
+        if self.backend == "mlflow" and self.logger.we_created_mlflow:
+            atexit.unregister(self._atexit_handler)
+            if hasattr(self, "_sigterm_handler") and signal.getsignal(signal.SIGTERM) is self._sigterm_handler:
+                try:
+                    signal.signal(signal.SIGTERM, self._previous_sigterm_handler)
+                except ValueError:
+                    # Finish may run on a different thread from initialization.
+                    pass
         if self.backend == "console":
             return
         # NOTE (sumanthrh): We use a try-except block here while finishing tracking.
@@ -121,6 +169,9 @@ class Tracking:
         try:
             if self.backend == "wandb":
                 self.logger.finish(exit_code=exit_code)
+            elif self.backend == "mlflow":
+                status = "KILLED" if self.run_status == "killed" else ("FAILED" if exit_code else "FINISHED")
+                self.logger.finish(status=status)
             else:
                 self.logger.finish()
         except Exception as e:
@@ -280,9 +331,9 @@ class _MlflowLoggingAdapter:
         results = {k.replace("@", "_at_"): v for k, v in data.items()}
         self.mlflow.log_metrics(metrics=results, step=step)
 
-    def finish(self):
+    def finish(self, status: str = "FINISHED"):
         if self.we_created_mlflow:
-            self.mlflow.end_run()
+            self.mlflow.end_run(status=status)
 
 
 def _compute_mlflow_params_from_objects(params) -> Dict[str, Any]:
