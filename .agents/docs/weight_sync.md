@@ -506,6 +506,11 @@ signals against the consumer total and releases the group, which is the trainer'
 gather the next one — so the loop self-paces to the consumers' pull rate with at most
 `gather_lookahead + 1` groups resident.
 
+Two rules keep the CUDA IPC step correct when a buffer is reused. The trainer finishes its GPU
+writes (`_wait_for_writes`) before every publish, because PyTorch only orders the first use of an
+IPC handle. A buffer is written again only when no unfreed group uses it: groups can be freed out
+of order, so a source that reuses buffers must check `storage_in_use`.
+
 Knobs are `SKYRL_RDT_*` env vars, forwarded to every Ray worker by
 `prepare_runtime_environment`: `SKYRL_RDT_LOOKAHEAD` (gather credit depth, default 1),
 `SKYRL_RDT_NUM_BUFFERS` (ring depth K, default 2), `SKYRL_RDT_STACKED_EXPERTS`,

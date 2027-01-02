@@ -92,9 +92,7 @@ _STALL_POLL_S = 5.0
 # Tensors whose STORAGE is at most this are packed into a ring slot and exported
 # as one CUDA-IPC handle; larger storages are exported directly. Batching the
 # small ones is what keeps sync time steady -- a per-tensor handle for each of
-# ~37k names dominated the variance -- and `_pack_group_for_export` is also the
-# only publish path that orders the pack against the sidecar's IPC read, so the
-# packing is not optional.
+# ~37k names dominated the variance.
 _EXPORT_RING_MAX_BYTES = 64 << 20
 
 # The actor method the worker engine dials for the NIXL pull; fixed by contract.
@@ -926,13 +924,24 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
                 list(stride),
                 off // esz,
             )
-        # The producer sidecar reads this slot from another process over CUDA
-        # IPC, while these copies are merely enqueued on this rank's stream;
-        # nothing orders the two. Without this sync it packs bytes the copy has
-        # not written yet -- silent corruption, and only for ring-packed tensors.
-        if slot.is_cuda:
-            torch.cuda.current_stream(slot.device).synchronize()
         return {sid: reduce_args}, views, refs
+
+    @staticmethod
+    def _wait_for_writes(refs: dict) -> None:
+        """Finish this rank's GPU writes to a group before the group is published.
+
+        The producer reads the group from another process over CUDA IPC, and the
+        writes are only enqueued on this rank's stream. PyTorch orders the two
+        with an event it records when a handle is CREATED. A reused buffer (an
+        export-ring slot, or a source's own stack buffer) keeps its first handle,
+        so nothing orders its later writes: the producer would pack old bytes.
+        """
+        for device in {t.device for t in refs.values() if t.is_cuda}:
+            torch.cuda.current_stream(device).synchronize()
+
+    def _storage_in_use(self, data_ptr: int) -> bool:
+        """Whether an unfreed group is still served from the storage at ``data_ptr``."""
+        return any(data_ptr in self._storages_of_group.get(gi, ()) for gi in self._inflight)
 
     def _publish_async(self, group_idx: int, entries):
         """Fire publish_group WITHOUT waiting on the RPC (the gather loop
@@ -1353,6 +1362,9 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
         # One generator resume per GROUP: `iter_groups` yields (names, tensors)
         # per owned group in metadata order. Every owner must reach a group in the
         # same order or their shared gather collective mismatches.
+        # A source that reuses buffers across groups asks this before it writes one.
+        self._storages_of_group: dict[int, frozenset] = {}
+        self.source.storage_in_use = self._storage_in_use
         groups = self.source.iter_groups()
         # Publishes fire without an inline ray.get and are harvested this window
         # deep, so the RPC and server-side rebuild overlap the NEXT group's
@@ -1483,6 +1495,8 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
                 # Hold our refs before publishing; drop them only when the
                 # server reports the group freed (IPC export must outlive import).
                 self._inflight[gi] = refs
+                self._storages_of_group[gi] = frozenset(storages)
+                self._wait_for_writes(refs)
                 pending_publish.append(self._publish_async(gi, (storages, views)))
                 while len(pending_publish) >= _PUBLISH_WINDOW:
                     self._await_publish(pending_publish.pop(0))
@@ -1503,6 +1517,7 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             # Keep the slots, drop the handles: the sidecar's base cache is
             # cleared per sync, so a handle must not outlive the sync either.
             self._export_ring_args = [None] * len(getattr(self, "_export_ring", []))
+            self.source.storage_in_use = None
 
     def _drop_inflight(self, freed_keys: list) -> None:
         """Release a freed group's refs and return its export-ring slot."""
