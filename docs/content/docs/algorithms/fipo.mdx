@@ -1,0 +1,83 @@
+---
+title: "FIPO"
+---
+
+<Callout type="info">
+FIPO is available with the `fsdp` and `megatron` backends. SkyRL defaults to `dppo`.
+</Callout>
+
+[Future-KL Influenced Policy Optimization](https://arxiv.org/abs/2603.19835) (FIPO) gives each token a different weight even when all tokens in a response share the same advantage. The weight depends on how much the current policy has changed the probability of that token and the tokens that follow it.
+
+### Enable FIPO
+
+Set `trainer.algorithm.policy_loss_type=fipo`. The other values below are SkyRL defaults. The [paper's experiments](https://arxiv.org/pdf/2603.19835) use model-specific thresholds and clipping ranges.
+
+```yaml
+trainer:
+  algorithm:
+    policy_loss_type: fipo
+    eps_clip_low: 0.2
+    eps_clip_high: 0.2
+    clip_ratio_c: 3.0
+    fipo:
+      decay_rate: 32.0
+      clip_range: 0.2
+      clip_high_only: true
+      safety_threshold: 2.0
+      safety_min_weight: 0.8
+      dual_clip_participation_mask: true
+      use_dual_clip: true
+      max_future_kl: 20.0
+      chunk_size: 128
+```
+
+### Future KL and influence weights
+
+Let $\ell_t = \operatorname{clip}(\log\pi_\theta(y_t \mid s_t) - \log\pi_{\rm old}(y_t \mid s_t), -20, 20)$ and $r_t = \exp(\ell_t)$. For loss mask $m_t$, half-life $\tau$ and Dual-Clip threshold $c$, the default participation indicator is $p_t = \mathbf{1}[\ell_t \le \log c]$. With participation masking disabled, $p_t = 1$.
+
+$$
+F_t = \sum_{k=t}^{L-1} 2^{-(k-t)/\tau} m_k p_k \ell_k
+    = m_t p_t \ell_t + 2^{-1/\tau} F_{t+1}, \qquad F_L = 0.
+$$
+
+At the default half-life, a log ratio 32 positions ahead has half the coefficient of the current log ratio. Masked positions contribute zero and still count toward distance. The reverse scan carries the full sum across blocks. This quantity is a signed sum of sampled log ratios and can be negative.
+
+Let $M$ be the smaller of `max_future_kl` and half the log of the largest finite value common to the compute and output dtypes. With clip range $\epsilon$, use $a=1$ for high-only clipping and $a=\max(0,1-\epsilon)$ otherwise.
+
+$$
+u_t = \operatorname{clip}\left(\exp(\operatorname{clip}(F_t,-M,M)), a, 1+\epsilon\right),
+\qquad
+w_t =
+\begin{cases}
+\operatorname{clip}(u_t,w_{\min},1) & A_t < 0 \text{ and } r_t > h,\\
+u_t & \text{otherwise}.
+\end{cases}
+$$
+
+FIPO substitutes $A_t\,\operatorname{stopgrad}(w_t)$ for $A_t$ in the PPO surrogate. Gradients do not flow through the future sum. The PPO ratio clip uses `eps_clip_low` and `eps_clip_high` independently of the influence clip. Dual-Clip PPO caps the loss for negative advantages at $-c A_t w_t$.
+
+The scan uses fp32, or fp64 for fp64 inputs. With fp16 log probabilities, FIPO computes the PPO surrogate in fp32 even when `clip_range=0`, because $\exp(20)$ exceeds the fp16 range. With bf16 log probabilities and fp32 advantages, FIPO keeps both the weights and the surrogate in fp32.
+
+### Options
+
+| `trainer.algorithm.fipo` field | Default | Effect |
+| --- | --- | --- |
+| `decay_rate` | `32.0` | Positive half-life $\tau$ in tokens. |
+| `clip_range` | `0.2` | Set to `null` to skip the outer clip on $u_t$, or `0` for unit weights and the selected PPO objective. |
+| `clip_high_only` | `true` | Floor clipped weights at one before applying the safety clamp. |
+| `safety_threshold` | `2.0` | Ratio threshold $h$ for negative advantages. Set to `null` to skip the safety clamp. |
+| `safety_min_weight` | `0.8` | Lower safety bound $w_{\min}$ in $[0,1]$. |
+| `dual_clip_participation_mask` | `true` | Exclude ratios above $c$ from the sum, independently of `use_dual_clip`. |
+| `use_dual_clip` | `true` | Set to `false` for regular PPO clipping with FIPO weights. |
+| `max_future_kl` | `20.0` | Positive bound on the magnitude of the exponent. |
+| `chunk_size` | `128` | Block size for the scan. Changing it preserves the full discount horizon. |
+
+FIPO requires old policy log probabilities even when rollout log probabilities are available. Set `clip_ratio_c` to a finite value above one if either participation masking or dual clipping is enabled. Score centering is incompatible with FIPO.
+
+All five `loss_reduction` modes work with FIPO. SkyRL scales advantages before weighting them and applies [off-policy correction](/docs/algorithms/off_policy_correction) to the resulting token losses before summing. The corrections use old and rollout log probabilities. They do not change the future KL.
+
+Run the GSM8K example from the repository root after preparing the data as described in `examples/train/algorithms/fipo/README.md`.
+
+```bash
+LOGGER=console bash examples/train/algorithms/fipo/run_fipo_gsm8k.sh
+```

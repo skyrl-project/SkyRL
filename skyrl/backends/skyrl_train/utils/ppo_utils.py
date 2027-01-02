@@ -27,6 +27,10 @@ import torch
 from jaxtyping import Float
 from loguru import logger
 
+from skyrl.backends.skyrl_train.utils.fipo import (
+    compute_fipo_influence,
+    validate_clip_ratio_c,
+)
 from skyrl.backends.skyrl_train.utils.loss_normalization import (
     MinibatchLossNormalization,
 )
@@ -465,6 +469,7 @@ class PolicyLossType(StrEnum):
     CLIP_COV = "clip_cov"
     KL_COV = "kl_cov"
     SAPO = "sapo"
+    FIPO = "fipo"
     CROSS_ENTROPY = "cross_entropy"
     IMPORTANCE_SAMPLING = "importance_sampling"
     DPPO = "dppo"
@@ -484,6 +489,7 @@ LOSSES_WITH_OLD_LOGPROBS = frozenset(
         PolicyLossType.CLIP_COV,
         PolicyLossType.KL_COV,
         PolicyLossType.SAPO,
+        PolicyLossType.FIPO,
         PolicyLossType.CROSS_ENTROPY,
         PolicyLossType.IMPORTANCE_SAMPLING,
     }
@@ -518,6 +524,7 @@ class PolicyLossRegistry(BaseFunctionRegistry):
             "clip_cov": [PolicyLossType.CLIP_COV, compute_policy_loss_clip_cov],
             "kl_cov": [PolicyLossType.KL_COV, compute_policy_loss_kl_cov],
             "sapo": [PolicyLossType.SAPO, sapo_policy_loss],
+            "fipo": [PolicyLossType.FIPO, fipo_policy_loss],
             "cross_entropy": [PolicyLossType.CROSS_ENTROPY, cross_entropy_loss],
             "importance_sampling": [PolicyLossType.IMPORTANCE_SAMPLING, importance_sampling_loss],
             "dppo": [PolicyLossType.DPPO, dppo_policy_loss],
@@ -586,12 +593,102 @@ def ppo_policy_loss(
     assert config.policy_loss_type in ["regular", "dual_clip"], "loss_type must be either 'regular' or 'dual_clip'"
 
     ratio = safe_exp_delta(log_probs - old_log_probs, clip=20.0, out_dtype=log_probs.dtype)
+    return _clipped_policy_loss(
+        ratio,
+        old_log_probs,
+        advantages,
+        config,
+        loss_mask,
+        rollout_logprobs,
+        use_dual_clip=config.policy_loss_type == "dual_clip",
+    )
+
+
+@register_policy_loss(PolicyLossType.FIPO)
+def fipo_policy_loss(
+    log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor | None,
+    advantages: torch.Tensor,
+    config: AlgorithmConfig,
+    loss_mask: torch.Tensor | None = None,
+    rollout_logprobs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Weight PPO advantages by detached future-KL influence (https://arxiv.org/abs/2603.19835)."""
+    if old_log_probs is None:
+        raise ValueError("FIPO requires old_log_probs")
+    if config.fipo.use_dual_clip:
+        validate_clip_ratio_c(config.clip_ratio_c)
+    if rollout_logprobs is not None and rollout_logprobs.shape != log_probs.shape:
+        raise ValueError(
+            f"rollout_logprobs shape {rollout_logprobs.shape} must match log_probs shape {log_probs.shape}"
+        )
+
+    # Preserve fp32 advantages and weights when the model runs under bf16 autocast.
+    if log_probs.dtype == torch.bfloat16 and advantages.dtype == torch.float32:
+        log_probs = log_probs.float()
+        old_log_probs = old_log_probs.to(torch.promote_types(old_log_probs.dtype, torch.float32))
+    weight, metrics = compute_fipo_influence(
+        log_probs, old_log_probs, advantages, config.fipo, loss_mask=loss_mask, clip_ratio_c=config.clip_ratio_c
+    )
+    if log_probs.numel() == 0:
+        return (log_probs * 0.0).sum(), {"clip_ratio": 0.0, **metrics}
+
+    # Mask before the differentiable arithmetic too: a zero upstream gradient cannot cancel NaNs.
+    if loss_mask is not None:
+        valid = loss_mask > 0
+        log_probs = torch.where(valid, log_probs, 0.0)
+        old_log_probs = torch.where(valid, old_log_probs, 0.0)
+        advantages = torch.where(valid, advantages, 0.0)
+        if rollout_logprobs is not None:
+            rollout_logprobs = torch.where(valid, rollout_logprobs, 0.0)
+    elif rollout_logprobs is not None:
+        loss_mask = torch.ones_like(log_probs)
+
+    # exp(20) exceeds the fp16 range even when all influence weights equal one.
+    if log_probs.dtype == torch.float16:
+        log_probs = log_probs.float()
+    if old_log_probs.dtype == torch.float16:
+        old_log_probs = old_log_probs.float()
+    if advantages.dtype == torch.float16:
+        advantages = advantages.float()
+    delta = log_probs - old_log_probs
+    # Large fp64 weights can overflow the fp32 backward pass of safe_exp_delta.
+    if delta.dtype == torch.float64 and config.fipo.clip_range != 0:
+        ratio = delta.clamp(-20.0, 20.0).exp()
+    else:
+        ratio = safe_exp_delta(delta, clip=20.0, out_dtype=log_probs.dtype)
+    loss, loss_metrics = _clipped_policy_loss(
+        ratio,
+        old_log_probs,
+        advantages * weight,
+        config,
+        loss_mask,
+        rollout_logprobs,
+        use_dual_clip=config.fipo.use_dual_clip,
+        is_ratio_std_correction=0 if log_probs.numel() == 1 else 1,
+    )
+    loss_metrics.update(metrics)
+    return loss, loss_metrics
+
+
+def _clipped_policy_loss(
+    ratio: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    config: AlgorithmConfig,
+    loss_mask: torch.Tensor | None,
+    rollout_logprobs: torch.Tensor | None,
+    *,
+    use_dual_clip: bool,
+    is_ratio_std_correction: int = 1,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Apply the PPO surrogate and off-policy correction to the supplied token advantages."""
     surr1 = ratio * advantages
     surr2 = ratio.clamp(1 - config.eps_clip_low, 1 + config.eps_clip_high) * advantages
     loss = -torch.min(surr1, surr2)
     clip_ratio = masked_mean((-surr2 > -surr1).float(), loss_mask).mean().detach().item()
     clip_pg_losses1 = loss
-    if config.policy_loss_type == "dual_clip":
+    if use_dual_clip:
         pg_losses3 = -advantages * config.clip_ratio_c
         clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
         loss = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
@@ -600,7 +697,12 @@ def ppo_policy_loss(
 
     # apply off policy correction
     loss, loss_mask, off_policy_metrics = apply_off_policy_correction(
-        loss, old_log_probs, rollout_logprobs, loss_mask, config.off_policy_correction
+        loss,
+        old_log_probs,
+        rollout_logprobs,
+        loss_mask,
+        config.off_policy_correction,
+        is_ratio_std_correction=is_ratio_std_correction,
     )
     loss_metrics.update(off_policy_metrics)
 

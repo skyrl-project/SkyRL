@@ -12,9 +12,11 @@ from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     off_policy_correction_enabled,
 )
 from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    LOSSES_WITH_OLD_LOGPROBS,
     LOSSES_WITHOUT_OLD_LOGPROBS,
     compute_policy_loss_cispo,
     dppo_policy_loss,
+    fipo_policy_loss,
     rollout_is_policy_loss,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
@@ -64,6 +66,20 @@ def test_skip_path_losses_run_with_old_log_probs_none(loss_name, loss_fn):
         rollout_logprobs=rollout_logprobs,
     )
     assert torch.isfinite(loss)
+
+
+def test_fipo_requires_old_logprobs_even_with_rollouts():
+    from skyrl.train.trainer import RayPPOTrainer
+
+    assert "fipo" in LOSSES_WITH_OLD_LOGPROBS
+    assert "fipo" not in LOSSES_WITHOUT_OLD_LOGPROBS
+    trainer, batch = _forward_trainer(check_logprobs_mismatch=None)
+    config = AlgorithmConfig(policy_loss_type="fipo")
+    trainer.cfg.trainer.algorithm = config
+    assert not RayPPOTrainer._skip_policy_forward(trainer, batch)
+    rollout = batch["rollout_logprobs"]
+    with pytest.raises(ValueError, match="old_log_probs"):
+        fipo_policy_loss(rollout, None, torch.ones_like(rollout), config, rollout_logprobs=rollout)
 
 
 def test_cispo_rollout_anchor_runs_with_old_log_probs_none():

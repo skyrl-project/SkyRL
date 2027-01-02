@@ -2,6 +2,7 @@
   "title": "Algorithms",
   "pages": [
     "dapo",
+    "fipo",
     "off_policy_correction",
     "custom_algorithms"
   ]

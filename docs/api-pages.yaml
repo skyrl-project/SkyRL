@@ -173,6 +173,7 @@
             - skyrl.train.config.config.KLCovConfig
             - skyrl.train.config.config.CISPOConfig
             - skyrl.train.config.config.DPPOConfig
+            - skyrl.train.config.config.FIPOConfig
             - skyrl.train.config.config.OffPolicyCorrectionConfig
             - skyrl.train.config.config.FullyAsyncConfig
         - heading: Inference & Generation
