@@ -233,6 +233,7 @@ class SamplingParams(BaseModel):
 class ModelMetadata(BaseModel):
     adapter_index: int
     lora_config: LoraConfig
+    # Sampler checkpoint whose weights the adapter currently holds, None once training has changed them
     loaded_checkpoint_id: str | None = None
 
 

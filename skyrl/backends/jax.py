@@ -546,7 +546,15 @@ class JaxBackendImpl(AbstractBackend):
                     mean_grads,
                 )
                 mhc_gradient_norm = optax.global_norm(mhc_grads)
+            previous_params = jax.tree.map(lambda p: p, lora_params)
             optimizer.update(lora_params, mean_grads)
+
+            # The weight decay in adamw reaches every adapter, so take over the update for this adapter only
+            def update_adapter(path, previous, updated):
+                idx = get_adapter_idx(path, adapter_index)
+                return previous.at[idx].set(updated[idx])
+
+            nnx.update(lora_params, jax.tree.map_with_path(update_adapter, previous_params, lora_params))
             metrics = OptimStepMetrics(
                 grad_norm=grad_norm,
                 learning_rate=optimizer.opt_state.hyperparams["learning_rate"],
@@ -817,6 +825,9 @@ class JaxBackendImpl(AbstractBackend):
         hp["eps"][...] = request_data.adam_params.eps
         hp["weight_decay"][...] = request_data.adam_params.weight_decay
 
+        # After this step the adapter no longer matches the last saved sampler checkpoint
+        self.models[model_id].loaded_checkpoint_id = None
+
         # JIT-compiled: compute full gradients, apply optimizer update, and reset accumulated grads
         with jax.set_mesh(self.mesh):
             self.accumulated_grads, optim_metrics = self._compute_grads_and_update(
@@ -853,8 +864,11 @@ class JaxBackendImpl(AbstractBackend):
         request_batch_slices = prepared_batch.request_batch_slices
         needs_prompt_logprobs = prepared_batch.needs_prompt_logprobs
 
-        # Load sampler weights and get adapter indices
-        all_adapter_indices = self.load_sampler_weights(prepared_batch)
+        # Sample from a copy of the model, so that loading a sampler checkpoint leaves the training weights untouched.
+        # The copy shares its arrays with the original until a checkpoint is loaded into it.
+        with jax.set_mesh(self.mesh):
+            model = nnx.merge(self.graphdef, self.lora_params, self.non_lora_params, copy=True)
+        all_adapter_indices = self.load_sampler_weights(model, prepared_batch)
 
         total_batch_size = len(all_input_ids)
         max_batch_size = (
@@ -869,7 +883,6 @@ class JaxBackendImpl(AbstractBackend):
         sharding_1d = jax.NamedSharding(self.mesh, jax.P("fsdp"))
 
         with jax.set_mesh(self.mesh):
-            model = nnx.merge(self.graphdef, self.lora_params, self.non_lora_params)
             for batch_start in range(0, total_batch_size, max_batch_size):
                 batch_end = min(batch_start + max_batch_size, total_batch_size)
                 batch_input_ids = pad(all_input_ids[batch_start:batch_end], max_batch_size, fill=[])
@@ -983,6 +996,7 @@ class JaxBackendImpl(AbstractBackend):
             raise FileNotFoundError(f"Training checkpoint not found in {checkpoint_path}")
 
         self._insert_checkpoint_data(model_id, checkpoint, load_optimizer)
+        self.models[model_id].loaded_checkpoint_id = None
         logger.info(f"Loaded training checkpoint from {checkpoint_path}")
 
     def save_sampler_checkpoint(self, output_path: AnyPath, model_id: str, persist: bool = True) -> None:
@@ -996,22 +1010,23 @@ class JaxBackendImpl(AbstractBackend):
             output_path,
             self.process_id,
         )
+        lora_model.loaded_checkpoint_id = output_path.name.removesuffix(".tar.gz")
         logger.info(f"Saved LoRA sampler checkpoint to {output_path}")
 
-    def load_sampler_checkpoint(self, model_id: str, checkpoint_id: str, checkpoint_path: AnyPath) -> None:
-        """Insert sampler weights from checkpoint file."""
+    def load_sampler_checkpoint(self, model: nnx.Module, model_id: str, checkpoint_path: AnyPath) -> None:
+        """Insert sampler weights from checkpoint file into the given model."""
         adapter_index = self.models[model_id].adapter_index
         adapter_config = self.models[model_id].lora_config
-        load_lora_checkpoint(self.model, adapter_config, adapter_index, checkpoint_path)
-        self.models[model_id].loaded_checkpoint_id = checkpoint_id
+        load_lora_checkpoint(model, adapter_config, adapter_index, checkpoint_path)
         logger.info(f"Loaded LoRA sampler weights for model {model_id} at adapter index {adapter_index}")
 
-    def load_sampler_weights(self, prepared_batch: types.PreparedSampleBatch) -> list[int]:
+    def load_sampler_weights(self, model: nnx.Module, prepared_batch: types.PreparedSampleBatch) -> list[int]:
         """Load sampler weights for all requests and return adapter indices array.
 
         Ensures all required checkpoints are loaded before sampling.
 
         Args:
+            model: The model to sample from; checkpoints are loaded into it
             prepared_batch: PreparedSampleBatch with model_ids, checkpoint_ids, and other batch data
 
         Returns:
@@ -1019,7 +1034,7 @@ class JaxBackendImpl(AbstractBackend):
             Uses adapter index 0 for base model sampling (no LoRA)
         """
         adapter_indices = []
-        loaded_adapters = set()  # Track adapters already used in this batch
+        batch_checkpoints: dict[str, str] = {}  # Checkpoint that each model samples from in this batch
 
         for model_id, checkpoint_id, checkpoint_path in zip(
             prepared_batch.all_model_ids, prepared_batch.all_checkpoint_ids, prepared_batch.all_checkpoint_paths
@@ -1028,19 +1043,15 @@ class JaxBackendImpl(AbstractBackend):
                 # This code path is for sampling from a LoRA adapter
                 assert checkpoint_id != "", "checkpoint_id must be not empty"
 
-                adapter_index = self.models[model_id].adapter_index
-                if self.models[model_id].loaded_checkpoint_id == checkpoint_id:
-                    # Weights already loaded in RAM
-                    adapter_indices.append(adapter_index)
-                else:
-                    # Need to load from disk
-                    assert adapter_index not in loaded_adapters, "Cannot override already used adapter"
+                if model_id not in batch_checkpoints:
+                    # The adapter already holds the weights if it was not trained since this checkpoint was saved
+                    if self.models[model_id].loaded_checkpoint_id != checkpoint_id:
+                        logger.info(f"Loading LoRA sampler checkpoint from {checkpoint_path}")
+                        self.load_sampler_checkpoint(model, model_id, AnyPath(checkpoint_path))
+                    batch_checkpoints[model_id] = checkpoint_id
+                assert batch_checkpoints[model_id] == checkpoint_id, "Cannot override already used adapter"
 
-                    logger.info(f"Loading LoRA sampler checkpoint from {checkpoint_path}")
-                    self.load_sampler_checkpoint(model_id, checkpoint_id, AnyPath(checkpoint_path))
-                    adapter_indices.append(adapter_index)
-
-                loaded_adapters.add(adapter_index)
+                adapter_indices.append(self.models[model_id].adapter_index)
             else:
                 # This code path is for sampling from the base model
                 adapter_indices.append(0)
