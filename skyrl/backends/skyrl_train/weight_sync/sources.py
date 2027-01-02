@@ -43,6 +43,9 @@ from vllm.distributed.weight_transfer.base import (
     WeightSource,
     materialize_full_tensor,
 )
+from vllm.distributed.weight_transfer.packed_tensor import (
+    DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+)
 
 __all__ = [
     "FsdpWeightSource",
@@ -345,6 +348,10 @@ class LoraAdapterWeightSource(WeightSource):
     ``lora_A`` sibling of a canonical ``lora_B`` is itself canonical and any
     per-key transform that pairs A with B still has both.
 
+    Adapters that differ per expert are stacked before finalize too
+    (``stack_expert_tensors``): ``finalize_adapter`` sees one
+    ``...experts.*.<suffix>`` key with a leading expert dimension.
+
     Unlike the model sources, the export cannot be re-run per channel: the
     dedupe is what decides which keys exist, so ``metadata`` and iteration
     must see one export. :meth:`prepare` runs it once, on every rank, and the
@@ -395,11 +402,18 @@ class LoraAdapterWeightSource(WeightSource):
         """
         from skyrl.backends.skyrl_train.weight_sync.lora_target import (
             dedupe_shared_expert_adapters,
+            stack_expert_tensors,
         )
 
         if self._prepared is not None:
             return
         to_send, aliases = dedupe_shared_expert_adapters(self.export_adapter_stream(), self._experts_per_shared_adapter)
+        to_send = stack_expert_tensors(
+            to_send,
+            aliased=aliases.values(),
+            # One tensor must fit the packed transfer buffer, which is at least this large.
+            max_numel=DEFAULT_PACKED_BUFFER_SIZE_BYTES // self._dtype.itemsize,
+        )
         to_send, adapter_config = self.finalize_adapter(to_send)
         missing = set(aliases.values()) - set(to_send)
         if missing:
@@ -533,6 +547,9 @@ class MegatronLoraAdapterSource(LoraAdapterWeightSource):
         from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
             _convert_moe_experts_lora_to_vllm,
         )
+        from skyrl.backends.skyrl_train.weight_sync.lora_target import (
+            public_adapter_keys,
+        )
 
         # The same two rewrites ``_save_lora_adapters_and_sync`` applies before
         # writing the files, in the same order. Both return new tensors: the
@@ -553,7 +570,7 @@ class MegatronLoraAdapterSource(LoraAdapterWeightSource):
         # Fold that scale here and publish lora_alpha == r so vLLM's scale is 1.
         adapter_state = fold_lora_alpha_for_vllm(adapter_state, config_rank=config_rank, alpha=self._lora_cls.alpha)
         adapter_state = _convert_moe_experts_lora_to_vllm(adapter_state)
-        target_modules = adapter_target_modules(self._bridge, adapter_state.keys())
+        target_modules = adapter_target_modules(self._bridge, public_adapter_keys(adapter_state))
         adapter_config = mark_alpha_folded(
             build_adapter_config_dict(
                 self._lora_cls,

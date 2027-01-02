@@ -209,3 +209,78 @@ def test_moe_op_reproduces_an_expert_parallel_engine(engine_ep):
     for m in (1, 33, 512):
         part, _, _ = ops.moe_op(x[200 : 200 + m], *weights, top_k=TOP_K, engine_ep_size=engine_ep)
         assert torch.equal(part, routed[200 : 200 + m]), m
+
+
+def _expert_lora_worker(rank, world, init_file, has_adapter):
+    import torch.distributed as dist
+
+    from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops
+    from examples.train.qwen4_bit_exact.kernels.vllm_kernels import (
+        VLLMLoRAKernel,
+        init_vllm_batch_invariance,
+    )
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    init_vllm_batch_invariance()
+    counts = COUNTS[:world]
+    own = slice(sum(counts[:rank]), sum(counts[: rank + 1]))
+    x_all = _randn(sum(counts), C, seed=0)
+    grad_all = _randn(sum(counts), C, seed=1, scale=0.01).float()
+    per_rank = EXPERTS // world
+    local = slice(rank * per_rank, (rank + 1) * per_rank)
+    weights = _weights()
+    adapters = (
+        _randn(EXPERTS, 4, C, seed=50, scale=0.02),
+        _randn(EXPERTS, 2 * MOE_DIM, 4, seed=51, scale=0.02),
+        _randn(EXPERTS, 4, MOE_DIM, seed=52, scale=0.02),
+        _randn(EXPERTS, C, 4, seed=53, scale=0.02),
+    )
+    kernel = VLLMLoRAKernel(torch.device("cuda", rank), max_lora_rank=32)
+
+    def run(x, experts, grad, **kwargs):
+        x = x.clone().requires_grad_()
+        w13, w2 = weights[1][experts], weights[2][experts]
+        a, b, a2, b2 = factors = [f[experts].clone().requires_grad_() for f in adapters]
+        lora = {}
+        if has_adapter:
+            lora["expert_gate_up"] = ops.LoRAFactors((a, a), b.chunk(2, dim=1), 1.0)
+            lora["expert_down"] = ops.LoRAFactors((a2,), (b2,), 1.0)
+        routed = ops.moe_op(
+            x,
+            weights[0],
+            None,
+            None,
+            *weights[3:],
+            top_k=TOP_K,
+            lora=lora,
+            lora_kernel=kernel,
+            max_lora_rank=32,
+            max_expert_lora_rank=4,
+            frozen_experts=ops.FrozenExperts(ops.moe_block_layout(w13, w2), lambda: (w13, w2)),
+            **kwargs,
+        )[0]
+        leaves = (x, *factors) if has_adapter else (x,)
+        return routed.detach(), torch.autograd.grad((routed.float() * grad).sum(), leaves)
+
+    full, full_grads = run(x_all, slice(None), grad_all)
+    out, grads = run(x_all[own], local, grad_all[own], ep_group=dist.group.WORLD)
+    assert torch.equal(out, full[own]), (rank, int((out != full[own]).sum()))
+    wanted = [full_grads[0][own], *(g[local] for g in full_grads[1:])]
+    for i, (g, w) in enumerate(zip(grads, wanted, strict=True)):
+        # The gradients come from a reference that sums in another order: close, not equal.
+        assert w.abs().sum() > 0, (rank, i)
+        cos = torch.nn.functional.cosine_similarity(g.float().flatten(), w.float().flatten(), dim=0)
+        assert cos > 0.9999, (rank, i, float(cos))
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("has_adapter", [True, False])
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_expert_lora_under_expert_parallel_matches_one_gpu(world, has_adapter, tmp_path):
+    """LoRA slots on the routed experts, with and without an adapter in them."""
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    mp.spawn(_expert_lora_worker, args=(world, str(tmp_path / "init"), has_adapter), nprocs=world)

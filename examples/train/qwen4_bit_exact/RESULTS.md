@@ -1,6 +1,6 @@
 # Engine kernels and GPU results
 
-The kernels are in the vLLM fork branch `qwen4-bit-exact-on-v0.36.0` of https://github.com/xinyuangui2/vllm. The
+The kernels are in the vLLM fork branch `qwen4-bit-exact-expert-lora-v0.36.0` of https://github.com/xinyuangui2/vllm. The
 root `pyproject.toml` pins its commit. In the text below, "the patch" is the difference between that branch and
 vLLM `v0.36.0`. It makes vLLM's Qwen4-35B-A3B path batch invariant under `VLLM_BATCH_INVARIANT=1`: a token's logprob
 does not depend on the batch, on prefill vs decode, or on chunking.
@@ -110,9 +110,82 @@ in_proj out_proj *.shared_experts.linear_fc1 *.shared_experts.linear_fc2`). With
 - requests in a mixed batch have the bits they have in a batch of their own kind;
 - base requests have the bits of an engine started without LoRA.
 
-With `experts` in `lora_target_modules` the MoE moves to `TritonExperts` with `FusedMoEWithLoRA`. That engine is
-also self-consistent (0 mismatches), but its base path differs from the engine without LoRA, and the trainer does
-not mirror it.
+### LoRA on the routed experts
+
+With `experts` in `lora_target_modules`, the engine runs `TrtLlmBf16LoRAExperts` for all requests, with and without an
+adapter. The patch makes this path batch invariant. The trainer calls the same class
+(`VLLMLoRAKernel.routed_experts`). Its bits differ from `TrtLlmBf16ExpertsMonolithic`, also for base requests.
+
+One adapter per routed expert, expert rank 4, B200:
+
+| check | result |
+|---|---|
+| Trainer vs engine: full model, per-request LoRA training, 10 steps, one trainer GPU and one engine GPU | 0 / 185,768 mismatches |
+| Trainer vs engine: 4-layer slice, per-request LoRA training, 5 steps | 0 / 81,896 mismatches |
+| Engine, full model: decode vs prefill at concurrency 32 and 1, base requests and adapters | 0 / 24,576 mismatches in each check |
+| Fork test `tests/lora/test_trtllm_bf16_lora_batch_invariant.py`, expert ranks 4, 8, 16 and 32 | passes |
+
+On the full model, 21,888 of the 30,720 expert `lora_B` tensors that the engine loads are nonzero after step 1. The
+engine results are from the same two fork commits on v0.36.0rc0. The engines need expert parallel 1.
+
+With expert parallel (EP) in the trainer, the same adapters, and vLLM engines at EP 1, on B200 GPUs:
+
+| Check | Mismatches |
+|---|---|
+| Kernel tests: EP 2, 4 and 8 against one GPU, with and without adapters | 0 |
+| 3 training steps, 8 GPUs (context parallel 4, EP 4, 2 data parallel groups), sequences up to 67,412 tokens | 0 / 63,161 |
+| 3 training steps of the same size, EP 8, sequences up to 67,102 tokens | 0 / 60,651 |
+| 3 training steps, 4 GPUs (context parallel 4, EP 1), sequences up to 67,066 tokens | 0 / 59,646 |
+| 3 steps of multi-turn terminal tasks (Tmax), 8 GPUs as above, 8 prompts with 32 samples, sequences up to 62,840 tokens | 0 / 5,463,348 |
+
+The EP 8 run above took 14.2 s and 14.1 s per micro-batch of about 64k tokens in steps 2 and 3, and 164 s and 135 s per
+training step. Its peak GPU memory was 113 GB.
+
+One MoE layer with expert LoRA, 16,384 tokens per GPU, all GPUs on one node. The outputs have the same bits at every EP
+size:
+
+| | EP 1 | EP 4 | EP 8 |
+|---|---|---|---|
+| Forward | 4.5 ms | 12.3 ms | 12.7 ms |
+| Backward | 18.0 ms | 35.1 ms | 36.3 ms |
+| Peak memory | 5.5 GiB | 6.2 GiB | 6.6 GiB |
+
+vLLM's batch-invariant mode limits NCCL to one channel. The trainer removes this limit, because its forward uses NCCL only
+to move data. With the limit, a micro-batch of the EP 8 run took 24.5 s and 23.5 s.
+
+Training step, full model, GSM8K, 16 prompts with 4 samples, rank 32 for the other modules, median seconds of steps 2
+to 10:
+
+| | with expert LoRA | without expert LoRA |
+|---|---|---|
+| step | 23.02 | 20.45 |
+| generate | 8.91 | 9.98 |
+| policy train | 10.40 | 7.96 |
+| weight sync | 1.28 | 0.31 |
+
+The two runs sample different responses, so the generate and train times are not a direct comparison. Expert LoRA has
+61,440 more adapter tensors. The sync sends them stacked, one tensor per projection: 0.99 s to export, 0.21 s to
+transfer, 0.08 s to load. Without stacking the sync takes 6.17 s.
+
+Engine, full model, every request uses one random adapter, 96 concurrent requests, tok/s:
+
+| adapter covers | bit-exact mode | decode | prefill |
+|---|---|---|---|
+| attention, GDN, shared expert | on | 4,651 | 59.1k |
+| attention, GDN, shared expert | off | 5,779 | 70.0k |
+| the same and the routed experts | on | 3,902 | 41.5k |
+| the same and the routed experts | off | 4,713 | 48.9k |
+
+Bit-exact mode costs 17% to 20% of decode and about 15% of prefill, with and without expert LoRA. Expert LoRA costs 16%
+to 18% of decode and 30% of prefill, with bit-exact mode on and off.
+
+Trainer, one MoE layer at full-model shapes, frozen base weights, forward and backward:
+
+| tokens | without expert LoRA | with expert LoRA | peak extra memory |
+|---|---|---|---|
+| 4,096 | 4.3 ms | 8.4 ms | 1.0 GB, 1.5 GB |
+| 16,384 | 10.9 ms | 22.4 ms | 4.1 GB, 5.7 GB |
+| 32,768 | 20.5 ms | 42.4 ms | 8.2 GB, 11.4 GB |
 
 ## Source
 

@@ -3,21 +3,24 @@
 The rollout engine runs all experts on one GPU and sums the ``top_k`` expert rows of a token in a fixed order.
 The EP forward keeps that sum on the token's own rank (its home rank):
 
-1. Every rank gathers the tokens of all ranks and runs the MoE kernel on its own experts only. The kernel gives
-   the expert output row of every (token, k) pair that one of its experts serves. A row depends only on its token
-   and its expert, so it has the same bits as in the engine.
-2. Every rank sends each row to the home rank of its token.
-3. The home rank sums the ``top_k`` rows of each token in the engine's order.
+1. The ranks that hold the experts of a token get the token.
+2. They run the engine's expert kernel on it. A row depends only on its token and its expert, so it has the same
+   bits as in the engine.
+3. They send each (token, k) row to the home rank, which sums the ``top_k`` rows in the engine's order.
 
-Every rank routes every token with the same kernel on the same rows, so all ranks know which rank holds each
-(token, k) row. The ranks send rows without index metadata.
+With LoRA slots on the routed experts, and for every gradient, the home rank routes its own tokens and
+``exchange_tokens`` sends a token only to the ranks that serve it. A rank then works on the pairs that its experts
+serve, so its work does not grow with the EP size.
 
-The gradient path (``AllGatherV`` and ``ReduceScatterV``) gathers the tokens and sums the partial expert outputs
-on the home rank. Its sum order is free, because only the gradient comes from it.
+Without slots, every rank gathers all tokens and routes them inside FlashInfer's MoE kernel. All ranks then know
+which rank holds each row, and ``send_rows_home`` sends rows without index metadata.
+
+The gradient path sums the partial expert outputs on the home rank. Its sum order is free, because only the
+gradient comes from it.
 """
 
 import functools
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -60,58 +63,149 @@ def all_gather_v(x: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tens
 
 
 @_labelled
-def reduce_scatter_v(y: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tensor:
-    """Each rank's rows of ``y`` (``[sum(counts), ...]``), summed over the ranks in rank order."""
-    rank = dist.get_rank(group)
-    received = y.new_empty((len(counts) * counts[rank],) + tuple(y.shape[1:]))
-    dist.all_to_all_single(
-        received, y.contiguous(), output_split_sizes=[counts[rank]] * len(counts), input_split_sizes=counts, group=group
+def all_to_all_v(x: Tensor, send: List[int], recv: List[int], group: dist.ProcessGroup) -> Tensor:
+    """Sends ``send[r]`` rows of ``x`` to every rank ``r``, in rank order; returns the ``recv[r]`` rows of each rank."""
+    out = x.new_empty((sum(recv),) + tuple(x.shape[1:]))
+    dist.all_to_all_single(out, x.contiguous(), output_split_sizes=recv, input_split_sizes=send, group=group)
+    return out
+
+
+class TokenExchange(NamedTuple):
+    """Which tokens go to which rank, and the (token, k) pairs that this rank's experts serve.
+
+    A received token is a row that another rank (or this one) sent here. Received tokens are in (home rank, token)
+    order, and the pairs are in (received token, k) order.
+    """
+
+    group: dist.ProcessGroup
+    num_tokens: int  # this rank's tokens
+    top_k: int
+    send_index: Tensor  # [sum(send)]: this rank's token in each row that it sends, rank after rank
+    send: List[int]  # rows to each rank
+    recv: List[int]  # received tokens from each rank
+    slots: Tensor  # [P]: ``received token * top_k + k`` of each pair
+    experts: Tensor  # [P]: this rank's index of the expert of each pair
+    served: List[int]  # the pairs of each rank's tokens that this rank serves; they sum to P
+    returned: List[int]  # the pairs of this rank's tokens that each rank serves
+    home_slots: Tensor  # [num_tokens * top_k]: ``token * top_k + k`` of each row that the ranks return
+
+
+def _true_first(mask: Tensor, count: int) -> Tensor:
+    """The indices of the ``count`` true entries of a flat mask, in order, without a device sync."""
+    return torch.argsort((~mask).to(torch.int8), stable=True)[:count]
+
+
+@_labelled
+def exchange_tokens(experts: Tensor, experts_per_rank: int, group: dist.ProcessGroup) -> TokenExchange:
+    """The exchange for ``experts``: ``[num_tokens, top_k]`` global expert ids of this rank's tokens.
+
+    Rank ``r`` holds the experts ``[r * experts_per_rank, ...)``. All ranks of ``group`` call this together. It
+    copies the split sizes to the host once.
+    """
+    rank, size = dist.get_rank(group), group_size(group)
+    num_tokens, top_k = experts.shape
+    experts = experts.long()
+    owner = experts // experts_per_rank
+    needed = torch.zeros((num_tokens, size), dtype=torch.bool, device=experts.device).scatter_(1, owner, True)
+    mine = torch.stack([needed.sum(dim=0), torch.bincount(owner.flatten(), minlength=size)], dim=1)
+    theirs = torch.empty_like(mine)
+    dist.all_to_all_single(theirs, mine.contiguous(), group=group)
+    send, returned, recv, served = torch.cat([mine, theirs], dim=1).t().tolist()
+    send_index = _true_first(needed.t().flatten(), sum(send)) % max(num_tokens, 1)
+    ids = all_to_all_v(experts.index_select(0, send_index).to(torch.int32), send, recv, group).flatten().long()
+    slots = _true_first(ids // experts_per_rank == rank, sum(served))
+    return TokenExchange(
+        group=group,
+        num_tokens=num_tokens,
+        top_k=top_k,
+        send_index=send_index,
+        send=send,
+        recv=recv,
+        slots=slots,
+        experts=ids.index_select(0, slots) - rank * experts_per_rank,
+        served=served,
+        returned=returned,
+        home_slots=torch.argsort(owner.flatten(), stable=True),
     )
-    return received.view(len(counts), counts[rank], *y.shape[1:]).sum(dim=0)
 
 
-class AllGatherV(torch.autograd.Function):
-    """``all_gather_v`` whose backward sums the gradient of each rank's rows on that rank."""
+def send_tokens(x: Tensor, ex: TokenExchange) -> Tensor:
+    """The received tokens' rows of ``x``, whose rows are this rank's tokens."""
+    return all_to_all_v(x.index_select(0, ex.send_index), ex.send, ex.recv, ex.group)
+
+
+def return_pairs(rows: Tensor, ex: TokenExchange) -> Tensor:
+    """The rows of this rank's tokens in (token, k) order, from every rank's ``rows`` of the pairs that it serves."""
+    received = all_to_all_v(rows, ex.served, ex.returned, ex.group)
+    out = torch.empty_like(received)
+    out[ex.home_slots] = received
+    return out
+
+
+def _return_sums(rows: Tensor, ex: TokenExchange) -> Tensor:
+    """The FP32 sum over the ranks of their ``rows`` (one per received token) on each token's home rank."""
+    out = rows.new_zeros((ex.num_tokens,) + tuple(rows.shape[1:]), dtype=torch.float32)
+    back = all_to_all_v(rows, ex.recv, ex.send, ex.group)
+    # One rank sends at most one row per token. So each ``index_add_`` adds at an index once, and the sum has a
+    # fixed order.
+    for index, part in zip(ex.send_index.split(ex.send), back.split(ex.send)):
+        out.index_add_(0, index, part.float())
+    return out
+
+
+class SendTokens(torch.autograd.Function):
+    """``send_tokens`` whose backward sums the gradient of each token on its home rank."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tensor:
-        ctx.counts, ctx.group = counts, group
-        return all_gather_v(x, counts, group)
+    def forward(ctx, x: Tensor, ex: TokenExchange) -> Tensor:
+        ctx.ex = ex
+        return send_tokens(x, ex)
 
     @staticmethod
     def backward(ctx, grad: Tensor):
-        return reduce_scatter_v(grad, ctx.counts, ctx.group), None, None
+        return _return_sums(grad, ctx.ex).to(grad.dtype), None
 
 
-class ReduceScatterV(torch.autograd.Function):
-    """``reduce_scatter_v`` whose backward gives every rank the gradient of all rows."""
+class PairRows(torch.autograd.Function):
+    """The row of ``x`` (received tokens) of each pair in ``slots``.
 
-    @staticmethod
-    def forward(ctx, y: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tensor:
-        ctx.counts, ctx.group = counts, group
-        return reduce_scatter_v(y, counts, group)
-
-    @staticmethod
-    def backward(ctx, grad: Tensor):
-        return all_gather_v(grad, ctx.counts, ctx.group), None, None
-
-
-class GradientOnlyReduceScatterV(torch.autograd.Function):
-    """``ReduceScatterV`` for a caller that uses only the gradient, cast to ``dtype``.
-
-    The forward sends nothing and returns zeros of the output shape in ``dtype``. The backward gathers the
-    gradient in ``dtype`` and casts it to the dtype of ``y``. That gives the same gradient as
-    ``ReduceScatterV.apply(y, ...).to(dtype)``, whose backward casts first and gathers in the wider dtype.
+    The backward sums the pairs of a token in the order of ``k``, so that repeated runs give the same bits.
     """
 
     @staticmethod
-    def forward(ctx, y: Tensor, counts: List[int], group: dist.ProcessGroup, dtype: torch.dtype) -> Tensor:
-        ctx.counts, ctx.group, ctx.y_dtype = counts, group, y.dtype
-        return y.new_zeros((counts[dist.get_rank(group)],) + tuple(y.shape[1:]), dtype=dtype)
+    def forward(ctx, x: Tensor, slots: Tensor, top_k: int) -> Tensor:
+        ctx.slots, ctx.top_k, ctx.num_tokens = slots, top_k, x.shape[0]
+        return x.index_select(0, slots // top_k)
 
     @staticmethod
     def backward(ctx, grad: Tensor):
-        return all_gather_v(grad, ctx.counts, ctx.group).to(ctx.y_dtype), None, None, None
+        token, k_of = ctx.slots // ctx.top_k, ctx.slots % ctx.top_k
+        total = grad.new_zeros((ctx.num_tokens, grad.shape[1]), dtype=torch.float32)
+        for k in range(ctx.top_k):
+            # The last row takes the pairs of the other ``k``.
+            part = grad.new_zeros((ctx.num_tokens + 1, grad.shape[1]))
+            part.index_copy_(0, torch.where(k_of == k, token, ctx.num_tokens), grad)
+            total += part[:-1]
+        return total.to(grad.dtype), None, None
+
+
+class ReturnSums(torch.autograd.Function):
+    """Sums ``partial`` (one row per received token) over the ranks on each token's home rank, in ``dtype``.
+
+    With ``value_needed=False`` the forward sends nothing and returns zeros, for a caller that uses only the
+    gradient. The backward sends the gradient in ``dtype`` to the ranks that serve the token.
+    """
+
+    @staticmethod
+    def forward(ctx, partial: Tensor, ex: TokenExchange, dtype: torch.dtype, value_needed: bool) -> Tensor:
+        ctx.ex, ctx.partial_dtype = ex, partial.dtype
+        if not value_needed:
+            return partial.new_zeros((ex.num_tokens,) + tuple(partial.shape[1:]), dtype=dtype)
+        return _return_sums(partial, ex).to(dtype)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        return send_tokens(grad, ctx.ex).to(ctx.partial_dtype), None, None, None
 
 
 @functools.lru_cache(maxsize=8)

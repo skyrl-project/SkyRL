@@ -56,6 +56,25 @@ def stack_lora_factors(
     return tuple(a_stacked), tuple(b_stacked)
 
 
+def stack_expert_lora_factors(
+    lora_a: Sequence[Tensor], lora_b: Sequence[Tensor], scaling: float, max_rank: int, dtype: torch.dtype
+) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
+    """``stack_lora_factors`` for one adapter per expert: ``[E, rank, in]`` and ``[E, out, rank]`` factors give
+    ``[1, E, max_rank, in]`` and ``[1, E, out, max_rank]``."""
+    a_stacked, b_stacked = [], []
+    for a, b in zip(lora_a, lora_b, strict=True):
+        experts, rank, features = a.shape
+        if rank > max_rank:
+            raise ValueError(f"Expert LoRA rank {rank} exceeds the engines' expert slot rank {max_rank}")
+        sa = a.new_zeros((1, experts, max_rank, features), dtype=dtype)
+        sa[0, :, :rank] = a.detach().to(dtype)
+        sb = b.new_zeros((1, experts, b.shape[1], max_rank), dtype=dtype)
+        sb[0, :, :, :rank] = fold_lora_b(b, scaling, dtype)
+        a_stacked.append(sa)
+        b_stacked.append(sb)
+    return tuple(a_stacked), tuple(b_stacked)
+
+
 def _default_linear_kernel() -> LinearKernel:
     from examples.train.qwen4_bit_exact.kernels.vllm_kernels import vllm_linear
 

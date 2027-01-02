@@ -485,8 +485,8 @@ explicit = true
 
 [tool.uv.sources]
 # Only for the `qwen4-bit-exact` extra; `fsdp` and `megatron` take the PyPI release. Fork branch
-# qwen4-bit-exact-on-v0.36.0; examples/train/qwen4_bit_exact/RESULTS.md describes the kernels.
-vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "1f6b4e0d73db4f678378a17a3e66a58efc3076c0", extra = "qwen4-bit-exact" }
+# qwen4-bit-exact-expert-lora-v0.36.0; examples/train/qwen4_bit_exact/RESULTS.md describes the kernels.
+vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "1a2a977bffe3f7e22e05e2e68ac2db6ce50b56c1", extra = "qwen4-bit-exact" }
 skyrl-gym = { path = "./skyrl-gym", editable = true }
 skycap = { path = "./skycap", editable = true }
 # Match torch's CUDA variant (cu130).

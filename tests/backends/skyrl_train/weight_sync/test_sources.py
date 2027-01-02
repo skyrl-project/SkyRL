@@ -485,6 +485,16 @@ class TestLoraAdapterWeightSource:
         source.prepare()
         assert source.exports == 1
 
+    def test_expert_adapters_are_stacked_before_finalize(self):
+        state = {_expert_key(e, w): torch.randn(2, 3) for e in range(4) for w in "AB"}
+        source = _FakeLoraSource(state, dtype=torch.bfloat16, experts_per_shared_adapter=1)
+        source.set_lora_name("tenant")
+        source.prepare()
+        names = ["base_model.model.model.layers.0.mlp.experts.*.down_proj.lora_%s.weight" % w for w in "AB"]
+        assert source.finalized_keys == names and source.receive_target["aliases"] == {}
+        assert [(m.name, tuple(m.shape)) for m in source.metadata] == [(n, (4, 2, 3)) for n in names]
+        _assert_channels_agree(source)
+
     def test_name_required_before_publishing(self):
         source = _FakeLoraSource({"k": torch.ones(2)}, dtype=torch.bfloat16, experts_per_shared_adapter=1)
         with pytest.raises(RuntimeError, match="set_lora_name"):

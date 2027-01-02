@@ -15,6 +15,9 @@ from skyrl.backends.skyrl_train.weight_sync.lora_target import (
     in_memory_lora_path,
     is_lora_receive_target,
     lora_name_from_in_memory_path,
+    public_adapter_keys,
+    stack_expert_tensors,
+    unstack_expert_tensors,
 )
 
 
@@ -97,6 +100,56 @@ class TestDedupeSharedExpertAdapters:
     def test_expand_unknown_alias_target_raises(self):
         with pytest.raises(KeyError, match="was not received"):
             expand_lora_aliases({"a": torch.ones(1)}, {"b": "missing"})
+
+
+class TestStackExpertTensors:
+    def _state(self, num_experts=4):
+        state = {}
+        for e in range(num_experts):
+            state[_expert_key(0, e, "down_proj", "A")] = torch.randn(4, 8)
+            state[_expert_key(0, e, "down_proj", "B")] = torch.randn(8, 4)
+        state["base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight"] = torch.randn(4, 8)
+        return state
+
+    def test_stacks_each_projection_and_round_trips(self):
+        state = self._state(num_experts=12)
+        stacked = stack_expert_tensors(state, aliased=(), max_numel=10**9)
+        assert list(stacked) == [
+            _expert_key(0, "*", "down_proj", "A"),
+            _expert_key(0, "*", "down_proj", "B"),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight",
+        ]
+        assert stacked[_expert_key(0, "*", "down_proj", "B")].shape == (12, 8, 4)
+        restored = dict(unstack_expert_tensors(stacked))
+        assert set(restored) == set(state) == set(public_adapter_keys(stacked))
+        assert all(torch.equal(restored[k], v) for k, v in state.items())
+
+    def test_expert_order_does_not_depend_on_the_export_order(self):
+        state = self._state()
+        reordered = dict(reversed(list(state.items())))
+        key = _expert_key(0, "*", "down_proj", "A")
+        stacked = [stack_expert_tensors(s, aliased=(), max_numel=10**9)[key] for s in (state, reordered)]
+        assert torch.equal(*stacked)
+
+    @pytest.mark.parametrize("case", ["missing_first", "gap", "single", "shape", "dtype", "aliased", "too_large"])
+    def test_an_incomplete_or_uneven_set_stays_per_expert(self, case):
+        state = {k: v for k, v in self._state().items() if "lora_A" in k and ".experts." in k}
+        key, aliased, max_numel = _expert_key(0, 2, "down_proj", "A"), (), 10**9
+        if case == "missing_first":
+            del state[_expert_key(0, 0, "down_proj", "A")]
+        elif case == "gap":
+            del state[key]
+        elif case == "single":
+            state = {_expert_key(0, 0, "down_proj", "A"): torch.randn(4, 8)}
+        elif case == "shape":
+            state[key] = torch.randn(2, 8)
+        elif case == "dtype":
+            state[key] = state[key].bfloat16()
+        elif case == "aliased":
+            aliased = (key,)
+        else:
+            max_numel = 4 * 4 * 8 - 1
+        assert list(stack_expert_tensors(state, aliased=aliased, max_numel=max_numel)) == list(state)
 
 
 class TestReceiveTarget:

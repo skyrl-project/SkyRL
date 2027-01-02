@@ -60,8 +60,14 @@ The layers follow `lora_config.merge_lora`:
 
 - `true` (merged): each adapter is merged into its base weight with the arithmetic of megatron-bridge's weight export.
 - `false` (per request): each adapted projection runs vLLM's base GEMM and then vLLM's LoRA add. Set
-  `engine_init_kwargs.lora_target_modules` to the adapted modules only. The routed experts cannot carry an adapter, so
-  list the targets with `*.shared_experts.linear_fc1` and `*.shared_experts.linear_fc2`, as the script does.
+  `engine_init_kwargs.lora_target_modules` to the adapted modules only.
+  - Without the routed experts: list the trainer targets with `*.shared_experts.linear_fc1` and
+    `*.shared_experts.linear_fc2`, as the script does with `LORA=1`.
+  - With one adapter per routed expert (`EXPERT_LORA=1` in the script): use the trainer targets `linear_fc1` and
+    `linear_fc2`, add `experts` to `lora_target_modules`, and set `trainer.policy.model.lora.share_expert_adapters=false`.
+    Then the engine runs all requests on another MoE kernel, and the trainer follows. Set `scale_moe_lora_rank=true` with
+    `normalize_moe_lora=true` to give the experts smaller slots. The engines need expert parallel
+    1; the trainer can use any size.
 
 Router adapters and `experts_shared_outer_loras` are not supported.
 

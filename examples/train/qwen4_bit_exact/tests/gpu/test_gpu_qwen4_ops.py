@@ -20,6 +20,7 @@ pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.bi_hc_down_silu_cuda", rea
 
 from examples.train.qwen4_bit_exact.kernels import qwen4_ops as ops  # noqa: E402
 from examples.train.qwen4_bit_exact.kernels.vllm_kernels import (  # noqa: E402
+    VLLMLoRAKernel,
     init_vllm_batch_invariance,
 )
 
@@ -343,6 +344,68 @@ def test_moe_has_gradients_and_feeds_the_gated_residual():
 
     grads = torch.autograd.grad(mixed.float().sum(), (x, *weights))
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grads)
+
+
+def _expert_adapters(rank=4):
+    a, b = _randn(EXPERTS, rank, C, seed=50, scale=0.02), _randn(EXPERTS, 2 * MOE_DIM, rank, seed=51, scale=0.02)
+    a2, b2 = _randn(EXPERTS, rank, MOE_DIM, seed=52, scale=0.02), _randn(EXPERTS, C, rank, seed=53, scale=0.02)
+    return a, b, a2, b2
+
+
+def _expert_lora_moe(x, weights, adapters=None, slots=4, **kwargs):
+    lora = {}
+    if adapters is not None:
+        a, b, a2, b2 = adapters
+        lora["expert_gate_up"] = ops.LoRAFactors((a, a), b.chunk(2, dim=1), 1.0)
+        lora["expert_down"] = ops.LoRAFactors((a2,), (b2,), 1.0)
+    kernel = VLLMLoRAKernel(torch.device("cuda"), max_lora_rank=32)
+    return ops.moe_op(
+        x, *weights, top_k=TOP_K, lora=lora, lora_kernel=kernel, max_lora_rank=32, max_expert_lora_rank=slots, **kwargs
+    )
+
+
+def test_expert_lora_rows_do_not_depend_on_batch_and_match_the_merged_reference():
+    weights, adapters = _moe_weights(), _expert_adapters()
+    a, b, a2, b2 = (t.float() for t in adapters)
+    x = _randn(1100, C, seed=0)
+    full = torch.cat(_expert_lora_moe(x, weights, adapters), dim=-1)
+    for m in (1, 2, 33, 257, 512):
+        part = torch.cat(_expert_lora_moe(x[200 : 200 + m], weights, adapters), dim=-1)
+        assert torch.equal(part, full[200 : 200 + m]), m
+
+    merged = list(weights)
+    merged[1], merged[2] = (weights[1].float() + b @ a).bfloat16(), (weights[2].float() + b2 @ a2).bfloat16()
+    ref = torch.cat(ops.moe_reference(x, *merged, top_k=TOP_K), dim=-1)
+    torch.testing.assert_close(full.float(), ref.float(), rtol=0.05, atol=0.05)
+
+    # Zero factors, no factors and larger slots give the bits that an engine gives for them.
+    base = torch.cat(_expert_lora_moe(x, weights), dim=-1)
+    zeros = tuple(torch.zeros_like(t) for t in adapters)
+    assert torch.equal(torch.cat(_expert_lora_moe(x, weights, zeros), dim=-1), base)
+    assert not torch.equal(base, full)
+    assert torch.equal(torch.cat(_expert_lora_moe(x, weights, adapters, slots=16), dim=-1), full)
+
+
+def test_expert_lora_has_gradients_that_match_the_merged_experts():
+    weights = _moe_weights()
+    adapters = tuple(t.requires_grad_() for t in _expert_adapters())
+    x = _randn(600, C, seed=0).requires_grad_()
+    frozen = ops.FrozenExperts(ops.moe_block_layout(weights[1], weights[2]), lambda: (weights[1], weights[2]))
+    held = (weights[0], None, None, *weights[3:])
+    out = _expert_lora_moe(x, held, adapters, frozen_experts=frozen)[0]
+    assert torch.equal(out, _expert_lora_moe(x, weights, adapters)[0])
+    probe = _randn(*out.shape, seed=7).float()
+    grads = torch.autograd.grad((out.float() * probe).sum(), (x, *adapters))
+
+    a, b, a2, b2 = adapters
+    merged = list(weights)
+    merged[1] = (weights[1].float() + b.float() @ a.float()).bfloat16()
+    merged[2] = (weights[2].float() + b2.float() @ a2.float()).bfloat16()
+    ref = ops.moe_op(x, *merged, top_k=TOP_K)[0]
+    want = torch.autograd.grad((ref.float() * probe).sum(), (x, *adapters))
+    for i, (g, w) in enumerate(zip(grads, want)):
+        assert g.abs().sum() > 0, i
+        assert torch.nn.functional.cosine_similarity(g.float().flatten(), w.float().flatten(), dim=0) > 0.99, i
 
 
 def test_token_logprobs_rows_do_not_depend_on_batch_or_chunking():
