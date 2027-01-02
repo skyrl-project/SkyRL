@@ -128,6 +128,18 @@ One adapter per routed expert, expert rank 4, B200:
 On the full model, 21,888 of the 30,720 expert `lora_B` tensors that the engine loads are nonzero after step 1. The
 engine results are from the same two fork commits on v0.36.0rc0. The engines need expert parallel 1.
 
+With expert parallel (EP) in the trainer, the same adapters, and vLLM engines at EP 1, on B200 GPUs:
+
+| Check | Mismatches |
+|---|---|
+| Kernel tests: EP 2, 4 and 8 against one GPU, with and without adapters | 0 |
+| 3 training steps, 8 GPUs (context parallel 4, EP 4, 2 data parallel groups), sequences up to 67,412 tokens | 0 / 63,161 |
+| 3 training steps, 4 GPUs (context parallel 4, EP 1), sequences up to 67,066 tokens | 0 / 59,646 |
+| 3 steps of multi-turn terminal tasks (Tmax), 8 GPUs as above, 8 prompts with 32 samples, sequences up to 62,840 tokens | 0 / 5,463,348 |
+
+EP 4 lowers the peak GPU memory of the 67k run from 141 GB to 106 GB. One micro-batch of about 64k tokens took about 23 s
+with EP 4 and about 15 s with EP 1. These two runs had different nodes and a different number of GPUs.
+
 Training step, full model, GSM8K, 16 prompts with 4 samples, rank 32 for the other modules, median seconds of steps 2
 to 10:
 
