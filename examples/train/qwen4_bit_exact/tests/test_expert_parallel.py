@@ -63,16 +63,57 @@ def _send_rows_home_worker(rank, world, init_file):
     assert torch.equal(out_given, out)
 
 
+def _exchange_worker(rank, world, init_file):
+    from examples.train.qwen4_bit_exact.kernels import expert_parallel
+
+    group = _init(rank, world, init_file)
+    per_rank = EXPERTS // world
+    total, start = sum(COUNTS), sum(COUNTS[:rank])
+    g = torch.Generator().manual_seed(1)
+    # Two ranks serve no pair, or few.
+    for experts in (
+        torch.stack([torch.randperm(EXPERTS, generator=g)[:TOP_K] for _ in range(total)]),
+        torch.stack([torch.randperm(TOP_K, generator=g) for _ in range(total)]),
+    ):
+        ex = expert_parallel.exchange_tokens(experts[start : start + COUNTS[rank]], per_rank, group)
+        # Each rank gets the tokens that its experts serve, once, in order.
+        token = torch.arange(total, dtype=torch.float32)
+        needed = (experts // per_rank == rank).any(dim=1)
+        got = expert_parallel.send_tokens(token[start : start + COUNTS[rank], None], ex)
+        assert torch.equal(got[:, 0], token[needed])
+        # Its pairs are the (token, k) pairs of its experts, in order.
+        pair_slot = got[:, 0].long()[ex.slots // TOP_K] * TOP_K + ex.slots % TOP_K
+        mine = (experts // per_rank == rank).flatten().nonzero().squeeze(1)
+        assert torch.equal(pair_slot, mine)
+        assert torch.equal(ex.experts, experts.flatten()[mine] - rank * per_rank)
+        # Every row comes back to its (token, k) slot.
+        home = expert_parallel.return_pairs(pair_slot[:, None].float(), ex)
+        assert torch.equal(home[:, 0], torch.arange(start * TOP_K, (start + COUNTS[rank]) * TOP_K).float())
+    # The gradient sums the pairs of a token.
+    x = torch.randn(4, 2, generator=g, dtype=torch.float64).requires_grad_(True)
+    slots = torch.tensor([0, 2, 3, 7, 10])
+    rows = expert_parallel.PairRows.apply(x, slots, TOP_K)
+    assert torch.equal(rows, x[slots // TOP_K])
+    grad = torch.randn(5, 2, generator=g, dtype=torch.float64)
+    rows.backward(grad)
+    torch.testing.assert_close(
+        x.grad, torch.zeros(4, 2).double().index_add(0, slots // TOP_K, grad), rtol=1e-6, atol=1e-6
+    )
+
+
 def _gradient_only_worker(rank, world, init_file):
+    from examples.train.qwen4_bit_exact.kernels import expert_parallel
+
     group = _init(rank, world, init_file)
     t = _inputs()
     per_rank = EXPERTS // world
     start, count = sum(COUNTS[:rank]), COUNTS[rank]
     experts_slice = slice(rank * per_rank, (rank + 1) * per_rank)
     experts = torch.topk(t["x"] @ t["w_router"].T, k=TOP_K, dim=-1).indices
-    local_pairs = int((experts // per_rank == rank).sum())
+    own = experts[start : start + count]
+    exchange = expert_parallel.exchange_tokens(own, per_rank, group)
     grads = []
-    for routed_value, pairs in ((True, None), (False, None), (False, local_pairs)):
+    for routed_value, given in ((True, None), (False, None), (False, exchange)):
         leaves = [
             t["x"][start : start + count].clone().requires_grad_(True),
             t["w_router"].clone().requires_grad_(True),
@@ -83,11 +124,10 @@ def _gradient_only_worker(rank, world, init_file):
             *leaves,
             *t["shared"],
             top_k=TOP_K,
-            experts=experts,
+            experts=own,
             ep_group=group,
-            ep_counts=COUNTS,
+            exchange=given,
             routed_value=routed_value,
-            ep_local_pairs=pairs,
         )
         if not routed_value:
             assert torch.equal(routed, torch.zeros_like(routed))
@@ -119,9 +159,7 @@ def _reference_worker(rank, world, init_file):
     w_router = t["w_router"].clone().requires_grad_(True)
     w_gate_up = t["w_gate_up"][experts_slice].clone().requires_grad_(True)
     w_down = t["w_down"][experts_slice].clone().requires_grad_(True)
-    routed_ep, _, _ = ops.moe_reference(
-        x, w_router, w_gate_up, w_down, *t["shared"], top_k=TOP_K, ep_group=group, ep_counts=COUNTS
-    )
+    routed_ep, _, _ = ops.moe_reference(x, w_router, w_gate_up, w_down, *t["shared"], top_k=TOP_K, ep_group=group)
     routed_ep.backward(t["grad"][start : start + count])
 
     torch.testing.assert_close(routed_ep, routed[start : start + count].detach())
@@ -163,7 +201,6 @@ def _expert_lora_worker(rank, world, init_file):
         [f[experts_slice] for f in adapters],
         t["grad"][own],
         ep_group=group,
-        ep_counts=COUNTS,
     )
     torch.testing.assert_close(ep[0], full[0][own])
     torch.testing.assert_close(ep[1], full[1][own])
@@ -173,7 +210,7 @@ def _expert_lora_worker(rank, world, init_file):
 
 
 @pytest.mark.parametrize(
-    "worker", [_send_rows_home_worker, _reference_worker, _gradient_only_worker, _expert_lora_worker]
+    "worker", [_send_rows_home_worker, _exchange_worker, _reference_worker, _gradient_only_worker, _expert_lora_worker]
 )
 def test_expert_parallel(worker, tmp_path):
     import torch.multiprocessing as mp

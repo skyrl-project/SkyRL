@@ -9,7 +9,7 @@ Install Invariant-kernel without its pinned dependencies (``--no-deps``); it run
 triton and CUTLASS DSL. It needs an SM100 GPU (B200 / B300).
 """
 
-from typing import List, Optional
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -96,10 +96,3 @@ def routed_moe(
         ep_group=ep,
         use_symm_p2p=False,
     )
-
-
-def local_rows(experts: Tensor, counts: List[int], group: dist.ProcessGroup) -> Tensor:
-    """This rank's rows of ``experts``, which holds the rows of all ranks of ``group`` in rank order."""
-    rank = dist.get_rank(group)
-    start = sum(counts[:rank])
-    return experts[start : start + counts[rank]]

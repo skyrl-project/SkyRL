@@ -1347,10 +1347,9 @@ def moe_reference(
     lora: Optional[Mapping[str, LoRAFactors]] = None,
     experts: Optional[Tensor] = None,
     ep_group=None,
-    ep_counts: Optional[List[int]] = None,
+    exchange: Optional[expert_parallel.TokenExchange] = None,
     native_routed: bool = False,
     routed_value: bool = True,
-    ep_local_pairs: Optional[int] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """HF ``Qwen4ExpTextSparseMoeBlock``, unmerged: ``(routed, shared, shared_gate)``.
 
@@ -1363,18 +1362,14 @@ def moe_reference(
     ``experts``: ``[T, top_k]`` expert ids to route to instead of this function's own top-k (the selection is
     straight-through). A row with a negative id uses its own top-k.
 
-    ``ep_group``: with more than one rank, ``w_gate_up`` and ``w_down`` hold this rank's experts only, and
-    ``ep_counts`` holds the token count of every rank. ``experts`` then covers the tokens of all ranks.
+    ``ep_group``: with more than one rank, ``w_gate_up`` and ``w_down`` hold this rank's experts only.
+    ``exchange``: ``exchange_tokens`` of ``experts``, if the caller has it. ``experts`` then has no negative id.
 
     ``native_routed``: compute the routed experts with Invariant-kernel's MoE (``native_backward.routed_moe``). It
     has no LoRA path, so adapters on the routed experts turn it off.
 
     ``routed_value``: False when the caller differentiates the output and does not read its value. Under expert
-    parallel, ``routed`` is then zeros with the correct gradient, and the forward reduce-scatter sends nothing.
-
-    ``ep_local_pairs``: under expert parallel, the number of (token, k) pairs of ``experts`` that this rank's
-    experts serve. With it, the reference selects those pairs without a device sync. Requires ``experts``
-    without negative ids.
+    parallel, ``routed`` is then zeros with the correct gradient, and the forward does not send the outputs home.
     """
     lora = lora or {}
     t, hidden = x.shape
@@ -1388,8 +1383,6 @@ def moe_reference(
     has_expert_lora = any(f is not None for f in expert_lora.values())
     if native_routed and not has_expert_lora:
         is_ep = expert_parallel.group_size(ep_group) > 1
-        if experts is not None and is_ep:
-            experts = native.local_rows(experts, ep_counts, ep_group)
         logits = F.linear(x, w_router).float()
         _, own_experts = torch.topk(logits, k=top_k, dim=-1)
         if experts is None:
@@ -1409,9 +1402,8 @@ def moe_reference(
             top_k,
             experts,
             ep_group,
-            ep_counts,
+            exchange=exchange,
             value_needed=routed_value,
-            local_pairs=ep_local_pairs,
             **expert_lora,
         )
         return routed, shared, shared_gate
@@ -1446,55 +1438,50 @@ def _routed_reference_ep(
     top_k: int,
     experts: Optional[Tensor],
     group,
-    counts: List[int],
     *,
+    exchange: Optional[expert_parallel.TokenExchange] = None,
     value_needed: bool = True,
-    local_pairs: Optional[int] = None,
     lora_gate_up: Optional[LoRAFactors] = None,
     lora_down: Optional[LoRAFactors] = None,
 ) -> Tensor:
     """The routed output of this rank's tokens when every rank holds ``E / ep`` experts.
 
-    Every rank gathers all tokens, runs its own experts on the pairs that they serve, and adds the weighted rows
-    per token. ``ReduceScatterV`` sums the partial outputs of all ranks on each token's home rank.
+    This rank routes its own tokens and sends each one, with its routing weights, to the ranks that serve it. Each
+    rank adds the weighted rows of its experts per received token, and the home rank sums these partial outputs.
 
-    ``value_needed=False`` returns zeros with the same gradient: ``GradientOnlyReduceScatterV`` skips the forward
-    reduce-scatter and gathers the gradient in the dtype of ``x``. ``local_pairs``: see ``moe_reference``.
-    ``lora_gate_up`` and ``lora_down``: the adapters of this rank's experts (see ``_expert_mlp``).
+    ``value_needed=False`` returns zeros with the same gradient (see ``expert_parallel.ReturnSums``). ``exchange``: see
+    ``moe_reference``. ``lora_gate_up`` and ``lora_down``: the adapters of this rank's experts (see ``_expert_mlp``).
     """
-    x_all = expert_parallel.AllGatherV.apply(x, counts, group)
-    t, hidden = x_all.shape
-    logits = F.linear(x_all, w_router).float()
-    _, own_experts = torch.topk(logits, k=top_k, dim=-1)
-    if experts is None:
-        experts = own_experts
-    else:
-        experts = experts.long()
-        experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
-    weights = torch.softmax(logits.gather(-1, experts), dim=-1)
+    logits = F.linear(x, w_router).float()
+    if exchange is None:
+        _, own_experts = torch.topk(logits, k=top_k, dim=-1)
+        if experts is None:
+            experts = own_experts
+        else:
+            experts = experts.long()
+            experts = torch.where((experts >= 0).all(dim=-1, keepdim=True), experts, own_experts)
+        exchange = expert_parallel.exchange_tokens(experts, w_down.shape[0], group)
+    weights = torch.softmax(logits.gather(-1, experts.long()), dim=-1)
+    tokens = expert_parallel.SendTokens.apply(x, exchange)
+    token_weights = expert_parallel.SendTokens.apply(weights, exchange)
 
-    local_experts = w_down.shape[0]
-    offset = dist.get_rank(group) * local_experts
-    flat = experts.flatten()
-    is_local = (flat >= offset) & (flat < offset + local_experts)
-    if local_pairs is None:
-        local = is_local.nonzero().squeeze(1)
-    else:
-        # A stable sort lists the local pairs first, in pair order, as ``nonzero`` does.
-        local = torch.argsort((~is_local).to(torch.int8), stable=True)[:local_pairs]
-    # The local pairs grouped by expert. Each pair index occurs once, so no backward adds at one index twice.
-    order = local.index_select(0, torch.argsort(flat.index_select(0, local), stable=True))
-    counts_e = torch.bincount(flat.index_select(0, order) - offset, minlength=local_experts)
-    rows = x_all[:, None, :].expand(t, top_k, hidden).reshape(t * top_k, hidden).index_select(0, order)
+    # The pairs of this rank grouped by expert. Each pair occurs once, so no backward adds at one index twice.
+    order = torch.argsort(exchange.experts, stable=True)
+    slots = exchange.slots.index_select(0, order)
+    counts_e = torch.bincount(exchange.experts, minlength=w_down.shape[0])
+    rows = expert_parallel.PairRows.apply(tokens, slots, top_k)
     grouped = x.is_cuda and hasattr(torch, "_grouped_mm")
-    out = _expert_mlp(
-        rows, counts_e, w_gate_up, w_down, grouped=grouped, lora_gate_up=lora_gate_up, lora_down=lora_down
-    )
-    weighted = out.float() * weights.flatten().index_select(0, order)[:, None]
-    partial = x_all.new_zeros((t, hidden), dtype=torch.float32).index_add(0, order // top_k, weighted)
-    if not value_needed:
-        return expert_parallel.GradientOnlyReduceScatterV.apply(partial, counts, group, x.dtype)
-    return expert_parallel.ReduceScatterV.apply(partial, counts, group).to(x.dtype)
+    partial = tokens.new_zeros(tokens.shape, dtype=torch.float32)
+    if exchange.slots.shape[0]:
+        out = _expert_mlp(
+            rows, counts_e, w_gate_up, w_down, grouped=grouped, lora_gate_up=lora_gate_up, lora_down=lora_down
+        )
+        weighted = out.float() * token_weights.flatten().index_select(0, slots)[:, None]
+        partial = partial.index_add(0, slots // top_k, weighted)
+    else:
+        # A rank without a pair still takes part in the exchanges of the backward.
+        partial = partial + tokens.float() * 0 + token_weights.sum() * 0
+    return expert_parallel.ReturnSums.apply(partial, exchange, x.dtype, value_needed)
 
 
 def _engine_block_output(routed: Tensor, shared: Tensor, shared_gate: Tensor, merge: bool):
@@ -1664,32 +1651,26 @@ def moe_op(
             raise ValueError("max_expert_lora_rank needs a lora_kernel (VLLMLoRAKernel)")
         if engine_ep_size > 1:
             raise NotImplementedError("LoRA slots on the routed experts do not support engines with expert parallel")
-    # The experts the kernel routed each token to. The reference routes to the same ones: its own top-k can
-    # differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own way.
+    # The experts the kernel routed each of this rank's tokens to. The reference routes to the same ones: its own
+    # top-k can differ at the cutoff, because it computes the router logits with another GEMM and breaks ties its own
+    # way.
     selected_experts = []
-    # The number of (token, k) pairs that this rank's experts serve, from the forward's split sizes.
-    local_pairs = []
+    # The forward's token exchange under expert parallel, if it has one. The reference uses it again.
+    exchanges = []
 
-    def send_expert_rows(slots, selected, weights, base, delta=None):
+    def send_expert_rows(slots, selected, base):
         """Sends this rank's rows of the pairs that its experts serve, in (token, k) order, to the tokens' home ranks.
 
-        ``slots[t, k]`` is the row of a pair in ``base``; ``delta`` is ``[T, top_k, C]``. Returns the rows (base, and
-        delta if given) and the routing weights of this rank's tokens. The home rank sums the rows in the engine's order.
+        ``selected`` holds the expert ids of the tokens of all ranks, and ``slots[t, k]`` is the row of a pair in
+        ``base``. Returns the rows of this rank's tokens.
         """
         splits = expert_parallel.split_sizes(selected, ep_counts, local_experts, ep_group)
-        local_pairs[:] = [sum(splits[0])]
         # A stable sort puts this rank's pairs first, in (token, k) order; the split sizes give their number,
         # so no boolean mask (and its device sync) selects them.
         mine = (selected.long() // local_experts == ep_rank).flatten()
         pairs = torch.argsort((~mine).to(torch.int8), stable=True)[: sum(splits[0])]
         rows = base.index_select(0, slots.flatten().index_select(0, pairs).long())
-        hidden = rows.shape[-1]
-        if delta is not None:
-            rows = torch.cat([rows, delta.flatten(0, 1).index_select(0, pairs)], dim=-1)
-        home = expert_parallel.send_rows_home(rows, selected, ep_counts, local_experts, ep_group, splits=splits)
-        start = sum(ep_counts[:ep_rank])
-        parts = tuple(part.contiguous() for part in home.split(hidden, dim=-1))
-        return parts, weights[start : start + ep_counts[ep_rank]]
+        return expert_parallel.send_rows_home(rows, selected, ep_counts, local_experts, ep_group, splits=splits)
 
     def kernel(inp, wr, *rest):
         wsg, wsu, wsd, wseg, *factors = rest[len(expert_inputs) :]
@@ -1721,18 +1702,27 @@ def moe_op(
                 routed, selected = lora_kernel.routed_experts(inp, _vllm_linear(inp, wr), block_layout, top_k, *stacked)
                 selected_experts[:] = [selected]
                 return _engine_block_output(routed, shared, shared_gate, merge_shared)
-            tokens = expert_parallel.all_gather_v(inp, ep_counts, ep_group)
-            rows, selected = lora_kernel.routed_experts(
-                tokens, _vllm_linear(tokens, wr), block_layout, top_k, *stacked, ep=(ep_rank, ep_size)
-            )
+            weights, selected = lora_kernel.route(inp, _vllm_linear(inp, wr), top_k)
             selected_experts[:] = [selected]
-            parts, weights = send_expert_rows(rows.slots, selected, rows.weights, rows.base, rows.delta)
-            base, delta = parts if rows.delta is not None else (*parts, None)
+            exchange = expert_parallel.exchange_tokens(selected, local_experts, ep_group)
+            exchanges[:] = [exchange]
+            tokens, token_weights = (expert_parallel.send_tokens(t, exchange) for t in (inp, weights))
+            rows = lora_kernel.expert_rows(
+                tokens.index_select(0, exchange.slots // top_k),
+                exchange.experts,
+                token_weights.flatten().index_select(0, exchange.slots),
+                block_layout,
+                *stacked,
+            )
+            parts = [part for part in rows if part is not None]
+            home = expert_parallel.return_pairs(torch.cat(parts, dim=-1), exchange)
+            base, delta = (*(part.contiguous() for part in home.split(inp.shape[-1], dim=-1)), None)[:2]
             routed = lora_kernel.finalize_expert_rows(base, delta, weights)
             return _engine_block_output(routed, shared, shared_gate, merge_shared)
         tokens = expert_parallel.all_gather_v(inp, ep_counts, ep_group) if ep_size > 1 else inp
         selected = torch.full((tokens.shape[0], top_k), -1, dtype=torch.int16, device=inp.device)
-        selected_experts[:] = [selected]
+        start, count = (sum(ep_counts[:ep_rank]), ep_counts[ep_rank]) if ep_size > 1 else (0, tokens.shape[0])
+        selected_experts[:] = [selected[start : start + count]]
 
         # The engine converts the expert weights to FlashInfer's block layout in place at load. The trainer's
         # weights can change, so it builds a converted copy on every call, unless the caller holds one.
@@ -1772,14 +1762,11 @@ def moe_op(
                 engine_ep_size,
             )
             return _engine_block_output(routed, shared, shared_gate, merge_shared)
-        (home_rows,), weights = send_expert_rows(
-            unfinalized.expanded_idx_to_permuted_idx, selected, unfinalized.expert_weights, unfinalized.gemm2_permuted
-        )
-        start, count = sum(ep_counts[:ep_rank]), ep_counts[ep_rank]
+        home_rows = send_expert_rows(unfinalized.expanded_idx_to_permuted_idx, selected, unfinalized.gemm2_permuted)
         slots = torch.arange(count * top_k, dtype=torch.int32, device=inp.device).view(count, top_k)
         routed = _engine_finalize(
             home_rows,
-            weights,
+            unfinalized.expert_weights[start : start + count],
             slots,
             selected[start : start + count],
             num_experts,
@@ -1802,9 +1789,8 @@ def moe_op(
             top_k=top_k,
             lora=plan.unpack(factors),
             experts=selected_experts[0] if selected_experts else None,
-            ep_local_pairs=local_pairs[0] if local_pairs else None,
             ep_group=ep_group,
-            ep_counts=ep_counts,
+            exchange=exchanges[0] if exchanges else None,
             native_routed=native_backward,
             routed_value=False,
         )
