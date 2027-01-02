@@ -26,7 +26,7 @@ separate change, after which :class:`GroupedWeightSource` collapses into it.
 """
 
 from abc import abstractmethod
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 
 import torch
 from vllm.distributed.weight_transfer.base import (
@@ -145,6 +145,12 @@ class GroupedWeightSource(WeightSource):
       `layerwise_groups`). Defaults to batching `iter_full()`; override to
       materialize a whole group in one step.
     """
+
+    # Set by the trainer for each sync: whether an unfreed group is still served
+    # from the storage at this data pointer. A source that reuses a buffer across
+    # groups must check it before each write, because groups can be freed out of
+    # order. None outside a sync.
+    storage_in_use: "Callable[[int], bool] | None" = None
 
     def held_names(self) -> "Collection[str] | None":
         """The parameters this rank holds, or None for all of them.

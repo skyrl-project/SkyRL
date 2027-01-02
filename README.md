@@ -74,6 +74,7 @@ For a list of supported models, see our [Supported Models](https://docs.skyrl.ai
 - [CodeScout](https://arxiv.org/abs/2603.17829): Open-source SoTA code localization on SWE-Bench via RL ![GitHub Repo stars](https://img.shields.io/github/stars/OpenHands/codescout)
 - [Reinforcing Recursive Language Models](https://www.alphaxiv.org/blog/reinforcement-learning-for-rlms): RL fine-tuning small models to behave as recursive language models
 - [ECHO](https://arxiv.org/abs/2605.24517): Terminal Agents Learn World Models for Free
+- [AgentCore RL Toolkit](https://github.com/awslabs/agentcore-rl-toolkit) uses SkyRL for training while running agent rollouts in isolated Amazon Bedrock AgentCore sessions. Example recipes include training an agent for [application API use](https://awslabs.github.io/agentcore-rl-toolkit/blog/agentic-rl-hybrid-distributed-compute/) with policy updates on GPUs and model inference on AWS Trainium, and training [SWE-Grep](https://awslabs.github.io/agentcore-rl-toolkit/blog/training-swe-grep-agent-tinker/) for code search. ![GitHub Repo stars](https://img.shields.io/github/stars/awslabs/agentcore-rl-toolkit)
 
 # Acknowledgement
 

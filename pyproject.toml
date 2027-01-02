@@ -126,7 +126,7 @@ skyrl-train = [
 
 fsdp = [
     "skyrl[skyrl-train]",
-    "vllm==0.35.0; sys_platform == 'linux'",
+    "vllm==0.36.0; sys_platform == 'linux'",
     "vllm-router; sys_platform == 'linux'",
     # The `nixl` shim provides that namespace and dispatches on `torch.version.cuda`,
     # so with a cu13 torch it loads `nixl_cu13`. `nixl-cu13` ships the `nixl_cu13`
@@ -156,7 +156,8 @@ fsdp = [
     "torchvision; sys_platform == 'linux'",
 ]
 
-megatron = [
+# Everything of the `megatron` extra except vLLM. Do not install it alone: use `megatron`, or `qwen4-bit-exact`.
+megatron-base = [
     "skyrl[skyrl-train]",
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
     # Declared directly (not just via transformer-engine[pytorch]) so the
@@ -185,7 +186,6 @@ megatron = [
     # (imported lazily as `flash_mla.flash_mla_sparse_fwd`). Not on PyPI: our own build of the
     # `nv_dev` branch (x86_64 and aarch64), see [tool.uv.sources].
     "flash-mla==1.0.0+cu.13.0.torch.2.14.b7643bd; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "vllm==0.35.0; sys_platform == 'linux'",
     "vllm-router; sys_platform == 'linux'",
     # The `nixl` shim provides that namespace and dispatches on `torch.version.cuda`,
     # so with a cu13 torch it loads `nixl_cu13`. `nixl-cu13` ships the `nixl_cu13`
@@ -213,6 +213,20 @@ megatron = [
     "flashinfer-cubin==0.7.6.post1; sys_platform == 'linux'",
     "nvidia-modelopt; sys_platform == 'linux'",
     "fast-hadamard-transform; sys_platform == 'linux'",
+]
+
+megatron = [
+    "skyrl[megatron-base]",
+    "vllm==0.36.0; sys_platform == 'linux'",
+]
+
+# Opt-in, for examples/train/qwen4_bit_exact only: `megatron` with the vLLM fork that holds the batch-invariant Qwen4
+# kernels (see [tool.uv.sources]). Use it instead of `megatron`. The fork is based on the vLLM release that `megatron`
+# pins. Both extras share the overrides in [tool.uv], so a vLLM bump must also move the fork.
+qwen4-bit-exact = [
+    "skyrl[megatron-base]",
+    # The base release of the fork. The fork's build reports this version.
+    "vllm==0.36.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 # Opt-in FlashAttention 4. NOT part of `megatron`, so the default install runs FA2.
@@ -315,12 +329,6 @@ version = {attr = "skyrl.__version__"}
 skyrl_r3_pp_relay = "skyrl.backends.skyrl_train.patches.vllm.patch_routed_experts_pp_relay:vllm_general_plugin"
 # Serves DeepSeek-V4.1 with vLLM's text-only (LoRA-capable) class; SKYRL_DEEPSEEK_V41_TEXT_ONLY=0 opts out.
 skyrl_deepseek_v41 = "skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v41:vllm_general_plugin"
-# Declares Kimi K2.5-family checkpoints LoRA-capable before vLLM 0.33's config-time LoRA support check.
-skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vllm_general_plugin"
-# Serves Beam with vLLM's BeamForCausalLM plus SupportsLoRA (vLLM 0.33's class has no LoRA support).
-skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
-# Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes; vLLM only registers the Qwen4Exp architecture names.
-skyrl_qwen4_moe = "skyrl.backends.skyrl_train.patches.vllm.patch_qwen4_moe:vllm_general_plugin"
 # Links FlashInfer's JIT headers to a stable copy, not the per-process venv (TEMPORARY; see the module docstring).
 skyrl_flashinfer_stable_headers = "skyrl.backends.skyrl_train.patches.flashinfer.stable_export_headers:vllm_general_plugin"
 
@@ -332,6 +340,12 @@ required-environments = [
     "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
+# Lock only these platforms. Without the limit, the `qwen4-bit-exact` extra (x86_64 Linux only) does not resolve.
+environments = [
+    "sys_platform == 'darwin'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
 
 # each backend should have separate dependencies that can potentially clash
 # megatron also clashes with the jax dependency from gpu and tpu extras
@@ -340,9 +354,11 @@ conflicts = [
         { extra = "jax" },
         { extra = "megatron" },
         { extra = "fsdp" },
+        { extra = "qwen4-bit-exact" },
     ],
     [
         { extra = "megatron" },
+        { extra = "qwen4-bit-exact" },
         { extra = "gpu" },
         { extra = "tpu" },
         { extra = "miniswe" },
@@ -356,7 +372,7 @@ no-build-isolation-package = [
 # unpinned dependencies.
 override-dependencies = [
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
-    # vLLM caps transformers <5.26.0. 5.26.0 is the first release with Qwen4 (qwen4_moe).
+    # 5.26.0 is the first release with Qwen4 (qwen4_moe).
     "transformers>=5.6.1,<=5.26.0; sys_platform == 'linux'",
     "megatron-core>=0.16.0; sys_platform == 'linux'",
     "ml_dtypes>=0.5.0; sys_platform == 'linux'",
@@ -420,6 +436,9 @@ flash-attn = [{requirement = "torch", match-runtime = true}]
 fast-hadamard-transform = ["torch==2.14.0", "ninja"]
 
 [tool.uv.extra-build-variables]
+# Only the vLLM fork of the `qwen4-bit-exact` extra is built from source. It changes Python files and CUDA sources that
+# compile at first use, so the build takes the compiled extensions of the stock wheel of its base commit (v0.36.0).
+vllm = { VLLM_USE_PRECOMPILED = "1", VLLM_PRECOMPILED_WHEEL_LOCATION = "https://wheels.vllm.ai/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm-0.36.0-cp311-abi3-manylinux_2_28_x86_64.whl", SETUPTOOLS_SCM_PRETEND_VERSION = "0.36.0" }
 flash-attn = { FLASH_ATTENTION_SKIP_CUDA_BUILD = "TRUE"}
 fast-hadamard-transform = { FAST_HADAMARD_TRANSFORM_FORCE_BUILD = "TRUE"}
 # SkyRL only uses NVRx's async checkpointing. Its CUPTI straggler-detection extension
@@ -465,6 +484,9 @@ url = "https://wheels.astral.sh/simple/cu130/"
 explicit = true
 
 [tool.uv.sources]
+# Only for the `qwen4-bit-exact` extra; `fsdp` and `megatron` take the PyPI release. Fork branch
+# qwen4-bit-exact-on-v0.36.0; examples/train/qwen4_bit_exact/RESULTS.md describes the kernels.
+vllm = { git = "https://github.com/xinyuangui2/vllm", rev = "1f6b4e0d73db4f678378a17a3e66a58efc3076c0", extra = "qwen4-bit-exact" }
 skyrl-gym = { path = "./skyrl-gym", editable = true }
 skycap = { path = "./skycap", editable = true }
 # Match torch's CUDA variant (cu130).

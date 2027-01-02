@@ -43,8 +43,6 @@ def wrap(monkeypatch):
 
     allocator = _Allocator()
     monkeypatch.setattr(device_allocator, "get_mem_allocator_instance", lambda: allocator, raising=False)
-    monkeypatch.setattr(module, "save_model_state_tensors", lambda runner: {})
-    monkeypatch.setattr(module, "restore_model_state_tensors", lambda runner, saved: None)
     monkeypatch.setattr(module, "normalize_fp8_kv_scales_after_wake", lambda runner: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 

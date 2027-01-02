@@ -126,8 +126,8 @@ def test_load_rejects_partition_mismatch_and_dtype(make_capturer):
 
 def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
     """The load runs inside ``wait_for_comm`` after the TP all-gather postprocess, not earlier."""
+    from vllm.distributed.pp_transport import AsyncIntermediateTensors
     from vllm.sequence import IntermediateTensors
-    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
     stage1 = make_capturer(1, 2)
     routes = _routes(4, 2)[:, : stage1.start_layer].contiguous()
@@ -157,44 +157,76 @@ def test_receive_defers_to_comm_postprocess_and_pops_key(relay, make_capturer):
         relay._install_receive(IntermediateTensors({"hidden_states": torch.zeros(4, 2)}), stage1, num_tokens=4)
 
 
-def test_receive_takes_the_routes_out_before_vllm_checks_the_received_keys(relay, make_capturer):
-    """vLLM's NCCL receive ends with ``check_intermediate_tensors`` against the declared keys."""
-    import functools
+def _nccl_transport(monkeypatch, declared):
+    """An ``NcclTransport`` without ``__init__``, and the tensors its group was asked to send."""
+    import vllm.distributed.parallel_state as ps
+    from vllm.distributed import pp_transport
 
-    from vllm.distributed.pp_transport import check_intermediate_tensors, row_specs
-    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+    monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    transport = object.__new__(pp_transport.NcclTransport)
+    transport.send_specs = pp_transport.intermediate_tensor_specs(declared, frozenset())
+    transport.send_all_gather = {}
+    sent = {}
 
-    stage1 = make_capturer(1, 2)
-    routes = _routes(4, 2)[:, : stage1.start_layer].contiguous()
-    events = []
-    tensors = {"hidden_states": torch.zeros(4, 2), "routed_experts": torch.full((2, 7), -1, dtype=torch.int32)}
-    declared = row_specs({"hidden_states": torch.zeros(4, 2)})
+    def isend_tensor_dict(tensors, *args, **kwargs):
+        sent.update(tensors)
+        return []
 
-    class Handle:
-        def wait(self):
-            events.append("wait")
-
-    def all_gather():
-        events.append("gather")
-        tensors["routed_experts"] = routes.clone()
-
-    check = functools.partial(check_intermediate_tensors, tensors, declared)
-    pending = AsyncIntermediateTensors(tensors, comm_handles=[Handle()], comm_postprocess=[all_gather, check])
-    relay._install_receive(pending, stage1, num_tokens=4)
-    assert list(pending.tensors) == ["hidden_states"]  # the check passed: the routes were gone by then
-    assert events == ["wait", "gather"]
-    torch.testing.assert_close(stage1.device_buffer[:4, : stage1.start_layer], routes, rtol=0, atol=0)
+    return transport, SimpleNamespace(isend_tensor_dict=isend_tensor_dict), sent
 
 
-def _fake_vllm_config(pp_size=2, dcp_size=1):
+def test_nccl_send_declares_only_the_routes(relay, monkeypatch):
+    """vLLM's NCCL send rejects tensors the next stage does not declare; the relay declares its own."""
+    from vllm.sequence import IntermediateTensors
+
+    declared = IntermediateTensors({"hidden_states": torch.zeros(4, 2)})
+    transport, group, sent = _nccl_transport(monkeypatch, declared)
+    specs = transport.send_specs
+    tensors = {"hidden_states": torch.zeros(3, 2), "routed_experts": torch.zeros(3, 5, TOP_K, dtype=torch.int32)}
+
+    with pytest.raises(RuntimeError, match="do not match"):
+        type(transport).send.__wrapped__(transport, dict(tensors), group)
+    transport.send(dict(tensors), group)
+    assert set(sent) == {"hidden_states", "routed_experts"}
+    assert transport.send_specs is specs  # restored
+
+    # Every other tensor is still checked.
+    with pytest.raises(RuntimeError, match="do not match"):
+        transport.send(tensors | {"unknown": torch.zeros(3, 1)}, group)
+    assert transport.send_specs is specs
+
+
+def test_only_the_last_stage_creates_the_output_storage(relay, monkeypatch):
+    import vllm.distributed.parallel_state as ps
+    from vllm.distributed.aux_output_connector import worker
+
+    calls = []
+
+    def get_tp_group():  # the first thing vLLM's method calls; rank 1 owns no storage either way
+        calls.append(1)
+        return SimpleNamespace(is_first_rank=False)
+
+    monkeypatch.setattr(worker, "get_tp_group", get_tp_group)
+    connector = object.__new__(worker.InlineAuxOutputWorkerConnector)
+    monkeypatch.setattr(ps, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+    connector.initialize_output_storage(None)
+    assert not calls  # vLLM's method did not run
+    monkeypatch.setattr(ps, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    connector.initialize_output_storage(None)
+    assert calls
+
+
+def _fake_vllm_config(pp_size=2, pcp_size=1, **aux):
     return SimpleNamespace(
-        aux_output_config=SimpleNamespace(enabled=True),
+        aux_output_config=SimpleNamespace(
+            **{"enabled": True, "compact_layers": False, "object_key_prefix": None} | aux
+        ),
         use_v2_model_runner=True,
         model_config=SimpleNamespace(runner_type="generate", is_moe=True),
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         speculative_config=None,
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=pp_size, decode_context_parallel_size=dcp_size, prefill_context_parallel_size=1
+            pipeline_parallel_size=pp_size, decode_context_parallel_size=1, prefill_context_parallel_size=pcp_size
         ),
         kv_transfer_config=None,
     )
@@ -211,7 +243,15 @@ def test_config_patch_lifts_only_the_pp_rejection(relay):
     patched(config)
     assert config.parallel_config.pipeline_parallel_size == 2  # restored
     with pytest.raises(ValueError, match="context parallelism"):
-        patched(_fake_vllm_config(pp_size=2, dcp_size=2))
+        patched(_fake_vllm_config(pp_size=2, pcp_size=2))
+
+
+@pytest.mark.parametrize("aux", [{"compact_layers": True}, {"object_key_prefix": "run-1"}])
+def test_config_patch_rejects_what_the_relay_cannot_deliver(relay, aux):
+    from vllm.config.vllm import VllmConfig
+
+    with pytest.raises(ValueError, match="compact_layers"):
+        VllmConfig._verify_aux_output_compatibility(_fake_vllm_config(pp_size=2, **aux))
 
 
 _PLUGIN_PROBE = """
@@ -220,7 +260,7 @@ from vllm.config.vllm import VllmConfig
 from vllm.plugins import load_general_plugins
 load_general_plugins()  # what the engine core does before re-validating the config
 cfg = types.SimpleNamespace(
-    aux_output_config=types.SimpleNamespace(enabled=True), use_v2_model_runner=True,
+    aux_output_config=types.SimpleNamespace(enabled=True, compact_layers=False, object_key_prefix=None), use_v2_model_runner=True,
     model_config=types.SimpleNamespace(runner_type="generate", is_moe=True),
     cache_config=types.SimpleNamespace(enable_prefix_caching=True), speculative_config=None,
     parallel_config=types.SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=1,

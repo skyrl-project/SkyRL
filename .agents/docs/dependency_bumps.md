@@ -49,6 +49,9 @@ compare them with the measured values in that README's
 [Reference values](../../skyrl/backends/skyrl_train/patches/megatron/README.md#reference-values) table,
 then add a column for the bump.
 
+A vLLM bump must also move the vLLM fork of the `qwen4-bit-exact` extra to the same release. Follow "Update the vLLM
+fork" in `examples/train/qwen4_bit_exact/README.md`.
+
 ## Transformer Engine
 
 TE sits under every Megatron kernel path, so run **all** Megatron GPU CI. Apply the PR labels

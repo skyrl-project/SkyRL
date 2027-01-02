@@ -1,5 +1,6 @@
 import dataclasses
 import functools
+import importlib
 import os
 import shutil
 import time
@@ -208,7 +209,16 @@ _UNSUPPORTED_RECOMPUTE_MODULES = {
 def drop_unsupported_recompute_modules(provider) -> None:
     """Drop the selective-recompute modules the provider's attention variant cannot take (selective "core_attn"
     is SkyRL's default), and turn recompute off if nothing is left. A no-op for variants with no entry in
-    ``_UNSUPPORTED_RECOMPUTE_MODULES`` and for any granularity but "selective"."""
+    ``_UNSUPPORTED_RECOMPUTE_MODULES`` and for any granularity but "selective", except that DeepSeek-V4.1's "full"
+    becomes "selective" first: its attention layers share state that a layer re-run in backward would read stale
+    (``patches/megatron/deepseek_v41/attention.py``)."""
+    if getattr(provider, "dsv4_version", None) == "v4.1" and provider.recompute_granularity == "full":
+        provider.recompute_granularity = "selective"
+        provider.recompute_modules = provider.recompute_modules or ["core_attn"]
+        # megatron-core takes these two with full recompute only.
+        provider.recompute_method = None
+        provider.recompute_num_layers = None
+        logger.info("DeepSeek-V4.1 attention does not support full recompute; using selective recompute instead")
     variant = getattr(provider, "experimental_attention_variant", None)
     unsupported = _UNSUPPORTED_RECOMPUTE_MODULES.get(variant, set())
     if provider.recompute_granularity != "selective" or not unsupported & set(provider.recompute_modules or []):
@@ -376,6 +386,9 @@ class MegatronWorker:
         masters and fake-quantizes them in the forward pass. Tokenizer + HF config
         (the logical model identity) still come from ``model_path``.
         """
+        for module in megatron_config.import_modules:
+            importlib.import_module(module)
+
         tokenizer = get_tokenizer(model_path, trust_remote_code=True)
         hf_config_original = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
@@ -544,23 +557,6 @@ class MegatronWorker:
         # Apply any additional transformer config kwargs (can override the above).
         for k, v in transformer_config_kwargs.items():
             setattr(provider, k, v)
-
-        # SkyRL's mHC (hyper-connection) layer was written when megatron-core rejected mHC models
-        # under full activation recompute, and it does not implement the mHC recompute managers
-        # that selective recompute with "mhc" in recompute_modules needs. So downgrade full
-        # recompute to selective recompute of the remaining modules. megatron-core allows full
-        # recompute with its own mHC layer since NVIDIA/Megatron-LM#7521; this block goes when
-        # GLM-5.3-Flash moves to that layer (see patches/megatron/README.md).
-        if getattr(provider, "enable_mhc_connections", False) and provider.recompute_granularity == "full":
-            provider.recompute_granularity = "selective"
-            provider.recompute_modules = [m for m in (provider.recompute_modules or ["core_attn"]) if m != "mhc"]
-            provider.recompute_method = None
-            provider.recompute_num_layers = None
-            logger.info(
-                "Hyper-connection model: activation recompute downgraded from full to selective "
-                f"(recompute_modules={provider.recompute_modules}); mHC is not compatible with "
-                "full recompute."
-            )
 
         drop_unsupported_recompute_modules(provider)
 

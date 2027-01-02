@@ -16,8 +16,7 @@ SkyRL uses Megatron-Bridge for HF-to-Megatron model conversion. Installed from g
   the opt-in `SKYRL_DSA_INDEXER_TP_SHARD`. Removal plan when bumping megatron: `patches/megatron/README.md`. Requires
   `language_model_only=True` (VL checkpoint) and packed sequences (`remove_microbatch_padding=True`).
 - Beam (`beam`): upstream Megatron-Bridge `BeamBridge` (`HybridModel`, attention + MLP hybrid layer per decoder
-  layer) and vLLM 0.33's `BeamForCausalLM`, served with LoRA through `patches/vllm/patch_beam_lora.py` (a
-  `vllm.general_plugins` entry point registering a `SupportsLoRA` subclass). SkyRL also carries the transformers
+  layer) and vLLM's `BeamForCausalLM`, which serves LoRA adapters (vLLM >= 0.36). SkyRL also carries the transformers
   config (`patches/transformers/configuration_beam.py`), the CP comm-type default, the fused LM-head softcap and the
   FP8 spec (`weight_sync/fp8/models/beam.py`); see `patches/megatron/README.md`. Tiny-model GPU rows: `beam-tiny_*` in
   `gpu_ci/megatron/test_megatron_{,lora_}models.py` (`megatron_tiny_models/create_beam_tiny.py`).
@@ -72,6 +71,14 @@ Megatron GPU tests need: `NVTE_FLASH_ATTN=0`
   `tests/backends/skyrl_train/gpu/gpu_ci/test_kv_cache_round_trip.py` (GPU, bit-exact against vLLM's cache writer
   and reader).
 - User docs for both: `docs/content/docs/examples/quantized_rollouts.mdx`.
+
+## Bit-exact Qwen4 trainer (`examples/train/qwen4_bit_exact/`)
+
+An example whose trainer logprobs equal the rollout's bit for bit. The root extra `qwen4-bit-exact` installs its vLLM
+fork; use it instead of `megatron`. The example subclasses the provider, layers and bridges in
+`patches/megatron/qwen4_exp/`, and it uses two core hooks: `megatron_config.import_modules` and
+`register_fused_lm_head_backend` (`skyrl/train/fused_lm_head.py`). When you change one of these, run the tests in that
+folder (see its README).
 
 ## LoRA adapter import (`lora.init_adapter_path`)
 

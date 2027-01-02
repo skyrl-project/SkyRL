@@ -295,8 +295,9 @@ class CompressedSparseAttention2(MegatronModule):
         self.pg_collection = pg_collection
         assert is_v41(config), "CompressedSparseAttention2 requires config.dsv4_version == 'v4.1'"
         # Cross-layer sharing goes through one per-forward state (forward_state), which full / block recompute
-        # (layers re-run in backward) and pipeline microbatch interleaving would read stale. megatron-core rejects
-        # both for mHC models today; upstream's explicit CSA2 state (NVIDIA/Megatron-LM#7678) is the general fix.
+        # (layers re-run in backward) and pipeline microbatch interleaving would read stale. SkyRL's worker turns
+        # full recompute into selective for V4.1 (megatron_worker.drop_unsupported_recompute_modules); upstream's
+        # explicit CSA2 state (NVIDIA/Megatron-LM#7678) is the general fix.
         assert config.recompute_granularity != "full", "DeepSeek-V4.1 attention does not support full recompute"
         assert (config.pipeline_model_parallel_size or 1) == 1, "DeepSeek-V4.1 attention requires trainer PP=1"
         self.layer_id = logical_layer_id(layer_number)

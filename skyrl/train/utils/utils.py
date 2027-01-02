@@ -792,6 +792,21 @@ def validate_cfg(cfg: SkyRLTrainConfig):
                 "`trainer.algorithm.off_policy_correction` doesn't support clip_cov or kl_cov policy loss types"
             )
 
+    check_interval = cfg.trainer.algorithm.check_logprobs_mismatch_interval
+    if check_interval < 1:
+        raise ValueError(f"trainer.algorithm.check_logprobs_mismatch_interval must be at least 1, got {check_interval}")
+    if check_interval > 1 and cfg.trainer.algorithm.check_logprobs_mismatch is not True:
+        raise ValueError(
+            "trainer.algorithm.check_logprobs_mismatch_interval > 1 requires "
+            "trainer.algorithm.check_logprobs_mismatch=true"
+        )
+    if cfg.trainer.algorithm.check_logprobs_mismatch is False or check_interval > 1:
+        if cfg.generator.sampling_params.logprobs is None:
+            raise ValueError(
+                "trainer.algorithm.check_logprobs_mismatch=false and check_logprobs_mismatch_interval > 1 require "
+                "rollout logprobs (generator.sampling_params.logprobs)"
+            )
+
     if cfg.trainer.policy.model.lora.rank > 0:
         # LoRA enabled: generator backend must be vllm, training backend must be fsdp or megatron
         assert cfg.generator.inference_engine.backend == "vllm", "LoRA enabled requires vLLM backend"
@@ -989,6 +1004,16 @@ def validate_inference_engine_cfg(cfg: SkyRLTrainConfig):
                 "lora.sync_mode='memory' requires generator.inference_engine.weight_sync_backend='nccl' "
                 f"(CUDA IPC when colocated), got {ie_cfg.weight_sync_backend!r}"
             )
+    syncs_adapters_only = lora_cfg.rank > 0 and (
+        cfg.trainer.strategy != "megatron" or not cfg.trainer.policy.megatron_config.lora_config.merge_lora
+    )
+    if ie_cfg.weight_sync_backend == "sharded_rdt" and syncs_adapters_only:
+        # The adapter goes through disk, so the backend would transfer nothing. vLLM >= 0.36 also refuses to
+        # start a LoRA engine with this backend.
+        raise ValueError(
+            "weight_sync_backend='sharded_rdt' transfers full weights and does not support adapter-only LoRA sync. "
+            "Use weight_sync_backend='nccl', or megatron_config.lora_config.merge_lora=true."
+        )
     if lora_cfg.max_lora_rank is not None and lora_cfg.max_lora_rank < lora_cfg.rank:
         raise ValueError(
             f"trainer.policy.model.lora.max_lora_rank={lora_cfg.max_lora_rank} must be >= lora.rank={lora_cfg.rank}"
@@ -1409,6 +1434,10 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
         "SKYRL_DSA_HEAD_FULL",
         "SKYRL_DSA_HEAD_FULL_FAST_PERMUTE",
         "SKYRL_DSA_HEAD_FULL_ZIGZAG",
+        # vLLM batch-invariant mode and the vLLM plugins to load (examples/train/qwen4_bit_exact). vLLM reads both
+        # at import, in the engines and in a trainer that runs vLLM kernels.
+        "VLLM_BATCH_INVARIANT",
+        "VLLM_PLUGINS",
         # vLLM all-reduce backend switches; multi-node TP engines need FlashInfer / symm-mem off.
         "VLLM_ALLREDUCE_USE_FLASHINFER",
         "VLLM_ALLREDUCE_USE_SYMM_MEM",

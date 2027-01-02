@@ -104,7 +104,7 @@ GLM5_3_FLASH_VLLM_LORA_TARGET_MODULES = [
     "in_proj_qkvbfg_a",
     "experts",
 ]
-# vLLM-side names for Beam's adapted modules (patches/vllm/patch_beam_lora.py): q/k/v/output gate pack
+# vLLM-side names for Beam's adapted modules: q/k/v/output gate pack
 # into qkv_gate_proj when the KV heads cover the TP size, else into qkv_proj + output_gate_proj, so both
 # are listed. The fp32 router (mlp.gate) is left out, as the trainer never adapts it.
 BEAM_VLLM_LORA_TARGET_MODULES = [
@@ -204,7 +204,7 @@ async def _sync_weights(policy, client, cfg, label: str):
             2, 1, 1, 1, None, 2, 2, "Qwen/Qwen3.5-0.8B", 5e-2, True, "disk", id="qwen3.5-0.8b-dense_tp2_merged"
         ),
         # Tiny random Beam, same mesh as its row in test_megatron_models.py. The adapter rows serve the
-        # adapter through patches/vllm/patch_beam_lora.py (vLLM 0.33's BeamForCausalLM has no LoRA):
+        # adapter with vLLM's BeamForCausalLM:
         # q/k/v/output gate packed into qkv_gate_proj (2 KV heads at TP2), the dense MLP's gate_up_proj,
         # and per-expert MoE adapters through FusedMoE LoRA, synced as files or in memory.
         pytest.param(2, 1, 1, 2, 1, 2, 4, BEAM_TINY, 1e-1, True, "disk", id="beam-tiny_tp2_ep2_merged"),

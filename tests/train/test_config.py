@@ -472,6 +472,18 @@ def test_serialized_fp8_weight_sync_rejects_adapter_only_megatron_lora():
         validate_inference_engine_cfg(cfg)
 
 
+@pytest.mark.parametrize("strategy, merge_lora", [("fsdp", True), ("megatron", False)])
+def test_sharded_rdt_rejects_adapter_only_lora(strategy, merge_lora):
+    cfg = _make_validated_test_config()
+    cfg.trainer.strategy = strategy
+    cfg.generator.inference_engine.weight_sync_backend = "sharded_rdt"
+    cfg.trainer.policy.model.lora.rank = 8
+    cfg.trainer.policy.megatron_config.lora_config.merge_lora = merge_lora
+
+    with pytest.raises(ValueError, match="does not support adapter-only LoRA sync"):
+        validate_inference_engine_cfg(cfg)
+
+
 def test_megatron_fp8_compute_defaults_to_fp32_scales_without_serialized_sync(monkeypatch):
     monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
     monkeypatch.setattr(train_utils, "has_visible_cuda_device", lambda: True)
@@ -1807,6 +1819,58 @@ def test_max_expert_lora_rank_is_not_a_user_engine_kwarg(kwargs_name):
     setattr(cfg.generator.inference_engine, kwargs_name, {"additional_config": {"max_expert_lora_rank": 8}})
     with pytest.raises(ValueError, match="use generator.inference_engine.scale_moe_lora_rank=true"):
         validate_inference_engine_cfg(cfg)
+
+
+def test_no_mismatch_check_requires_rollout_logprobs():
+    cfg = _make_validated_test_config()
+    cfg.trainer.algorithm.check_logprobs_mismatch = False
+    cfg.generator.sampling_params.logprobs = None
+    with pytest.raises(ValueError, match="rollout logprobs"):
+        validate_cfg(cfg)
+
+    cfg = _make_validated_test_config()
+    cfg.trainer.algorithm.check_logprobs_mismatch = False
+    cfg.generator.sampling_params.logprobs = 1
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.max_staleness_steps = 1
+    validate_cfg(cfg)  # allowed with stale rollouts
+
+
+@pytest.mark.parametrize(
+    "check, interval, logprobs, match",
+    [
+        (True, 0, 1, "at least 1"),
+        (None, 5, 1, "check_logprobs_mismatch=true"),
+        (False, 5, 1, "check_logprobs_mismatch=true"),
+        (True, 5, None, "rollout logprobs"),
+        (True, 5, 1, None),
+    ],
+)
+def test_mismatch_check_interval_validation(check, interval, logprobs, match):
+    cfg = _make_validated_test_config()
+    cfg.trainer.algorithm.check_logprobs_mismatch = check
+    cfg.trainer.algorithm.check_logprobs_mismatch_interval = interval
+    cfg.generator.sampling_params.logprobs = logprobs
+    if match is None:
+        validate_cfg(cfg)
+    else:
+        with pytest.raises(ValueError, match=match):
+            validate_cfg(cfg)
+
+
+def test_registered_fused_lm_head_backend_is_accepted():
+    from skyrl.train import fused_lm_head
+
+    with pytest.raises(ValueError, match="fused_lm_head_logprob_backend must be one of"):
+        SkyRLTrainConfig.from_cli_overrides(["trainer.fused_lm_head_logprob_backend=my_backend"])
+    fused_lm_head.register_fused_lm_head_backend("my_backend", lambda **kwargs: None)
+    try:
+        cfg = SkyRLTrainConfig.from_cli_overrides(["trainer.fused_lm_head_logprob_backend=my_backend"])
+        assert cfg.trainer.fused_lm_head_logprob_backend == "my_backend"
+    finally:
+        del fused_lm_head.CUSTOM_FUSED_LM_HEAD_BACKENDS["my_backend"]
+    with pytest.raises(ValueError, match="built-in"):
+        fused_lm_head.register_fused_lm_head_backend("torch", lambda **kwargs: None)
 
 
 def _memory_lora_megatron_cfg():

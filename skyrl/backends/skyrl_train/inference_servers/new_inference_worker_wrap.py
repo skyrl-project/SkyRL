@@ -46,9 +46,6 @@ from skyrl.backends.skyrl_train.inference_servers.vllm_compat import (
     patch_vllm_dummy_weight_boot_detection,
     patch_vllm_fp8_kv_scale_boot_normalization,
     patch_vllm_fp8_kv_scale_completion,
-    patch_vllm_sleep_model_state,
-    restore_model_state_tensors,
-    save_model_state_tensors,
 )
 from skyrl.backends.skyrl_train.weight_sync.fp8 import (
     SKYRL_BATCHED_MOE_FP8_PREFIX,
@@ -100,7 +97,6 @@ except ModuleNotFoundError:
 patch_vllm_dummy_weight_boot_detection()
 patch_vllm_fp8_kv_scale_boot_normalization()
 patch_vllm_fp8_kv_scale_completion()
-patch_vllm_sleep_model_state()
 
 try:
     from skyrl.backends.skyrl_train.weight_sync.register import (
@@ -144,14 +140,6 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_moe_expert_lora_rank import (
 )
 
 apply_moe_expert_lora_rank_patch()
-
-# Runs in every vLLM worker process before the model is loaded, so the
-# LoRA-capability declaration is in place for the supports_lora() gate.
-from skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora import (  # noqa: E402
-    apply_kimi_k25_lora_patch,
-)
-
-apply_kimi_k25_lora_patch()
 
 # Full-weight syncs go through vLLM's layerwise reload, which buffers each incoming tensor at
 # its unsharded size until the whole layer has arrived (~19 GiB per GLM-5.3 MoE layer on every
@@ -408,7 +396,6 @@ class NewInferenceWorkerWrap:
         self._skyrl_saved_draft_buffers = (
             {name: buf.cpu().clone() for name, buf in draft.named_buffers()} if draft is not None else {}
         )
-        self._skyrl_saved_model_state = save_model_state_tensors(self.model_runner)
         # Parameters the weight sync never resends (vLLM's sleep_preserve_parameter_names, e.g. the
         # frozen PLE table of Qwen3.8 / Qwen4): the discard below would bring them back zeroed.
         # GPUWorker.sleep keeps them through its discardable set; this path saves them like buffers.
@@ -449,8 +436,6 @@ class NewInferenceWorkerWrap:
             draft = self._skyrl_draft_model()
             if draft is not None:
                 self._skyrl_restore_buffers(draft, "_skyrl_saved_draft_buffers")
-            restore_model_state_tensors(self.model_runner, getattr(self, "_skyrl_saved_model_state", {}))
-            self._skyrl_saved_model_state = {}
             saved_params = getattr(self, "_skyrl_saved_preserved_params", None)
             if saved_params:
                 for name, param in self._skyrl_preserved_parameters().items():

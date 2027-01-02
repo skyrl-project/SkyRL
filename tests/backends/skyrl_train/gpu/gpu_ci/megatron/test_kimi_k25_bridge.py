@@ -55,20 +55,14 @@ class _NullInferenceClient:
 
 
 @pytest.mark.megatron
-def test_kimi_k25_vllm_lora_patch():
-    """The patched wrapper must satisfy vLLM's *instance-level* SupportsLoRA
+def test_kimi_k25_vllm_supports_lora():
+    """vLLM's wrapper must satisfy vLLM's *instance-level* SupportsLoRA
     protocol check (which requires every protocol member, not just the three
     documented attributes)."""
     pytest.importorskip("vllm")
     from typing_extensions import get_protocol_members
     from vllm.model_executor.models.interfaces import SupportsLoRA, supports_lora
     from vllm.model_executor.models.kimi_k25 import KimiK25ForConditionalGeneration
-
-    from skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora import (
-        apply_kimi_k25_lora_patch,
-    )
-
-    apply_kimi_k25_lora_patch()
 
     missing = [m for m in get_protocol_members(SupportsLoRA) if not hasattr(KimiK25ForConditionalGeneration, m)]
     assert not missing, f"missing SupportsLoRA protocol members: {missing}"

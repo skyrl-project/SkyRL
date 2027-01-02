@@ -18,14 +18,11 @@ by adjusting the parallelism and memory settings in the scripts.
 
 ## Environment
 
-Beam needs vLLM >= 0.33.0 (`vllm.models.beam`) and the pinned Megatron-Bridge (`megatron.bridge.models.beam`), both in
-SkyRL's `megatron` extra. SkyRL adds two pieces on top:
+Beam needs vLLM >= 0.36.0 (`vllm.models.beam` with LoRA support) and the pinned Megatron-Bridge (`megatron.bridge.models.beam`), both in
+SkyRL's `megatron` extra. SkyRL adds one piece on top:
 
 - transformers ships `BeamConfig` from 5.22, past SkyRL's pin, so SkyRL registers its own copy
   (`skyrl/backends/skyrl_train/patches/transformers/configuration_beam.py`).
-- vLLM 0.33's `BeamForCausalLM` does not support LoRA. SkyRL registers a LoRA-capable subclass under the same
-  architecture (`skyrl/backends/skyrl_train/patches/vllm/patch_beam_lora.py`, a `vllm.general_plugins` entry point),
-  which the LoRA recipes need to serve the adapter unmerged.
 
 The scripts launch through `uv run --isolated --extra megatron --extra fa4`. Start a Ray cluster across the nodes first
 and run the script on the head node; SkyRL places the trainer and the engines. The scripts use Flash Attention 4 and
