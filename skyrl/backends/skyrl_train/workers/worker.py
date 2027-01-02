@@ -681,16 +681,32 @@ class Worker(DistributedTorchRayActor):
             not self.cfg.fully_async.enabled or self.cfg.fully_async.clear_kv_cache_on_weight_sync
         )
 
-    def _reset_prefix_cache_task(self, inference_engine_client, inference_engine_cfg):
-        """Fire the prefix-cache reset from rank 0, or return None.
+    def _should_reset_encoder_cache(self) -> bool:
+        """Whether this sync should clear the engines' encoder (image embedding) cache.
 
-        Returned rather than awaited so the caller can overlap it with the send.
+        Same policy as the prefix cache, but independent of ``enable_prefix_caching``.
         """
-        if not self._should_reset_prefix_cache(inference_engine_cfg):
+        return not self.cfg.fully_async.enabled or self.cfg.fully_async.clear_kv_cache_on_weight_sync
+
+    def _reset_engine_caches_task(self, inference_engine_client, inference_engine_cfg):
+        """Return rank 0's coroutine that clears what the old weights computed, or None.
+
+        The caller awaits it after the send.
+        """
+        reset_prefix = self._should_reset_prefix_cache(inference_engine_cfg)
+        reset_encoder = self._should_reset_encoder_cache()
+        if not (reset_prefix or reset_encoder) or torch.distributed.get_rank() != 0:
             return None
-        if torch.distributed.get_rank() != 0:
-            return None
-        return inference_engine_client.reset_prefix_cache(reset_running_requests=True)
+
+        async def _reset() -> None:
+            # Prefix cache first: it preempts the running requests, which then
+            # release the encoder outputs they hold.
+            if reset_prefix:
+                await inference_engine_client.reset_prefix_cache(reset_running_requests=True)
+            if reset_encoder:
+                await inference_engine_client.reset_encoder_cache()
+
+        return _reset()
 
     async def _sync_weights_to_inference_engines(
         self,
@@ -703,7 +719,7 @@ class Worker(DistributedTorchRayActor):
         Three things the engine cannot do for itself, each decided by a
         capability declared on it (see ``weight_senders.SkyrlTrainerCapabilities``):
 
-        * the prefix-cache reset, unless the engine handles it internally
+        * the prefix-cache and encoder-cache reset, unless the engine handles it internally
           (checkpoint-delta does, inside its own pause bracket);
         * the ``expandable_segments`` toggle, a trainer-process allocator setting;
         * ``empty_cache`` afterwards.
@@ -717,7 +733,7 @@ class Worker(DistributedTorchRayActor):
 
         cache_reset_task = None
         if not engine.skyrl_handles_prefix_cache_reset:
-            cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            cache_reset_task = self._reset_engine_caches_task(inference_engine_client, inference_engine_cfg)
 
         device_module().empty_cache()
 

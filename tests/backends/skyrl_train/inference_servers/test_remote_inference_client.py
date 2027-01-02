@@ -371,6 +371,10 @@ def create_mock_vllm_server(server_id: int) -> FastAPI:
     async def reset_prefix_cache(reset_running_requests: bool = Query(False)):
         return {"success": True, "reset_running_requests": reset_running_requests}
 
+    @app.post("/reset_encoder_cache")
+    async def reset_encoder_cache():
+        return Response(status_code=200)  # vLLM's route has no body
+
     @app.post("/init_weight_transfer_engine")
     async def init_weight_transfer_engine(request: Request):
         return {"status": "ok", "server_id": server_id, "body": await request.json()}
@@ -1103,6 +1107,11 @@ class TestControlPlane:
         assert set(result) == set(client.server_urls)
         for response in result.values():
             assert response["body"] == {"success": True, "reset_running_requests": reset_running_requests}
+
+    @pytest.mark.asyncio
+    async def test_reset_encoder_cache(self, client):
+        result = await client.reset_encoder_cache()
+        assert {url: response["status"] for url, response in result.items()} == {url: 200 for url in client.server_urls}
 
 
 class TestWeightSync:

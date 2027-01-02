@@ -188,6 +188,9 @@ class OpenRouterInferenceClient(RemoteInferenceClient):
     async def reset_prefix_cache(self, *args: Any, **kwargs: Any) -> None:
         pass
 
+    async def reset_encoder_cache(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
     async def teardown(self) -> None:
         # Defer to RemoteInferenceClient so the shared aiohttp session is closed.
         await super().teardown()
