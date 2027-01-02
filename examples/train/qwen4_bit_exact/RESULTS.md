@@ -134,20 +134,24 @@ With expert parallel (EP) in the trainer, the same adapters, and vLLM engines at
 |---|---|
 | Kernel tests: EP 2, 4 and 8 against one GPU, with and without adapters | 0 |
 | 3 training steps, 8 GPUs (context parallel 4, EP 4, 2 data parallel groups), sequences up to 67,412 tokens | 0 / 63,161 |
+| 3 training steps of the same size, EP 8, sequences up to 67,102 tokens | 0 / 60,651 |
 | 3 training steps, 4 GPUs (context parallel 4, EP 1), sequences up to 67,066 tokens | 0 / 59,646 |
 | 3 steps of multi-turn terminal tasks (Tmax), 8 GPUs as above, 8 prompts with 32 samples, sequences up to 62,840 tokens | 0 / 5,463,348 |
 
-EP 4 uses less GPU memory than EP 1, but it is slower. Both runs below used the same node with 4 GPUs, context parallel 4,
-and the same prompts, with one run per setting. Both runs had 0 mismatches. Times are from steps 2 and 3:
+The EP 8 run above took 14.2 s and 14.1 s per micro-batch of about 64k tokens in steps 2 and 3, and 164 s and 135 s per
+training step. Its peak GPU memory was 113 GB.
 
-| | EP 1 | EP 4 |
-|---|---|---|
-| Peak GPU memory | 141 GB | 101 GB |
-| Seconds per micro-batch of about 64k tokens | 15.4, 15.0 | 21.9, 21.0 |
-| Forward and backward | 278 s, 210 s | 394 s, 294 s |
-| Training step | 344 s, 269 s | 497 s, 376 s |
+One MoE layer with expert LoRA, 16,384 tokens per GPU, all GPUs on one node. The outputs have the same bits at every EP
+size:
 
-Use EP 1 if the model fits in the GPU memory.
+| | EP 1 | EP 4 | EP 8 |
+|---|---|---|---|
+| Forward | 4.5 ms | 12.3 ms | 12.7 ms |
+| Backward | 18.0 ms | 35.1 ms | 36.3 ms |
+| Peak memory | 5.5 GiB | 6.2 GiB | 6.6 GiB |
+
+vLLM's batch-invariant mode limits NCCL to one channel. The trainer removes this limit, because its forward uses NCCL only
+to move data. With the limit, a micro-batch of the EP 8 run took 24.5 s and 23.5 s.
 
 Training step, full model, GSM8K, 16 prompts with 4 samples, rank 32 for the other modules, median seconds of steps 2
 to 10:
