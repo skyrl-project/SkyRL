@@ -468,8 +468,13 @@ class Qwen3_5GatedDeltaNet(nnx.Module):
         # [kernel, 1, channels] -> [channels, 1, kernel]
         return self.conv1d_weight[...].transpose((2, 1, 0))
 
-    def _causal_conv(self, x: jax.Array, conv_state: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
-        # x: [B, C, T], optional conv_state: [B, C, K]
+    def _causal_conv(
+        self,
+        x: jax.Array,
+        conv_state: jax.Array | None = None,
+        mask: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array]:
+        # x: [B, C, T], optional conv_state: [B, C, K], mask: [B, T]
         kernel = self._get_conv_kernel()
         seq_len = x.shape[-1]
 
@@ -479,7 +484,16 @@ class Qwen3_5GatedDeltaNet(nnx.Module):
         else:
             x_full = jnp.concatenate([conv_state, x], axis=-1)
 
-        new_state = x_full[..., -self.conv_kernel_size :]
+        if mask is None:
+            new_state = x_full[..., -self.conv_kernel_size :]
+        else:
+            # Right-padded prompts must not leave their padding in the state that
+            # decoding starts from: take the window ending at each last real token.
+            lengths = jnp.sum(mask, axis=-1).astype(jnp.int32)
+            ends = jnp.maximum(lengths - 1, 0)
+            idx = ends[:, None] + jnp.arange(self.conv_kernel_size)[None, :]
+            idx = jnp.broadcast_to(idx[:, None, :], (x.shape[0], x.shape[1], self.conv_kernel_size))
+            new_state = jnp.take_along_axis(x_full, idx, axis=-1)
         out_full = jax.lax.conv_general_dilated(
             x_full,
             kernel,
@@ -513,7 +527,7 @@ class Qwen3_5GatedDeltaNet(nnx.Module):
         b = self.in_proj_b(hidden_states, adapter_indices=adapter_indices)
         a = self.in_proj_a(hidden_states, adapter_indices=adapter_indices)
 
-        mixed_qkv, new_conv_state = self._causal_conv(mixed_qkv, conv_state)
+        mixed_qkv, new_conv_state = self._causal_conv(mixed_qkv, conv_state, attention_mask)
 
         mixed_qkv = mixed_qkv.transpose((0, 2, 1))
         q_end = self.key_dim
@@ -530,6 +544,12 @@ class Qwen3_5GatedDeltaNet(nnx.Module):
         g = -jnp.exp(self.A_log[...].astype(jnp.float32)) * jax.nn.softplus(
             a.astype(jnp.float32) + self.dt_bias[...].astype(jnp.float32)
         )
+        if attention_mask is not None:
+            # Padding must not decay or update the recurrent state either: with a
+            # zero gate and a zero beta the delta rule leaves the state unchanged.
+            padding = attention_mask[..., None].astype(g.dtype)
+            g = g * padding
+            beta = beta.astype(g.dtype) * padding
 
         if self.num_v_heads // self.num_k_heads > 1:
             repeats = self.num_v_heads // self.num_k_heads

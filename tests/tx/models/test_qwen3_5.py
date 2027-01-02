@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from flax import nnx
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from skyrl.tx.models.configs import Qwen3_5Config
@@ -127,3 +128,73 @@ def test_chunk_gated_delta_rule_matches_recurrent(batch_size: int, seq_len: int,
         atol=atol,
         err_msg="Final states don't match with initial state",
     )
+
+
+def test_linear_attention_state_ignores_prompt_padding():
+    """A right-padded prompt must leave the same conv and recurrent states as the
+    unpadded prompt, because decoding starts from those states."""
+    config = Qwen3_5Config(
+        {
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "rms_norm_eps": 1e-6,
+            "attention_bias": False,
+            "tie_word_embeddings": True,
+            "eos_token_id": 1,
+            "pad_token_id": 0,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        },
+        max_lora_adapters=2,
+        max_lora_rank=4,
+        shard_attention_heads=False,
+    )
+
+    mesh = jax.make_mesh((1, 1), ("fsdp", "tp"), axis_types=(jax.sharding.AxisType.Auto,) * 2)
+    with jax.set_mesh(mesh):
+        model = Qwen3_5ForCausalLM(config, dtype=jnp.float32, rngs=nnx.Rngs(0))
+
+        tokens = [5, 6, 7, 8, 9, 10]
+        ids = jnp.array([tokens], dtype=jnp.int32)
+        pad = 6
+        padded = jnp.concatenate([ids, jnp.zeros((1, pad), dtype=jnp.int32)], axis=1)
+        mask = jnp.concatenate([jnp.ones((1, len(tokens)), jnp.int32), jnp.zeros((1, pad), jnp.int32)], axis=1)
+
+        short = model(ids, attention_mask=jnp.ones_like(ids))
+        long = model(padded, attention_mask=mask)
+
+    np.testing.assert_allclose(
+        np.array(short.last_hidden_state),
+        np.array(long.last_hidden_state[:, : len(tokens)]),
+        rtol=1e-5,
+        atol=1e-5,
+        err_msg="prompt padding changed the hidden states of the real tokens",
+    )
+
+    linear_layers = [i for i, layer_type in enumerate(config.layer_types) if layer_type == "linear_attention"]
+    assert linear_layers, "the test config needs at least one linear_attention layer"
+    for layer_idx in linear_layers:
+        np.testing.assert_allclose(
+            np.array(short.kv_cache.conv_states[layer_idx]),
+            np.array(long.kv_cache.conv_states[layer_idx]),
+            rtol=1e-5,
+            atol=1e-5,
+            err_msg=f"conv state of layer {layer_idx} depends on prompt padding",
+        )
+        np.testing.assert_allclose(
+            np.array(short.kv_cache.recurrent_states[layer_idx]),
+            np.array(long.kv_cache.recurrent_states[layer_idx]),
+            rtol=1e-5,
+            atol=1e-5,
+            err_msg=f"recurrent state of layer {layer_idx} depends on prompt padding",
+        )
