@@ -113,9 +113,9 @@ def get_adapter_slice(path: tuple, adapter_index: int | None, rank: int | None) 
     if adapter_index is None:
         return None
     if "lora_A" in path:
-        return (adapter_index, slice(None), slice(None, rank))
+        return (adapter_index, Ellipsis, slice(None, rank))
     if "lora_B" in path:
-        return (adapter_index, slice(None, rank), slice(None))
+        return (adapter_index, Ellipsis, slice(None, rank), slice(None))
     if is_connector_path(path):
         return (adapter_index,)
     return None
@@ -153,10 +153,10 @@ def _get_shared_lora_A(arrays: list[np.ndarray]) -> np.ndarray:
     return arrays[0]
 
 
-def get_expert_key(path: tuple, expert_idx: int) -> str:
+def get_expert_key(path: tuple, expert_idx: int, prefix: str = "") -> str:
     "Get the safetensors key for an expert weight model path."
     path = tuple(s if s != "experts" else f"experts.{expert_idx}" for s in path)
-    return ".".join(map(str, path))
+    return get_param_key(path, prefix=prefix)
 
 
 def load_safetensors(
@@ -266,7 +266,7 @@ def save_safetensors(
             param = param[adapter_idx]
         if "experts" in path:
             for i in range(config.get_num_experts()):
-                tensors[get_expert_key(path, i)] = param[i, :, :].T
+                tensors[get_expert_key(path, i, prefix=prefix)] = param[i, :, :].T
             continue
         if "q_proj" in path or "k_proj" in path or "v_proj" in path:
             param = param.reshape(param.shape[0], -1)
