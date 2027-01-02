@@ -1,12 +1,16 @@
 """SkyRL-Train backend for TinkerEngine."""
 
 import asyncio
+import copy
+import dataclasses
 import io
 import math
 import os
 import tarfile
 import tempfile
-from typing import Any, Callable, Literal
+from collections.abc import Mapping, Sequence
+from dataclasses import FrozenInstanceError
+from typing import Any, Callable, Literal, cast
 
 import ray
 import torch
@@ -83,6 +87,182 @@ class FSDPBackendOverrides(SkyRLTrainBackendOverrides):
 
 class MegatronBackendOverrides(SkyRLTrainBackendOverrides):
     strategy: str = "megatron"
+
+
+class _ReadOnlyMapping(Mapping[Any, Any]):
+    """Read-only view over a dict field inside a frozen Tinker config."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[Any, Any]):
+        self._data = data
+
+    def __getitem__(self, key: Any) -> Any:
+        return _freeze_value(self._data[key])
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, _ReadOnlyMapping):
+            return self._data == other._data
+        if isinstance(other, Mapping):
+            return self._data == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_ReadOnlyMapping({self._data!r})"
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ReadOnlyMapping":
+        return _ReadOnlyMapping(copy.deepcopy(self._data, memo))
+
+    def __reduce__(self):
+        return (_ReadOnlyMapping, (self._data,))
+
+
+class _ReadOnlyList(Sequence[Any]):
+    """Read-only view over a list field inside a frozen Tinker config."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: list[Any]):
+        self._data = data
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice):
+            return _ReadOnlyList(self._data[index])
+        return _freeze_value(self._data[index])
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, _ReadOnlyList):
+            return self._data == other._data
+        if isinstance(other, list):
+            return self._data == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_ReadOnlyList({self._data!r})"
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ReadOnlyList":
+        return _ReadOnlyList(copy.deepcopy(self._data, memo))
+
+    def __reduce__(self):
+        return (_ReadOnlyList, (self._data,))
+
+
+class _ReadOnlyConfig:
+    """Read-only proxy over a built ``SkyRLTrainConfig`` tree on the Tinker path.
+
+    Attribute writes and nested container mutations raise so code outside
+    ``_build_skyrl_train_config`` and ``SkyRLTrainBackend._update_cfg`` cannot
+    silently replace a user's ``--backend-config`` value.
+    """
+
+    __slots__ = ("_target",)
+
+    def __init__(self, target: Any):
+        if not (dataclasses.is_dataclass(target) and not isinstance(target, type)):
+            raise TypeError(f"_ReadOnlyConfig wraps dataclass instances, got {type(target).__name__}")
+        object.__setattr__(self, "_target", target)
+
+    def _unwrap_dataclass(self) -> Any:
+        return object.__getattribute__(self, "_target")
+
+    def __getattr__(self, name: str) -> Any:
+        return _freeze_value(getattr(object.__getattribute__(self, "_target"), name))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        target = object.__getattribute__(self, "_target")
+        raise FrozenInstanceError(
+            f"{type(target).__name__}.{name} is read-only on the Tinker path; "
+            "update SkyRLTrainBackend._cfg through _update_cfg()."
+        )
+
+    def __delattr__(self, name: str) -> None:
+        target = object.__getattribute__(self, "_target")
+        raise FrozenInstanceError(
+            f"{type(target).__name__}.{name} is read-only on the Tinker path; "
+            "update SkyRLTrainBackend._cfg through _update_cfg()."
+        )
+
+    def __eq__(self, other: Any) -> bool:
+        target = object.__getattribute__(self, "_target")
+        if isinstance(other, _ReadOnlyConfig):
+            return target == object.__getattribute__(other, "_target")
+        return target == other
+
+    def __repr__(self) -> str:
+        return f"_ReadOnlyConfig({object.__getattribute__(self, '_target')!r})"
+
+    def __dir__(self) -> list[str]:
+        return dir(object.__getattribute__(self, "_target"))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ReadOnlyConfig":
+        return _ReadOnlyConfig(copy.deepcopy(object.__getattribute__(self, "_target"), memo))
+
+    def __reduce__(self):
+        return (_ReadOnlyConfig, (object.__getattribute__(self, "_target"),))
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, (_ReadOnlyConfig, _ReadOnlyMapping, _ReadOnlyList)):
+        return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _ReadOnlyConfig(value)
+    if isinstance(value, dict):
+        return _ReadOnlyMapping(value)
+    if isinstance(value, list):
+        return _ReadOnlyList(value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(v) for v in value)
+    return value
+
+
+def _mutable_config_copy(cfg: Any) -> Any:
+    """Return a detached mutable copy of a read-only config dataclass for worker handoff or controlled updates."""
+    if isinstance(cfg, _ReadOnlyConfig):
+        return copy.deepcopy(object.__getattribute__(cfg, "_target"))
+    return cfg
+
+
+def _set_dotted_config_value(cfg: Any, dotted_key: str, value: Any) -> None:
+    """Write ``value`` at ``dotted_key`` inside a mutable config dataclass tree."""
+    parts = dotted_key.split(".")
+    node = cfg
+    for i, part in enumerate(parts[:-1]):
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            if part not in {f.name for f in dataclasses.fields(node)}:
+                prefix = ".".join(parts[: i + 1])
+                raise AttributeError(f"{type(node).__name__} has no config field {part!r} (in {prefix!r})")
+            node = getattr(node, part)
+        elif isinstance(node, dict):
+            if part not in node:
+                prefix = ".".join(parts[: i + 1])
+                raise KeyError(f"Missing config key {part!r} (in {prefix!r})")
+            node = node[part]
+        else:
+            prefix = ".".join(parts[:i])
+            raise TypeError(f"Cannot traverse {part!r} on {type(node).__name__} at {prefix!r}")
+
+    leaf = parts[-1]
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        if leaf not in {f.name for f in dataclasses.fields(node)}:
+            raise AttributeError(f"{type(node).__name__} has no config field {leaf!r} (in {dotted_key!r})")
+        setattr(node, leaf, value)
+    elif isinstance(node, dict):
+        node[leaf] = value
+    else:
+        prefix = ".".join(parts[:-1])
+        raise TypeError(f"Cannot set {leaf!r} on {type(node).__name__} at {prefix!r}")
 
 
 def _server_values(
@@ -214,7 +394,7 @@ def _build_skyrl_train_config(
         )
 
     logger.info("SkyRL-Train config:\n%s", get_config_as_yaml_str(cfg))
-    return cfg
+    return cast(SkyRLTrainConfig, _ReadOnlyConfig(cfg))
 
 
 class SkyRLTrainBackend(AbstractBackend):
@@ -341,6 +521,33 @@ class SkyRLTrainBackend(AbstractBackend):
 
         return sub_batches
 
+    def _update_cfg(self, updates: dict[str, tuple[Any, str]]) -> SkyRLTrainConfig:
+        """Apply server-owned per-model updates to ``self._cfg`` after checking ``backend_config``.
+
+        Args:
+            updates: Mapping of dotted config key to ``(value, reason)``, matching
+                :func:`_server_values`.
+
+        Returns:
+            The updated read-only config stored on ``self._cfg``.
+        """
+        if self._cfg is None:
+            raise RuntimeError("Cannot update config before _cfg has been built")
+        backend_config_values = flatten_backend_config(self.config.model_extra or {})
+        check_backend_config(backend_config_values, updates)
+        updated = _mutable_config_copy(self._cfg)
+        for dotted_key, (value, _) in updates.items():
+            _set_dotted_config_value(updated, dotted_key, value)
+        frozen = (
+            cast(SkyRLTrainConfig, _ReadOnlyConfig(updated))
+            if dataclasses.is_dataclass(updated) and not isinstance(updated, type)
+            else updated
+        )
+        self._cfg = frozen
+        if getattr(self, "_dispatch", None) is not None:
+            self._dispatch.cfg = frozen
+        return frozen
+
     def _build_policy(self, PolicyWorker, model_id: str):
         cfg = self._cfg
         colocate_all = cfg.trainer.placement.colocate_all
@@ -361,7 +568,7 @@ class SkyRLTrainBackend(AbstractBackend):
             ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
 
         policy_model = PPORayActorGroup(
-            cfg.trainer,
+            _mutable_config_copy(cfg.trainer),
             cfg.trainer.placement.policy_num_nodes,
             cfg.trainer.placement.policy_num_gpus_per_node,
             PolicyWorker,
@@ -426,22 +633,38 @@ class SkyRLTrainBackend(AbstractBackend):
         # client-carried LoRA key in backend_config at the policy's first create_model.
         backend_config_values = flatten_backend_config(self.config.model_extra or {})
         critic_lora_cfg = cfg.trainer.critic.model.lora
-        critic_lora_cfg.rank = lora_config.rank
-        # The Tinker SDK cannot send alpha (the API fills in 32), so a backend_config alpha wins, as for the policy.
-        if "trainer.critic.model.lora.alpha" not in backend_config_values:
-            critic_lora_cfg.alpha = int(lora_config.alpha)
-        critic_lora_cfg.train_attn = lora_config.train_attn
-        critic_lora_cfg.train_mlp = lora_config.train_mlp
-        if critic_lora_cfg.rank > 0:
-            # Before the critic workers start, as for the policy in _build_skyrl_train_config.
+        if lora_config.rank > 0:
+            # Before updating _cfg or starting the critic workers, as for the policy in _build_skyrl_train_config.
             check_lora_group_flags(
                 critic_lora_cfg.target_modules,
-                critic_lora_cfg.train_attn,
-                critic_lora_cfg.train_mlp,
+                lora_config.train_attn,
+                lora_config.train_mlp,
                 init_adapter_path=critic_lora_cfg.init_adapter_path,
             )
+        critic_updates: dict[str, tuple[Any, str]] = {
+            "trainer.critic.model.lora.rank": (
+                lora_config.rank,
+                "set by the LoRA rank the client passes to create_model",
+            ),
+            "trainer.critic.model.lora.train_attn": (
+                lora_config.train_attn,
+                "set by the LoRA flags the client passes to create_model",
+            ),
+            "trainer.critic.model.lora.train_mlp": (
+                lora_config.train_mlp,
+                "set by the LoRA flags the client passes to create_model",
+            ),
+        }
+        # The Tinker SDK cannot send alpha (the API fills in 32), so a backend_config alpha wins, as for the policy.
+        if "trainer.critic.model.lora.alpha" not in backend_config_values:
+            critic_updates["trainer.critic.model.lora.alpha"] = (
+                int(lora_config.alpha),
+                "filled in by the API server",
+            )
+        cfg_before = cfg
+        cfg = self._update_cfg(critic_updates)
         critic_model = PPORayActorGroup(
-            cfg.trainer,
+            _mutable_config_copy(cfg.trainer),
             cfg.trainer.placement.critic_num_nodes,
             cfg.trainer.placement.critic_num_gpus_per_node,
             CriticWorker,
@@ -452,6 +675,9 @@ class SkyRLTrainBackend(AbstractBackend):
         )
 
         def release_critic():
+            self._cfg = cfg_before
+            if getattr(self, "_dispatch", None) is not None:
+                self._dispatch.cfg = cfg_before
             self._dispatch.unregister_actor_group("critic")
             critic_model.shutdown()
 

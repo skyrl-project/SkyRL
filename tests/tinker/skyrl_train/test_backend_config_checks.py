@@ -1,6 +1,8 @@
 """CPU tests for the backend_config checks (engine startup and config build) and the per-step AdamParams application."""
 
+import dataclasses
 import re
+from dataclasses import FrozenInstanceError
 from operator import attrgetter
 from unittest.mock import Mock
 
@@ -13,10 +15,12 @@ from skyrl.backends.skyrl_train_backend import (  # noqa: E402
     FSDPBackendOverrides,
     SkyRLTrainBackend,
     _build_skyrl_train_config,
+    _mutable_config_copy,
 )
 from skyrl.tinker import types  # noqa: E402
 from skyrl.tinker.config import EngineConfig, flatten_backend_config  # noqa: E402
 from skyrl.tinker.engine import TinkerEngine  # noqa: E402
+from skyrl.train.config import get_config_as_dict, get_config_as_yaml_str  # noqa: E402
 
 BASE_MODEL = "Qwen/Qwen3-0.6B"
 CHECKPOINT = {"base_model_checkpoint_path": "/models/custom"}
@@ -166,3 +170,114 @@ def test_optim_step_applies_the_requests_adam_params_on_every_step(monkeypatch):
         ("policy", server_defaults, "m"),
         ("policy", sdk_adam, "m"),
     ]
+
+
+def test_built_config_is_read_only():
+    """Direct attribute writes and nested dict/list mutations on the built Tinker config fail."""
+    cfg = _build(
+        {
+            "generator.inference_engine.engine_init_kwargs": {"nested": {"flag": True}},
+            "trainer.policy.model.lora.target_modules": ["q_proj"],
+        }
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        cfg.trainer.strategy = "megatron"
+    with pytest.raises(FrozenInstanceError):
+        cfg.trainer.policy.model.lora.rank = 16
+    with pytest.raises(FrozenInstanceError):
+        del cfg.trainer.seed
+    with pytest.raises(TypeError):
+        cfg.generator.inference_engine.engine_init_kwargs["extra"] = 1
+    with pytest.raises(TypeError):
+        cfg.generator.inference_engine.engine_init_kwargs["nested"]["flag"] = False
+    with pytest.raises(TypeError):
+        cfg.trainer.policy.model.lora.target_modules[0] = "k_proj"
+    with pytest.raises(AttributeError):
+        cfg.trainer.policy.model.lora.target_modules.append("v_proj")
+
+    assert cfg.generator.inference_engine.engine_init_kwargs == {"nested": {"flag": True}}
+    assert cfg.trainer.policy.model.lora.target_modules == ["q_proj"]
+
+
+def test_read_only_config_supports_dict_yaml_and_worker_copy():
+    """Serialization helpers and detached worker copies work without mutating the read-only config."""
+    cfg = _build({"generator.inference_engine.engine_init_kwargs": {"nested": {"flag": True}}})
+
+    engine_kwargs = get_config_as_dict(cfg.generator.inference_engine.engine_init_kwargs)
+    engine_kwargs["nested"]["flag"] = False
+    assert cfg.generator.inference_engine.engine_init_kwargs["nested"]["flag"] is True
+    assert get_config_as_dict(cfg)["trainer"]["strategy"] == "fsdp"
+    assert "strategy: fsdp" in get_config_as_yaml_str(cfg)
+
+    worker_cfg = _mutable_config_copy(cfg.trainer)
+    assert dataclasses.is_dataclass(worker_cfg)
+    assert dataclasses.asdict(worker_cfg.algorithm)["value_clip"] == cfg.trainer.algorithm.value_clip
+    worker_cfg.algorithm.value_clip = 0.99
+    assert cfg.trainer.algorithm.value_clip != 0.99
+
+
+def test_update_cfg_checks_backend_config_and_stays_read_only():
+    """Legitimate post-build updates go through _update_cfg, reject conflicts, and keep _cfg read-only."""
+    overrides = FSDPBackendOverrides(**{"trainer.critic": {"model": {"lora": {"alpha": 64}}}})
+    backend = object.__new__(SkyRLTrainBackend)
+    backend.config = overrides
+    backend._cfg = _build_skyrl_train_config(BASE_MODEL, overrides, LORA["lora_config"])
+    backend._dispatch = Mock(cfg=backend._cfg)
+
+    with pytest.raises(ValueError, match=re.escape("trainer.critic.model.lora.alpha=64: filled in by the API server")):
+        backend._update_cfg(
+            {
+                "trainer.critic.model.lora.rank": (8, "set by request"),
+                "trainer.critic.model.lora.alpha": (32, "filled in by the API server"),
+            }
+        )
+    assert backend._cfg.trainer.critic.model.lora.rank == 0
+
+    with pytest.raises(AttributeError, match="no config field"):
+        backend._update_cfg(
+            {
+                "trainer.critic.model.lora.rank": (8, "set by request"),
+                "trainer.critic.model.lora.nonexistent": (1, "bad path"),
+            }
+        )
+    assert backend._cfg.trainer.critic.model.lora.rank == 0
+
+    updated = backend._update_cfg({"trainer.critic.model.lora.rank": (8, "set by request")})
+    assert updated is backend._cfg
+    assert backend._dispatch.cfg is backend._cfg
+    assert backend._cfg.trainer.critic.model.lora.rank == 8
+    assert backend._cfg.trainer.critic.model.lora.alpha == 64
+    with pytest.raises(FrozenInstanceError):
+        backend._cfg.trainer.critic.model.lora.rank = 16
+
+
+def test_build_critic_keeps_cfg_read_only_and_restores_on_failure(monkeypatch):
+    """_build_critic passes a mutable trainer copy to workers, keeps _cfg read-only, and rolls back on init failure."""
+    overrides = FSDPBackendOverrides()
+    backend = object.__new__(SkyRLTrainBackend)
+    backend.config = overrides
+    backend._cfg = _build_skyrl_train_config(BASE_MODEL, overrides, LORA["lora_config"])
+    backend._colocate_pg = None
+    backend._tokenizer = Mock(pad_token_id=0)
+    backend._dispatch = Mock(cfg=backend._cfg)
+    backend._dispatch.init_model.side_effect = RuntimeError("critic init failed")
+
+    captured = {}
+
+    def fake_actor_group(trainer_cfg, *args, **kwargs):
+        captured["trainer_cfg"] = trainer_cfg
+        captured["cfg_during_build"] = backend._cfg
+        return Mock()
+
+    monkeypatch.setattr(skyrl_train_backend, "PPORayActorGroup", fake_actor_group)
+
+    with pytest.raises(RuntimeError, match="critic init failed"):
+        backend._build_critic(CriticWorker=Mock(), lora_config=types.LoraConfig(rank=8, alpha=32, seed=0))
+
+    assert dataclasses.is_dataclass(captured["trainer_cfg"])
+    assert captured["trainer_cfg"].critic.model.lora.rank == 8
+    with pytest.raises(FrozenInstanceError):
+        captured["cfg_during_build"].trainer.critic.model.lora.rank = 16
+    assert backend._cfg.trainer.critic.model.lora.rank == 0
+    assert backend._dispatch.cfg is backend._cfg
