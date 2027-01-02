@@ -49,13 +49,13 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    # Runs as two shards, one at a time (see ci/gpu_ci_run_h100.sh), so each leg's 6 h job
+    # Runs as three shards, one at a time (see ci/gpu_ci_run_h100.sh), so each leg's 6 h job
     # timeout starts only when the H100 node is free for it.
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        shard: [models, other]
+        shard: [models, logprobs, other]
     defaults:
       run:
         shell: bash
