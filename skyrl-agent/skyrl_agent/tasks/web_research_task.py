@@ -61,10 +61,11 @@ class WebResearchTask(BaseTask):
         has_system = any(msg.get("role") == "system" for msg in prompt)
 
         if not has_system:
-            # Add system prompt that explains how to use the tools
-            system_prompt = {
-                "role": "system",
-                "content": """You are a precise, helpful assistant. You decide whether to use tools (search_engine, web_browser) based on the task.
+            # Add system prompt that explains how to use the tools. The search tool's name
+            # defaults to search_engine; set SKYAGENT_SEARCH_TOOL when the config lists
+            # another search tool (e.g. keenable_search_engine).
+            search_tool = _os.getenv("SKYAGENT_SEARCH_TOOL", "search_engine")
+            content = """You are a precise, helpful assistant. You decide whether to use tools (search_engine, web_browser) based on the task.
 
 Use search_engine to find relevant sources.
 Use web_browser to visit URLs for detailed information.
@@ -76,8 +77,8 @@ Typical workflow:
 1) search_engine → get URLs
 2) web_browser → extract key facts from sources
 3) finish → \\boxed{YOUR_ANSWER}
-""",
-            }
+"""
+            system_prompt = {"role": "system", "content": content.replace("search_engine", search_tool)}
             prompt = [system_prompt] + prompt
 
         if _debug:

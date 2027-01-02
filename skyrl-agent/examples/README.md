@@ -54,6 +54,8 @@ Launch an OpenAI API-compatible serving (e.g., vLLM or similar), then configure 
 
 - Required `.env`: `WANDB_API_KEY`, `GOOGLE_SEARCH_KEY` (Serper key), `JINA_API_KEYS`, `WEB_SUMMARY_API_BASE`, `WEB_SUMMARY_MODEL` (e.g., `Qwen/Qwen3-32B`), `SKYAGENT_WEB_CACHE_DIR`, `STEM_LLM_JUDGE_URL`; optional blocklists.
 
+- Optional search backend: the configs use `search_engine` (Serper). To search with Keenable instead, set `KEENABLE_API_KEY` and replace `search_engine` with `keenable_search_engine` in the config's `tools:` list, and set `SKYAGENT_SEARCH_TOOL=keenable_search_engine` so the Deep Research system prompt names that tool. The blocklist env vars apply to both.
+
 - Dataset:
   ```bash
   python ./data/deep_research.py --output-dir DR_DATA_DIR
