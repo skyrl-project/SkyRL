@@ -735,6 +735,8 @@ class LocalCheckpointStore:
                 self.weights_dir,
                 skipped[:10],
             )
+        if not payloads:
+            return
 
         mmaps: dict[Path, tuple[object, mmap.mmap]] = {}
         mismatches: list[str] = []
@@ -1002,7 +1004,7 @@ class DeltaCheckpointPublisher:
         current = current.contiguous()
         dtype_name = _torch_dtype_name(current.dtype)
         shape = list(current.shape)
-        flat = current.view(torch.uint8).reshape(-1)
+        flat = current.reshape(-1).view(torch.uint8)
         nbytes = int(flat.numel())
         if current.is_cuda and staging_pool is not None:
             buffer = staging_pool.acquire(nbytes)
@@ -1013,7 +1015,7 @@ class DeltaCheckpointPublisher:
                 return _StagedTensorBytes(buffer, nbytes, pinned=True), dtype_name, shape
 
         current_cpu = current.cpu().contiguous()
-        current_bytes = current_cpu.view(torch.uint8).reshape(-1).numpy().copy()
+        current_bytes = current_cpu.reshape(-1).view(torch.uint8).numpy().copy()
         del current, flat, current_cpu
         return _StagedTensorBytes(current_bytes, current_bytes.nbytes, pinned=False), dtype_name, shape
 

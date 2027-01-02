@@ -667,3 +667,69 @@ def test_delta_checkpoint_checksum_failure_marks_write_in_progress(tmp_path):
         _store_tensors(store)["a.weight"],
         updated_tensors["a.weight"],
     )
+
+
+def test_delta_checkpoint_publish_fetch_0d_scalar_tensor_roundtrip(tmp_path):
+    base_tensors = {
+        "model.logit_scale": torch.tensor(1.5, dtype=torch.bfloat16),
+        "a.weight": torch.arange(8, dtype=torch.bfloat16),
+    }
+    updated_tensors = {
+        "model.logit_scale": torch.tensor(2.25, dtype=torch.bfloat16),
+        "a.weight": base_tensors["a.weight"].clone(),
+    }
+    base_dir = tmp_path / "base"
+    receiver_dir = tmp_path / "receiver"
+    _write_checkpoint(base_dir, base_tensors)
+
+    publisher = DeltaCheckpointPublisher(
+        base_model_path=str(base_dir),
+        sync_dir=str(tmp_path / "sync"),
+        publish_staging_dir=str(tmp_path / "staging_dir"),
+    )
+    update_info = publisher.create_delta_files(_source(updated_tensors))
+    update_info = publisher.publish(update_info)
+
+    store = LocalCheckpointStore(base_model_path=str(base_dir), local_checkpoint_dir=str(receiver_dir))
+    store.fetch(target_version=1, uri=update_info["uri"])
+
+    received = _store_tensors(store)
+    assert received["model.logit_scale"].shape == ()
+    assert received["model.logit_scale"].dtype == torch.bfloat16
+    assert torch.equal(received["model.logit_scale"], updated_tensors["model.logit_scale"])
+    assert torch.equal(received["a.weight"], base_tensors["a.weight"])
+
+
+def test_delta_checkpoint_fetch_all_skipped_manifest_succeeds(tmp_path):
+    publisher_base = {
+        "a.weight": torch.zeros(4, dtype=torch.float32),
+        "mtp.layers.0.weight": torch.zeros(4, dtype=torch.float32),
+    }
+    receiver_base = {
+        "a.weight": torch.zeros(4, dtype=torch.float32),
+    }
+    updated_tensors = {
+        "a.weight": publisher_base["a.weight"].clone(),
+        "mtp.layers.0.weight": torch.ones(4, dtype=torch.float32),
+    }
+    pub_base_dir = tmp_path / "pub_base"
+    recv_base_dir = tmp_path / "recv_base"
+    receiver_dir = tmp_path / "receiver"
+    _write_checkpoint(pub_base_dir, publisher_base)
+    _write_checkpoint(recv_base_dir, receiver_base)
+
+    publisher = DeltaCheckpointPublisher(
+        base_model_path=str(pub_base_dir),
+        sync_dir=str(tmp_path / "sync"),
+        publish_staging_dir=str(tmp_path / "staging_dir"),
+    )
+    update_info = publisher.create_delta_files(_source(updated_tensors))
+    update_info = publisher.publish(update_info)
+
+    store = LocalCheckpointStore(base_model_path=str(recv_base_dir), local_checkpoint_dir=str(receiver_dir))
+    store.fetch(target_version=1, uri=update_info["uri"])
+
+    state = _read_state(receiver_dir)
+    assert state["version"] == 1
+    assert state["write_in_progress"] is False
+    assert torch.equal(_store_tensors(store)["a.weight"], receiver_base["a.weight"])
