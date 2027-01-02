@@ -424,6 +424,7 @@ def compute_advantages(
     id2score: dict[int, list[float]] = defaultdict(list)
     id2mean: dict[int, float] = {}
     id2std: dict[int, float] = {}
+    id2zero_variance: dict[int, bool] = {}
 
     for trajectory in trajectories:
         id2score[trajectory.prompt_group].append(trajectory.reward)
@@ -432,16 +433,27 @@ def compute_advantages(
         if len(scores) == 1:
             id2mean[prompt_id] = 0.0
             id2std[prompt_id] = 1.0
+            id2zero_variance[prompt_id] = False
+        elif min(scores) == max(scores):
+            # Identical outcome rewards: float32 mean/std can leave 1-ulp spread and amplify
+            # noise when dividing by std. GRPO's zero-variance contract is exact 0 advantage.
+            id2zero_variance[prompt_id] = True
+            id2mean[prompt_id] = scores[0]
+            id2std[prompt_id] = 1.0
         else:
             # torch.std is the unbiased estimator, matching the native GRPO estimator.
-            scores_tensor = torch.tensor(scores)
+            id2zero_variance[prompt_id] = False
+            scores_tensor = torch.tensor(scores, dtype=torch.float64)
             id2mean[prompt_id] = scores_tensor.mean().item()
             id2std[prompt_id] = scores_tensor.std().item()
 
     for trajectory in trajectories:
-        advantage = trajectory.reward - id2mean[trajectory.prompt_group]
-        if grpo_norm_by_std:
-            advantage /= id2std[trajectory.prompt_group] + epsilon
+        if id2zero_variance[trajectory.prompt_group]:
+            advantage = 0.0
+        else:
+            advantage = trajectory.reward - id2mean[trajectory.prompt_group]
+            if grpo_norm_by_std:
+                advantage /= id2std[trajectory.prompt_group] + epsilon
         # GRPO gives one scalar per response, broadcast to every response token.
         trajectory.advantages = [advantage] * len(trajectory.response_tokens)
 
