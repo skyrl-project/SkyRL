@@ -3,17 +3,19 @@ set -xuo pipefail
 
 export CI=true
 
-# Usage: ci/gpu_ci_run_h100.sh [models|other|all]
+# Usage: ci/gpu_ci_run_h100.sh [models|logprobs|other|all]
 #
-# The full H100 suite takes ~5.5 h on one 4xH100 node, longer than the 4.5 h run timeout in
-# .github/workflows/gpu_ci_h100.yaml, so the workflow runs two shards as separate jobs, one
+# The full H100 suite takes ~8 h on one 4xH100 node, longer than the 4.5 h run timeout in
+# .github/workflows/gpu_ci_h100.yaml, so the workflow runs three shards as separate jobs, one
 # after the other:
-#   models -- test_megatron_models.py (~3 h)
-#   other  -- FSDP + the remaining Megatron files (~2.5 h)
-# `all` (the default) runs both, in order, in one job.
+#   models   -- test_megatron_models.py (~3.5 h)
+#   logprobs -- router replay, LoRA, VLM and long-context log-prob files (~2.75 h)
+#   other    -- FSDP + the remaining Megatron files (~2 h)
+# `all` (the default) runs the three, in order, in one job. Add a new test file to `other`. When
+# a shard gets near 4 h, move files to another shard.
 shard="${1:-all}"
 case "$shard" in
-    models | other | all) ;;
+    models | logprobs | other | all) ;;
     *)
         echo "Unknown H100 CI shard: $shard" >&2
         exit 2
@@ -37,17 +39,21 @@ if [[ "$shard" == models || "$shard" == all ]]; then
         "$test_root/megatron/test_megatron_models.py"
 fi
 
+if [[ "$shard" == logprobs || "$shard" == all ]]; then
+    run uv run --directory . --isolated --extra dev --extra megatron pytest -s -vvv -m h100 \
+        "$test_root/megatron/test_router_replay.py" \
+        "$test_root/megatron/test_kimi_k25_bridge.py" \
+        "$test_root/megatron/test_megatron_lora_models.py" \
+        "$test_root/megatron/test_megatron_vlm_init.py" \
+        "$test_root/megatron/test_qwen38_qsa_long_context.py"
+fi
+
 if [[ "$shard" == other || "$shard" == all ]]; then
     # FSDP h100 tests.
     run uv run --directory . --isolated --extra dev --extra fsdp pytest -s -vvv -m h100 \
         "$test_root/test_policy_local_engines_e2e.py"
     # Remaining Megatron h100 tests.
     run uv run --directory . --isolated --extra dev --extra megatron pytest -s -vvv -m h100 \
-        "$test_root/megatron/test_router_replay.py" \
-        "$test_root/megatron/test_kimi_k25_bridge.py" \
-        "$test_root/megatron/test_megatron_lora_models.py" \
-        "$test_root/megatron/test_megatron_vlm_init.py" \
-        "$test_root/megatron/test_qwen38_qsa_long_context.py" \
         "$test_root/megatron/test_mtp_draft_loss_tp_pp_cp.py" \
         "$test_root/megatron/test_mtp_first_depth_kv.py" \
         "$test_root/megatron/test_mtp_train_depths.py" \
