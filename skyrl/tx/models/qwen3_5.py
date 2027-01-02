@@ -544,12 +544,9 @@ class Qwen3_5GatedDeltaNet(nnx.Module):
         g = -jnp.exp(self.A_log[...].astype(jnp.float32)) * jax.nn.softplus(
             a.astype(jnp.float32) + self.dt_bias[...].astype(jnp.float32)
         )
-        if attention_mask is not None:
-            # Padding must not decay or update the recurrent state either: with a
-            # zero gate and a zero beta the delta rule leaves the state unchanged.
-            padding = attention_mask[..., None].astype(g.dtype)
-            g = g * padding
-            beta = beta.astype(g.dtype) * padding
+        # Zero both gates on padding without promoting beta to the float32 decay dtype.
+        g = apply_mask_to_padding_states(g, attention_mask)
+        beta = apply_mask_to_padding_states(beta, attention_mask)
 
         if self.num_v_heads // self.num_k_heads > 1:
             repeats = self.num_v_heads // self.num_k_heads

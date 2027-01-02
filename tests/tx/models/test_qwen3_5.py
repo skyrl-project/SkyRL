@@ -130,7 +130,8 @@ def test_chunk_gated_delta_rule_matches_recurrent(batch_size: int, seq_len: int,
     )
 
 
-def test_linear_attention_state_ignores_prompt_padding():
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_linear_attention_state_ignores_prompt_padding(dtype: jnp.dtype):
     """A right-padded prompt must leave the same conv and recurrent states as the
     unpadded prompt, because decoding starts from those states."""
     config = Qwen3_5Config(
@@ -162,7 +163,7 @@ def test_linear_attention_state_ignores_prompt_padding():
 
     mesh = jax.make_mesh((1, 1), ("fsdp", "tp"), axis_types=(jax.sharding.AxisType.Auto,) * 2)
     with jax.set_mesh(mesh):
-        model = Qwen3_5ForCausalLM(config, dtype=jnp.float32, rngs=nnx.Rngs(0))
+        model = Qwen3_5ForCausalLM(config, dtype=dtype, rngs=nnx.Rngs(0))
 
         tokens = [5, 6, 7, 8, 9, 10]
         ids = jnp.array([tokens], dtype=jnp.int32)
@@ -174,8 +175,8 @@ def test_linear_attention_state_ignores_prompt_padding():
         long = model(padded, attention_mask=mask)
 
     np.testing.assert_allclose(
-        np.array(short.last_hidden_state),
-        np.array(long.last_hidden_state[:, : len(tokens)]),
+        np.asarray(short.last_hidden_state, dtype=np.float32),
+        np.asarray(long.last_hidden_state[:, : len(tokens)], dtype=np.float32),
         rtol=1e-5,
         atol=1e-5,
         err_msg="prompt padding changed the hidden states of the real tokens",
@@ -184,16 +185,18 @@ def test_linear_attention_state_ignores_prompt_padding():
     linear_layers = [i for i, layer_type in enumerate(config.layer_types) if layer_type == "linear_attention"]
     assert linear_layers, "the test config needs at least one linear_attention layer"
     for layer_idx in linear_layers:
+        assert short.kv_cache.recurrent_states[layer_idx].dtype == dtype
+        assert long.kv_cache.recurrent_states[layer_idx].dtype == dtype
         np.testing.assert_allclose(
-            np.array(short.kv_cache.conv_states[layer_idx]),
-            np.array(long.kv_cache.conv_states[layer_idx]),
+            np.asarray(short.kv_cache.conv_states[layer_idx], dtype=np.float32),
+            np.asarray(long.kv_cache.conv_states[layer_idx], dtype=np.float32),
             rtol=1e-5,
             atol=1e-5,
             err_msg=f"conv state of layer {layer_idx} depends on prompt padding",
         )
         np.testing.assert_allclose(
-            np.array(short.kv_cache.recurrent_states[layer_idx]),
-            np.array(long.kv_cache.recurrent_states[layer_idx]),
+            np.asarray(short.kv_cache.recurrent_states[layer_idx], dtype=np.float32),
+            np.asarray(long.kv_cache.recurrent_states[layer_idx], dtype=np.float32),
             rtol=1e-5,
             atol=1e-5,
             err_msg=f"recurrent state of layer {layer_idx} depends on prompt padding",
