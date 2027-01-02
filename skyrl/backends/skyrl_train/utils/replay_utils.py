@@ -161,6 +161,46 @@ def _hybrid_to_decoder_layer_indices(
     return [sum(attention[: h + 1]) - 1 for h in layer_indices]
 
 
+def _distribute_replay_padding_indices(
+    local_routes: torch.Tensor,
+    local_padding_mask: torch.Tensor,
+    num_experts: int,
+    expert_parallel_size: int,
+) -> torch.Tensor:
+    """Distribute padding routes across experts in model token order.
+
+    ``local_routes`` has shape ``[router_tokens, local_layers, topk]`` and
+    ``local_padding_mask`` has shape ``[router_tokens]``, both already flattened in
+    Megatron's ``[sequence, batch]`` router token order for this TP rank. Widens
+    ``local_routes`` only when its compact rollout dtype cannot represent
+    ``num_experts - 1``.
+    """
+    topk = local_routes.shape[-1]
+    if num_experts < topk:
+        raise ValueError(f"Replay topk ({topk}) cannot exceed the number of MoE experts ({num_experts})")
+    if expert_parallel_size < 1 or num_experts % expert_parallel_size:
+        raise ValueError(
+            f"The number of MoE experts ({num_experts}) must be divisible by the expert parallel size "
+            f"({expert_parallel_size})"
+        )
+    if num_experts - 1 > torch.iinfo(local_routes.dtype).max:
+        target_dtype = torch.int16 if num_experts - 1 <= torch.iinfo(torch.int16).max else torch.int32
+        local_routes = local_routes.to(target_dtype)
+    if local_routes.shape[1] == 0:
+        return local_routes
+
+    padding_ordinals = local_padding_mask.to(torch.long).cumsum(0)[local_padding_mask] - 1
+    expert_offsets = torch.arange(topk, device=local_routes.device)
+    assignment_ordinals = padding_ordinals.unsqueeze(1) * topk + expert_offsets
+    num_local_experts = num_experts // expert_parallel_size
+    # Megatron assigns each EP rank a contiguous expert-ID range. Enumerating
+    # rank before local expert balances every prefix across those ranges.
+    padding_routes = (assignment_ordinals % expert_parallel_size) * num_local_experts
+    padding_routes += (assignment_ordinals // expert_parallel_size) % num_local_experts
+    local_routes[local_padding_mask] = padding_routes.to(local_routes.dtype).unsqueeze(1)
+    return local_routes
+
+
 def select_rank_replay_routes(
     rollout_expert_indices: PackedTensor,
     router_padding_mask: torch.Tensor | None,
@@ -171,6 +211,8 @@ def select_rank_replay_routes(
     hybrid_layer_pattern: Optional[str],
     tp_size: int,
     tp_rank: int,
+    num_moe_experts: Optional[int] = None,
+    ep_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select the routes this rank's routers replay, and align the router padding mask.
 
@@ -181,10 +223,12 @@ def select_rank_replay_routes(
 
     Returns ``(routes, mask)``:
 
-    - ``routes`` is ``[local_layers, router_tokens, topk]`` in the compact rollout dtype. It
-      holds only the layers of ``router_replay_instances`` (this PP stage), and only the
-      contiguous sequence-parallel chunk ``tp_rank`` of the tokens, flattened sequence major
-      (Megatron's router token order). Padding tokens route to ``replay_padding_row``.
+    - ``routes`` is ``[local_layers, router_tokens, topk]`` in the compact rollout dtype
+      (widened only if ``num_moe_experts`` exceeds its representable range). It holds only the
+      layers of ``router_replay_instances`` (this PP stage), and only the contiguous
+      sequence-parallel chunk ``tp_rank`` of the tokens, flattened sequence major (Megatron's
+      router token order). When ``num_moe_experts`` is provided, masked padding rows are
+      distributed across EP ranks and local experts instead of concentrating on expert shard 0.
     - ``mask`` is the router padding mask in the model's token layout, before any
       sequence-parallel slice.
 
@@ -224,7 +268,8 @@ def select_rank_replay_routes(
     # Sequence parallelism: each TP rank's routers see one contiguous chunk of the sequence.
     # Megatron flattens router tokens in [sequence, batch] order.
     chunk_size = aligned_rows.shape[1] // tp_size
-    rows = aligned_rows[:, tp_rank * chunk_size : (tp_rank + 1) * chunk_size].transpose(0, 1).reshape(-1)
+    local_slice = slice(tp_rank * chunk_size, (tp_rank + 1) * chunk_size)
+    rows = aligned_rows[:, local_slice].transpose(0, 1).reshape(-1)
 
     layers = torch.tensor(local_layer_indices, dtype=torch.long, device=values.device)
     padding_row = replay_padding_row(topk, dtype=values.dtype, device=values.device)
@@ -233,6 +278,9 @@ def select_rank_replay_routes(
     else:
         local = values[rows.clamp(min=0)[:, None], layers[None, :]]
         local[rows < 0] = padding_row
+    if num_moe_experts is not None:
+        local_padding_mask = aligned_router_padding_mask[:, local_slice].transpose(0, 1).reshape(-1)
+        local = _distribute_replay_padding_indices(local, local_padding_mask, num_moe_experts, ep_size)
     return local.transpose(0, 1).contiguous(), aligned_router_padding_mask
 
 

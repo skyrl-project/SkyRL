@@ -135,6 +135,68 @@ def test_replay_selects_this_stages_routes_and_installs_them(monkeypatch, route_
     assert aligned_mask.tolist() == [[False, False, True]]
 
 
+@pytest.mark.parametrize("route_dtype", [torch.uint8, torch.int16, torch.int32])
+def test_replay_distributes_padding_across_expert_ranks(monkeypatch, route_dtype):
+    router = _Replay()
+    RouterReplayAction = _install_router_replay(monkeypatch, [router])
+
+    routes = torch.arange(240, dtype=torch.int32).reshape(2, 5, 3, 8).to(route_dtype)
+    attention_mask = torch.ones((2, 5), dtype=torch.long)
+    router_padding_mask = torch.tensor(
+        [[False, True, False, True, False], [True, False, True, False, True]],
+        dtype=torch.bool,
+    )
+    layout = TokenLayout.build(attention_mask, packed=False, tp_size=1)
+
+    local_routes, aligned_mask = replay_utils.select_rank_replay_routes(
+        _pack_routes(routes, attention_mask),
+        router_padding_mask,
+        layout,
+        router_replay_instances=[router],
+        stage_layer_range=(1, 1),
+        hybrid_layer_pattern=None,
+        tp_size=1,
+        tp_rank=0,
+        num_moe_experts=384,
+        ep_size=8,
+    )
+    replay_utils.install_replay_forward(local_routes)
+
+    expected_host_dtype = torch.int16 if route_dtype == torch.uint8 else route_dtype
+    assert local_routes.dtype == expected_host_dtype
+
+    installed = router.target_topk_idx
+    flat_padding_mask = router_padding_mask.transpose(0, 1).flatten()
+    expected_captured = torch.tensor(
+        [
+            list(range(8, 16)),
+            list(range(152, 160)),
+            list(range(56, 64)),
+            list(range(200, 208)),
+            list(range(104, 112)),
+        ],
+        dtype=torch.int32,
+    )
+    assert torch.equal(installed[~flat_padding_mask], expected_captured)
+    padding_routes = installed[flat_padding_mask]
+    assignment_ordinals = torch.arange(40).reshape(5, 8)
+    expected_padding_routes = (assignment_ordinals % 8) * 48 + assignment_ordinals // 8
+    assert torch.equal(padding_routes, expected_padding_routes)
+    assert padding_routes[0].tolist() == [0, 48, 96, 144, 192, 240, 288, 336]
+    assert torch.all((padding_routes >= 0) & (padding_routes < 384))
+    assert torch.all(padding_routes.sort(dim=1).values.diff(dim=1) > 0)
+    for num_padding_rows in range(1, 6):
+        expert_loads = torch.bincount(padding_routes[:num_padding_rows].flatten(), minlength=384)
+        assert expert_loads.max() - expert_loads.min() <= 1
+        assert torch.equal(
+            expert_loads.reshape(8, 48).sum(dim=1),
+            torch.full((8,), num_padding_rows, dtype=torch.long),
+        )
+    assert installed.dtype == torch.int32
+    assert router.router_replay_action == RouterReplayAction.REPLAY_FORWARD
+    assert torch.equal(aligned_mask, router_padding_mask)
+
+
 def test_replay_setup_leaves_mtp_routers_alone(monkeypatch):
     """Replay installs routes and actions on the trunk's routers only; an MTP head's router keeps routing itself."""
     trunk_routers = [_Replay(), _Replay()]
@@ -200,6 +262,8 @@ def test_replay_indices_are_dtype_independent(monkeypatch, packed, tp_size):
             hybrid_layer_pattern=None,
             tp_size=tp_size,
             tp_rank=tp_size - 1,
+            num_moe_experts=4096,
+            ep_size=8,
         )
         replay_utils.install_replay_forward(local_routes)
         return [router.target_topk_idx.clone() for router in routers]
