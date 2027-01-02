@@ -4,8 +4,17 @@ Tests for RLM lm_query / llm_query_batched / rlm_query / rlm_query_batched.
 All tests use mock callbacks — no real LLM or inference engine required.
 """
 
+import io
+import signal
+import sys
+import threading
+import time
+
+import pytest
+
 import skyrl_gym
 from skyrl_gym.envs.registration import register, registry
+from skyrl_gym.envs.rlm import repl as repl_module
 from skyrl_gym.envs.rlm.env import BaseRLMEnv
 from skyrl_gym.envs.rlm.repl import PersistentREPL
 
@@ -280,3 +289,89 @@ class TestRLMEnvWithLMCallback:
         step_out = env.step(action)
         obs_text = " ".join(o["content"] for o in step_out["observations"])
         assert "NameError" in obs_text or "name 'llm_query' is not defined" in obs_text
+
+
+# ---------------------------------------------------------------------------
+# 4. PersistentREPL — output isolation and fractional timeouts
+# ---------------------------------------------------------------------------
+
+
+class TestPersistentREPLStreamsAndTimeouts:
+    def test_concurrent_executions_keep_their_own_stdout(self):
+        repl_a = PersistentREPL(timeout=5.0)
+        repl_b = PersistentREPL(timeout=5.0)
+        ev_a_in, ev_b_in, ev_a_out = threading.Event(), threading.Event(), threading.Event()
+        for repl in (repl_a, repl_b):
+            repl.globals.update(ev_a_in=ev_a_in, ev_b_in=ev_b_in, ev_a_out=ev_a_out)
+
+        results = {}
+        original_stdout, original_stderr = sys.stdout, sys.stderr
+
+        def run_a():
+            results["a"] = repl_a.execute("ev_a_in.set(); ev_b_in.wait(2); print('FROM_A')")
+            ev_a_out.set()
+
+        def run_b():
+            ev_a_in.wait(2)
+            results["b"] = repl_b.execute("ev_b_in.set(); ev_a_out.wait(2); print('FROM_B')")
+
+        try:
+            threads = [threading.Thread(target=run_a), threading.Thread(target=run_b)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert results["a"].stdout == "FROM_A\n"
+            assert results["b"].stdout == "FROM_B\n"
+        finally:
+            sys.stdout, sys.stderr = original_stdout, original_stderr
+            repl_a.cleanup()
+            repl_b.cleanup()
+
+    def test_fractional_timeout_uses_setitimer(self, monkeypatch):
+        class FakeSignal:
+            SIGALRM = 14
+            ITIMER_REAL = 0
+
+            def __init__(self):
+                self.timers = []
+                self.alarms = []
+
+            def signal(self, *_args):
+                return None
+
+            def setitimer(self, which, seconds):
+                self.timers.append((which, seconds))
+                return (0.0, 0.0)
+
+            def alarm(self, seconds):
+                self.alarms.append(seconds)
+                return 0
+
+        fake = FakeSignal()
+        monkeypatch.setattr(repl_module, "signal", fake)
+        repl = PersistentREPL(timeout=0.5)
+        original_stdout, original_stderr = sys.stdout, sys.stderr
+        try:
+            error = repl._execute_with_sigalrm("pass", io.StringIO(), io.StringIO())
+        finally:
+            sys.stdout, sys.stderr = original_stdout, original_stderr
+            repl.cleanup()
+        assert error is None
+        assert fake.alarms == []
+        assert (FakeSignal.ITIMER_REAL, 0.5) in fake.timers
+
+    @pytest.mark.skipif(
+        not hasattr(signal, "SIGALRM") or not hasattr(signal, "setitimer"),
+        reason="SIGALRM timers are Unix-only",
+    )
+    def test_subsecond_timeout_interrupts_execution(self):
+        repl = PersistentREPL(timeout=0.5)
+        repl.globals["time"] = time
+        original_stdout, original_stderr = sys.stdout, sys.stderr
+        try:
+            result = repl.execute("time.sleep(2)")
+        finally:
+            sys.stdout, sys.stderr = original_stdout, original_stderr
+            repl.cleanup()
+        assert "Timeout after 0.5 seconds" in result.stderr

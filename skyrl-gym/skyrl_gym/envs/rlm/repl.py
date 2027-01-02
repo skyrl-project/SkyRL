@@ -1,11 +1,11 @@
 import io
 import shutil
 import signal
+import sys
 import tempfile
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import redirect_stdout, redirect_stderr
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -132,6 +132,94 @@ class REPLResult:
 def _can_use_sigalrm() -> bool:
     """SIGALRM is only usable from the main thread on Unix."""
     return hasattr(signal, "SIGALRM") and threading.current_thread() is threading.main_thread()
+
+
+class _ThreadLocalStream:
+    """Stream proxy that routes writes to a buffer owned by the current thread.
+
+    ``contextlib.redirect_stdout`` mutates the process-global ``sys.stdout``,
+    so concurrent REPL executions overwrite each other's capture buffer and a
+    late ``__exit__`` can leave the process writing into a dead ``StringIO``.
+    A single proxy is installed instead: threads that bind a buffer get their
+    own writes, and every other thread keeps writing to the original stream.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._local = threading.local()
+
+    def _target(self):
+        return getattr(self._local, "buffer", None) or self._stream
+
+    def write(self, data):
+        return self._target().write(data)
+
+    def writelines(self, lines):
+        return self._target().writelines(lines)
+
+    def flush(self):
+        flush = getattr(self._target(), "flush", None)
+        if flush is not None:
+            flush()
+
+    def isatty(self):
+        isatty = getattr(self._target(), "isatty", None)
+        return bool(isatty()) if isatty is not None else False
+
+    def fileno(self):
+        return self._target().fileno()
+
+    def close(self):
+        # Sandboxed code must not be able to close the process-wide stream.
+        pass
+
+    @property
+    def encoding(self):
+        return getattr(self._target(), "encoding", "utf-8")
+
+    @property
+    def errors(self):
+        return getattr(self._target(), "errors", "strict")
+
+    @property
+    def newlines(self):
+        return getattr(self._target(), "newlines", None)
+
+    def __getattr__(self, name):
+        return getattr(self._target(), name)
+
+
+_STREAM_PROXY_LOCK = threading.Lock()
+
+
+def _install_stream_proxy(name: str) -> _ThreadLocalStream:
+    stream = getattr(sys, name)
+    if isinstance(stream, _ThreadLocalStream):
+        return stream
+    with _STREAM_PROXY_LOCK:
+        stream = getattr(sys, name)
+        if isinstance(stream, _ThreadLocalStream):
+            return stream
+        proxy = _ThreadLocalStream(stream)
+        setattr(sys, name, proxy)
+        return proxy
+
+
+def _bind_streams(stdout_buf: io.StringIO, stderr_buf: io.StringIO):
+    stdout_proxy = _install_stream_proxy("stdout")
+    stderr_proxy = _install_stream_proxy("stderr")
+    previous = (
+        getattr(stdout_proxy._local, "buffer", None),
+        getattr(stderr_proxy._local, "buffer", None),
+    )
+    stdout_proxy._local.buffer = stdout_buf
+    stderr_proxy._local.buffer = stderr_buf
+    return stdout_proxy, stderr_proxy, previous
+
+
+def _unbind_streams(stdout_proxy: _ThreadLocalStream, stderr_proxy: _ThreadLocalStream, previous) -> None:
+    stdout_proxy._local.buffer = previous[0]
+    stderr_proxy._local.buffer = previous[1]
 
 
 class PersistentREPL:
@@ -406,29 +494,31 @@ class PersistentREPL:
         def _raise_timeout(*_):
             raise TimeoutError("Code execution timed out")
 
+        stdout_proxy, stderr_proxy, previous = _bind_streams(stdout_buf, stderr_buf)
         old_alarm = None
         try:
             old_alarm = signal.signal(signal.SIGALRM, _raise_timeout)
-            signal.alarm(int(self.timeout))
-            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
-                combined = {**self.globals, **self.locals}
-                self._exec_combined = combined
-                exec(code, combined, combined)
-                self._exec_combined = None
-                for key, value in combined.items():
-                    if key not in self.globals and not key.startswith("_"):
-                        self.locals[key] = value
-                self._restore_scaffold()
+            if self.timeout > 0:
+                signal.setitimer(signal.ITIMER_REAL, self.timeout)
+            combined = {**self.globals, **self.locals}
+            self._exec_combined = combined
+            exec(code, combined, combined)
+            self._exec_combined = None
+            for key, value in combined.items():
+                if key not in self.globals and not key.startswith("_"):
+                    self.locals[key] = value
+            self._restore_scaffold()
         except TimeoutError:
             self._exec_combined = None
-            return f"Timeout after {int(self.timeout)} seconds\n"
+            return f"Timeout after {self.timeout:g} seconds\n"
         except Exception:
             self._exec_combined = None
             return traceback.format_exc()
         finally:
-            signal.alarm(0)
+            signal.setitimer(signal.ITIMER_REAL, 0)
             if old_alarm is not None:
                 signal.signal(signal.SIGALRM, old_alarm)
+            _unbind_streams(stdout_proxy, stderr_proxy, previous)
         return None
 
     def _execute_with_thread_timeout(
@@ -438,25 +528,29 @@ class PersistentREPL:
         result: dict = {"error": None}
 
         def _run():
+            bound = None
             try:
-                with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
-                    combined = {**self.globals, **self.locals}
-                    self._exec_combined = combined
-                    exec(code, combined, combined)
-                    self._exec_combined = None
-                    for key, value in combined.items():
-                        if key not in self.globals and not key.startswith("_"):
-                            self.locals[key] = value
-                    self._restore_scaffold()
+                bound = _bind_streams(stdout_buf, stderr_buf)
+                combined = {**self.globals, **self.locals}
+                self._exec_combined = combined
+                exec(code, combined, combined)
+                self._exec_combined = None
+                for key, value in combined.items():
+                    if key not in self.globals and not key.startswith("_"):
+                        self.locals[key] = value
+                self._restore_scaffold()
             except Exception:
                 self._exec_combined = None
                 result["error"] = traceback.format_exc()
+            finally:
+                if bound is not None:
+                    _unbind_streams(*bound)
 
         t = threading.Thread(target=_run, daemon=True)
         t.start()
         t.join(timeout=self.timeout)
         if t.is_alive():
-            return f"Timeout after {int(self.timeout)} seconds\n"
+            return f"Timeout after {self.timeout:g} seconds\n"
         return result["error"]
 
     # ------------------------------------------------------------------
