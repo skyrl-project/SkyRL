@@ -467,6 +467,10 @@ Three source flavors, chosen by `make_megatron_weight_source` / `make_fsdp_weigh
   with MTP tasks whose source demotes has no fallback, because the plain source is not
   group-contiguous with MTP: `make_megatron_weight_source` raises `MtpSourceError`.
 
+Both Megatron sources sort the conversion tasks by their `layerwise_groups` group
+(`_tasks_in_group_order`). The bridge's own order streams a vision tower's blocks between the
+text layers, which the trainer rejects at `pp == 1` and which breaks the PP-local walk at `pp > 1`.
+
 **PP/EP locality cannot be shared with the push backends.** It needs per-rank ownership,
 so only a pull backend can consume a PP-local source: NCCL broadcasts from rank 0, IPC
 shares whole-tensor handles, and delta publishes a whole checkpoint — all three require
@@ -571,7 +575,9 @@ One deployment (`workers_per_replica == num_consumers`) makes every group a
 singleton, which is the previous serve path exactly — same rotation over K slots,
 and the request signature is not even computed. `begin_sync` takes the consumer
 IDS alongside the count, because a rendezvous is a specific set of ids where the
-free barrier only needs a total.
+free barrier only needs a total. Every rank runs `begin_sync`, then a barrier, before the
+sender calls `update_weights`: consumers signal every producer, and `begin_sync` erases a
+`free_group` that arrives before it, so that group would never free.
 
 Producer-side cost this addresses (235B, 4 nodes, K=2, largest chunk 1.16 GiB):
 5.0 GiB of serve rings per trainer GPU at one deployment, and without these
@@ -607,7 +613,7 @@ axis:
 sends its `free_group` signals, the three waits block forever, and every trainer rank
 wedges in NCCL with no exception anywhere. On no publish/serve/free progress for the
 timeout, the producer fires the `set_gather_error` channel and the run fails with a real
-error. It does not recover; it makes the failure diagnosable. The slot-sharing rendezvous
+error (`wait_freed` and `end_sync` raise). It does not recover; it makes the failure diagnosable. The slot-sharing rendezvous
 waits on the same channel, so a sharer that never arrives fails the same way.
 
 The `sharded_rdt_*.py` files are vendored from the vLLM PR: github.com/vllm-project/vllm/pull/43375; see each file's header for the removal plan once the pinned vLLM ships the trainer-side ABCs natively.
@@ -667,6 +673,15 @@ drafter aliases those two and its layerwise reload covers them. FSDP has no MTP 
 config validation (`_validate_draft_weight_sync_cfg`) requires Megatron. It also rejects
 serialized FP8 and adapter-only LoRA.
 
+## Engine caches that a sync must clear
+
+`Worker._reset_engine_caches_task` runs on rank 0 after the send. It calls `/reset_prefix_cache`, then
+`/reset_encoder_cache`. vLLM's encoder cache holds image embeddings by image, and
+`reset_prefix_cache` does not clear it, so an image seen before the sync would be answered
+with the old vision weights. The encoder reset does not depend on `enable_prefix_caching`.
+Fully-async training skips both unless `clear_kv_cache_on_weight_sync=true`. The delta
+backend resets only the prefix cache, inside its own pause.
+
 ## KV offload during non-colocated weight sync
 
 Non-colocated normally keeps the engine fully awake and does `pause_generation → broadcast → resume_generation`. The opt-in `generator.inference_engine.offload_kv_for_weight_sync` flag sleeps the engine (freeing the KV cache from GPU) *during* the sync so `gpu_memory_utilization` can be pushed higher (no need to keep KV cache resident alongside the weight-transfer scratch buffers). It turns on `enable_sleep_mode` (via `inference_servers/utils.py`). Requires non-colocated and non-LoRA. Orchestrated in `WorkerDispatch.save_weights_for_sampler`; the flow depends on the trainer:
@@ -692,7 +707,7 @@ Validated in `validate_inference_engine_cfg`. vLLM-version coupled (mirrors `GPU
 KV cache of the paused requests:
 
 - `offload_kv=True` (`clear_kv_cache_on_weight_sync=false`): the KV pool goes to host memory during training and comes back at the same virtual addresses. Requests resume with no prefill, on KV computed by the older weights. The host needs memory for the KV pools of all engines.
-- `offload_kv=False` (`clear_kv_cache_on_weight_sync=true`): the KV pool is discarded. The paused requests are then correct only because the broadcast resets the prefix cache with `reset_running_requests=True` (`Worker._reset_prefix_cache_task`), which moves them back to waiting so the engine prefills them with the new weights. `_assert_frozen_requests_have_a_kv_cache_source` rejects a sync that would discard KV without that reset, using the condition of `Worker._should_reset_prefix_cache` (prefix caching on, and under fully-async `clear_kv_cache_on_weight_sync`). The trainer also requires `enable_prefix_caching` at init.
+- `offload_kv=False` (`clear_kv_cache_on_weight_sync=true`): the KV pool is discarded. The paused requests are then correct only because the broadcast resets the prefix cache with `reset_running_requests=True` (`Worker._reset_engine_caches_task`), which moves them back to waiting so the engine prefills them with the new weights. `_assert_frozen_requests_have_a_kv_cache_source` rejects a sync that would discard KV without that reset, using the condition of `Worker._should_reset_prefix_cache` (prefix caching on, and under fully-async `clear_kv_cache_on_weight_sync`). The trainer also requires `enable_prefix_caching` at init.
 - The reset runs inside the broadcast, while the KV pool is still asleep. That is safe because vLLM's `Scheduler.reset_prefix_cache` only changes scheduler and block-pool metadata (it frees block IDs and clears the block-hash maps) and never touches KV tensors. Re-verify on vLLM bumps with the GPU test `test_frozen_sleep_that_discards_kv_survives_the_prefix_cache_reset`.
 
 Failure handling: if the broadcast fails, the frozen branch leaves the engines asleep and the requests paused, and the error propagates. It does not wake the KV cache or resume onto a half-synced model while the trainer still holds the GPUs; the run ends on that error.

@@ -18,7 +18,7 @@ uv run --extra dev --extra megatron -- pytest -s tests/backends/skyrl_train/gpu/
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Type
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 import torch
@@ -127,6 +127,7 @@ async def test_worker_skips_prefix_cache_reset_when_engine_handles_it(strategy, 
     await worker.broadcast_to_inference_engines(client, _ie_cfg())
 
     client.reset_prefix_cache.assert_not_awaited()
+    client.reset_encoder_cache.assert_not_awaited()
     # The sync still happens, and the engine is still told the cache needs
     # resetting so it can do it at the right point in its own sequence.
     assert engine.sends == 1
@@ -144,7 +145,8 @@ async def test_worker_resets_prefix_cache_when_engine_does_not(strategy, monkeyp
 
     await worker.broadcast_to_inference_engines(client, _ie_cfg())
 
-    client.reset_prefix_cache.assert_awaited_once_with(reset_running_requests=True)
+    # Prefix cache first: it preempts the requests that hold encoder outputs.
+    assert client.mock_calls == [call.reset_prefix_cache(reset_running_requests=True), call.reset_encoder_cache()]
     assert engine.sends == 1
 
 
@@ -160,6 +162,23 @@ async def test_no_reset_when_prefix_caching_disabled(strategy, monkeypatch):
 
     client.reset_prefix_cache.assert_not_awaited()
     assert engine.reset_prefix_cache_told is False
+    # The encoder cache is separate: the old vision weights computed it all the same.
+    client.reset_encoder_cache.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", STRATEGIES)
+@pytest.mark.parametrize("clear", [False, True])
+async def test_fully_async_resets_the_caches_only_when_asked(strategy, clear, monkeypatch):
+    _patch_collectives(monkeypatch)
+    worker = _make_worker(get_worker_cls(strategy), _FakeEngine())
+    worker.cfg.fully_async = SimpleNamespace(enabled=True, clear_kv_cache_on_weight_sync=clear)
+    client = AsyncMock()
+
+    await worker.broadcast_to_inference_engines(client, _ie_cfg())
+
+    assert client.reset_prefix_cache.await_count == int(clear)
+    assert client.reset_encoder_cache.await_count == int(clear)
 
 
 @pytest.mark.asyncio

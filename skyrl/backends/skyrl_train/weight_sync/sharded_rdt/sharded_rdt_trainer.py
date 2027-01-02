@@ -392,6 +392,9 @@ class _RDTProducerServer:
             self._freed_pending.clear()
             self._free_counts.clear()
             self._group_names.clear()
+            # Empty after a clean sync. After a failed one it still holds unfreed
+            # groups, and a pull that beats this sync's publish would get them.
+            self._cache.clear()
             self._base_cache.clear()
             self._note_progress_locked()
 
@@ -473,12 +476,18 @@ class _RDTProducerServer:
 
     def end_sync(self) -> list[int]:
         """Block until every published group has been freed by its consumers;
-        return the remaining freed keys so the engine drops its last refs."""
+        return the remaining freed keys so the engine drops its last refs.
+
+        Raises when the sync errored or stalled. A normal return would report a
+        broken sync as a success, and the next sync would start from its leftovers.
+        """
         with self._cache_cond:
             self._wait_for(
                 lambda: bool(self._inflight_groups),
                 "every published group to be freed",
             )
+            if self._gather_error is not None:
+                raise RuntimeError(f"sync failed before every published group was freed: {self._gather_error!r}")
             freed = self._freed_pending
             self._freed_pending = []
             self._base_cache.clear()
@@ -1324,9 +1333,9 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
         because the ranks share the gather collectives.
         """
         assert self.source is not None
-        consumer_ids = list(range(self._init_info.num_consumers))
+        self._begin_sync_on_all_ranks()
         if not self.is_sender:
-            self._run_gather_loop(update_future=None, consumer_ids=consumer_ids)
+            self._run_gather_loop(update_future=None)
             return
 
         self.client.start_weight_update()
@@ -1340,12 +1349,28 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             # The workers block inside update_weights until they've pulled every
             # group, so it runs concurrently with the gather/publish loop.
             future = exe.submit(self.client.update_weights, empty_update)
-            self._run_gather_loop(update_future=future, consumer_ids=consumer_ids)
+            self._run_gather_loop(update_future=future)
             future.result()  # surface inference-side errors
 
         self.client.finish_weight_update()
 
-    def _run_gather_loop(self, update_future, consumer_ids: list[int]) -> None:
+    def _begin_sync_on_all_ranks(self) -> None:
+        """Reset this rank's producer, then wait until every rank has done so.
+
+        The consumers start to pull as soon as the sender calls
+        ``update_weights``, and they pull from and signal EVERY rank's producer. A
+        ``free_group`` that reaches a producer before its ``begin_sync`` is erased
+        by it, and that group then never frees.
+        """
+        # The IDS ride along with the count: the free barrier needs only the
+        # count, but the slot-sharing rendezvous needs to know WHICH consumers
+        # take part.
+        consumer_ids = list(range(self._init_info.num_consumers))
+        self._rpc("begin_sync", len(consumer_ids), consumer_ids)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+
+    def _run_gather_loop(self, update_future) -> None:
         """Gather this rank's weights group-by-group and publish each into the
         server over CUDA IPC. A gathered group is published — serveable —
         immediately; the loop gates BEFORE the next gather while more than
@@ -1353,12 +1378,9 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
         credit releases when every consumer has signaled the group). So
         the loop self-paces to the consumers' pull rate with at most
         `gather_lookahead + 1` groups resident. Runs on every rank; only the
-        sender has an `update_future` to fail fast on."""
+        sender has an `update_future` to fail fast on. The caller has already
+        run `_begin_sync_on_all_ranks`."""
         assert self.source is not None  # guaranteed by trainer_init
-        # The IDS ride along with the count: the free barrier needs only the
-        # count, but the slot-sharing rendezvous needs to know WHICH consumers
-        # take part.
-        self._rpc("begin_sync", len(consumer_ids), consumer_ids)
         # One generator resume per GROUP: `iter_groups` yields (names, tensors)
         # per owned group in metadata order. Every owner must reach a group in the
         # same order or their shared gather collective mismatches.

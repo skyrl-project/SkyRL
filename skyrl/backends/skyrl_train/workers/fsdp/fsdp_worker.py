@@ -218,7 +218,7 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
             # name. _resolve_lora_sync_target (shared with Megatron, defined on
             # PolicyWorkerBase) basename-guards against a malformed model_id
             # escaping lora_sync_path even though api.py already validates IDs.
-            cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            cache_reset_task = self._reset_engine_caches_task(inference_engine_client, inference_engine_cfg)
             device_module().empty_cache()
             lora_name, lora_sync_path = self._resolve_lora_sync_target(model_id)
             await self._save_lora_adapters_and_sync(

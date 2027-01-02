@@ -334,6 +334,65 @@ class TestBakeRecording:
         assert rec.copied_names == {"w"}
         assert dict(rec.copies_by_layer) == {}
 
+    def test_an_indexed_assignment_records_the_view_it_writes(self):
+        rec, fake = self._recorder_and_fake()
+        layer = _FakeLayer("conv1d")
+        rec.current = (layer, "weight")
+        param = torch.empty((8, 6), dtype=torch.bfloat16, device=META)
+        param[4:8, ...] = fake
+        (recorded,) = rec.copies_by_layer[layer]
+        assert (recorded.src, recorded.offset, recorded.shape, recorded.stride) == (("w", ()), 24, (4, 6), (6, 1))
+
+    def test_detach_returns_the_same_slice_as_a_new_object(self):
+        """vLLM's Qwen4 QKV loader does ``weight = weight.detach(); weight.shard_id = <int>`` on a tagged weight."""
+        rec, fake = self._recorder_and_fake()
+        layer = _FakeLayer("qkv_proj")
+        rec.current = (layer, "weight")
+        fake.shard_id = "k"
+        detached = fake.narrow(0, 2, 2).detach()
+        detached.shard_id = 1
+        assert fake.shard_id == "k" and not hasattr(fake.detach(), "shard_id")
+        torch.empty((2, 6), dtype=torch.bfloat16, device=META).copy_(detached)
+        (recorded,) = rec.copies_by_layer[layer]
+        assert recorded.src == ("w", (("narrow", (0, 2, 2), ()),))
+
+    @pytest.mark.parametrize("index", [[0, 1, 2, 3], torch.arange(4), True], ids=["list", "tensor", "bool"])
+    def test_an_assignment_through_a_gather_index_raises(self, index):
+        rec, fake = self._recorder_and_fake()
+        rec.current = (_FakeLayer("l"), "weight")
+        with pytest.raises(_UnsupportedFakeOp, match="assignment"):
+            torch.empty((8, 6), dtype=torch.bfloat16, device=META)[index] = fake
+        assert not rec.copied_names
+
+    @pytest.mark.parametrize("tp_size, tp_rank", [(1, 0), (2, 0), (2, 1)])
+    def test_vllms_mamba_loader_replays_to_the_bytes_it_loads(self, tp_size, tp_rank):
+        """vLLM loads Qwen3.5's linear-attention conv1d with ``param.data[a:b, ...] = weight[c:d].view_as(...)``."""
+        from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+            mamba_v2_sharded_weight_loader,
+        )
+
+        dims = (8, 8, 16)  # q, k, v
+        loader = mamba_v2_sharded_weight_loader([(d, 0, False) for d in dims], tp_size, tp_rank)
+        source = torch.arange(32 * 4, dtype=torch.float32).reshape(32, 1, 4)
+        shape = (32 // tp_size, 1, 4)
+        expected = torch.zeros(shape)
+        loader(expected, source)
+
+        rec = BakeSink()
+        layer = _FakeLayer("conv1d")
+        rec.current = (layer, "weight")
+        fake = FakeRDTTensor(name="w", shape=source.shape, dtype=source.dtype, device=META, sink=rec)
+        loader(torch.empty(shape, device=META), fake)
+        replayed = torch.full(shape, -1.0)
+        for copy in rec.copies_by_layer[layer]:
+            chunk = source
+            for op, args, kwargs in copy.src[1]:
+                assert op in ALLOWED_OPS
+                chunk = getattr(chunk, op)(*args, **dict(kwargs))
+            hash(copy.src)
+            replayed.as_strided(copy.shape, copy.stride, copy.offset).copy_(chunk.reshape(copy.shape))
+        assert torch.equal(replayed, expected)
+
     def test_a_broadcasting_copy_is_refused_at_bake(self):
         """The packed layout sizes each slice from the DESTINATION shape while
         the producer packs what the chain yields, and nothing downstream can

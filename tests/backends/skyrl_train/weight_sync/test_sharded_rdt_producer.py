@@ -353,7 +353,8 @@ class TestGatherCredit:
 
         consumer = threading.Thread(target=_consumer, daemon=True)
         consumer.start()
-        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        engine._begin_sync_on_all_ranks()
+        engine._run_gather_loop(update_future=None)
         consumer.join(timeout=10)
 
         assert not consumer.is_alive() and not failures, failures
@@ -368,7 +369,8 @@ class TestGatherCredit:
 
         def _run():
             try:
-                engine._run_gather_loop(update_future=None, consumer_ids=[0])
+                engine._begin_sync_on_all_ranks()
+                engine._run_gather_loop(update_future=None)
             except Exception:
                 pass  # unwound via set_gather_error below
 
@@ -456,11 +458,21 @@ class TestEndSync:
         server.begin_sync(1)
         _publish(server, GI_A, GROUP_A)
 
-        done = threading.Event()
-        threading.Thread(target=lambda: (server.end_sync(), done.set()), daemon=True).start()
-        assert not done.wait(timeout=0.3)
+        errors: list = []
+
+        def _end():
+            try:
+                server.end_sync()
+            except RuntimeError as e:
+                errors.append(e)
+
+        t = threading.Thread(target=_end, daemon=True)
+        t.start()
+        t.join(timeout=0.3)
+        assert t.is_alive(), "end_sync must wait for the barrier"
         server.set_gather_error("boom")
-        assert done.wait(timeout=5)
+        t.join(timeout=5)
+        assert errors and "boom" in str(errors[0]), "a failed sync must not return as a success"
 
 
 class TestBeginSync:
@@ -487,6 +499,7 @@ class TestBeginSync:
         assert server._freed_pending == []
         assert server._free_counts == {}
         assert server._group_names == {}
+        assert server._cache == {}, "a pull must not get the failed sync's weights"
 
     def test_a_straggler_signal_cannot_credit_the_next_sync(self, server_factory):
         """begin_sync resets the counts, so a signal that leaked past the sync
@@ -514,6 +527,45 @@ class TestBeginSync:
         server._pack_dsts[("sentinel",)] = (0, [])
         server.begin_sync(1)
         assert ("sentinel",) in server._pack_dsts
+
+
+class TestSyncStartsOnEveryRankFirst:
+    def test_a_signal_cannot_reach_a_producer_before_its_begin_sync(self, server_factory, monkeypatch):
+        """The consumers signal every rank's producer as soon as the sender calls
+        ``update_weights``. Here rank 1 enters the sync late. If the sender does not
+        wait for it, its ``begin_sync`` erases the signals and its groups never free."""
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
+        monkeypatch.setattr(
+            trainer_mod, "reduce_tensor", lambda base: (None, (base.numel(), None, None, None, None, None, -1, None))
+        )
+        ranks_ready = threading.Barrier(2)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "barrier", lambda: ranks_ready.wait(timeout=10))
+
+        n_groups = 3
+        servers = [server_factory(stall_timeout_s=0.5) for _ in range(2)]
+        engines = [_loop_engine(server, n_groups, lookahead=1) for server in servers]
+
+        def _update_weights(_info):
+            for server in servers:
+                for gi in range(n_groups):
+                    server.free_group(gi)
+
+        for rank, engine in enumerate(engines):
+            engine._init_info.rank = rank
+            engine.is_sender = rank == 0
+            engine.client = SimpleNamespace(
+                start_weight_update=lambda: None, update_weights=_update_weights, finish_weight_update=lambda: None
+            )
+
+        def _send(rank):
+            time.sleep(0.2 * rank)
+            engines[rank].send_weights()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for sync in [pool.submit(_send, rank) for rank in range(2)]:
+                sync.result(timeout=20)
+        assert all(server._inflight_groups == [] and server._cache == {} for server in servers)
 
 
 class TestServedNamesGuard:
@@ -586,9 +638,8 @@ class TestStallWatchdog:
         _publish(server, GI_A, GROUP_A)
         server.free_group(GI_A)  # one of the two consumers signals; the other died
 
-        server.end_sync()
-        assert server._gather_error is not None
-        assert "RDT stall" in str(server._gather_error)
+        with pytest.raises(RuntimeError, match="RDT stall"):
+            server.end_sync()
 
     def test_the_error_reaches_every_blocked_waiter(self, server_factory):
         """The watchdog fires on the existing `set_gather_error` channel, so one
@@ -859,7 +910,8 @@ class TestExportRingSlotSafety:
 
         consumer = threading.Thread(target=_consumer, daemon=True)
         consumer.start()
-        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        engine._begin_sync_on_all_ranks()
+        engine._run_gather_loop(update_future=None)
         consumer.join(timeout=15)
 
         assert last_holder, "no group was ring-packed; the test proves nothing"
@@ -896,7 +948,8 @@ class TestExportRingSlotSafety:
 
         consumer = threading.Thread(target=_consumer, daemon=True)
         consumer.start()
-        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        engine._begin_sync_on_all_ranks()
+        engine._run_gather_loop(update_future=None)
         consumer.join(timeout=15)
 
         assert seen, "no group was ring-packed; the test proves nothing"
@@ -960,7 +1013,8 @@ class TestExportRingSlotSafety:
 
         consumer = threading.Thread(target=_consumer, daemon=True)
         consumer.start()
-        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        engine._begin_sync_on_all_ranks()
+        engine._run_gather_loop(update_future=None)
         consumer.join(timeout=15)
 
         assert served == {gi: {float(gi)} for gi in range(n_groups)}
@@ -990,7 +1044,8 @@ class TestWritesFinishBeforePublish:
             return out
 
         engine._publish_async = _publish_and_free
-        engine._run_gather_loop(update_future=None, consumer_ids=[0])
+        engine._begin_sync_on_all_ranks()
+        engine._run_gather_loop(update_future=None)
         assert events == [(what, f"model.layers.{gi}.w") for gi in range(3) for what in ("wait", "publish")]
 
     def test_the_wait_synchronizes_the_current_stream_of_each_device(self, monkeypatch):

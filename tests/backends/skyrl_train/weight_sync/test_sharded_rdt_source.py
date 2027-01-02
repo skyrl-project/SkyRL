@@ -259,11 +259,15 @@ class TestRdtMegatronWeightSource:
 
     class _Bridge:
         def __init__(self, names):
-            self._names = names
+            self._tasks = [SimpleNamespace(mapping=SimpleNamespace(hf_param=n)) for n in names]
+            self.passed_tasks = []
+
+        def get_conversion_tasks(self, module):
+            return self._tasks
 
         def export_hf_weights(self, module, show_progress=False, conversion_tasks=None):
-            assert conversion_tasks is None, "the fallback exports the whole model in one call"
-            return ((n, torch.ones(2, 2)) for n in self._names)
+            self.passed_tasks.append(conversion_tasks)
+            return ((t.mapping.hf_param, torch.ones(2, 2)) for t in conversion_tasks or self._tasks)
 
     def _source(self, names):
         from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.rdt_send import (
@@ -278,8 +282,7 @@ class TestRdtMegatronWeightSource:
         assert [n for n, _ in src.iter_full()] == ["model.embed_tokens.weight", "model.layers.0.a"]
 
     def test_groups_partition_the_bridges_canonical_order(self):
-        """The bridge yields HF-canonical order, which is already
-        group-contiguous, so no reorder is needed here."""
+        """A text-only model streams in a group-contiguous order, so the bridge exports in its own order."""
         src = self._source(["model.embed_tokens.weight", "model.layers.0.a", "model.layers.1.a", "lm_head.weight"])
         assert src.groups() == [
             ["model.embed_tokens.weight"],
@@ -287,6 +290,30 @@ class TestRdtMegatronWeightSource:
             ["model.layers.1.a"],
             ["lm_head.weight"],
         ]
+        assert src._bridge.passed_tasks == [None]
+
+    @pytest.mark.parametrize(
+        "names",
+        [
+            # Qwen3.5: the text and vision layers share the bridge's sort key.
+            [
+                "embed",
+                "visual.merger.w",
+                "text.layers.0.a",
+                "visual.blocks.0.a",
+                "text.layers.1.a",
+                "visual.blocks.1.a",
+            ],
+            # Qwen2.5-VL: blocks without a sort key stream in string order.
+            ["visual.blocks.0.a", "visual.blocks.10.a", "visual.blocks.2.a", "visual.merger.w", "text.layers.0.a"],
+        ],
+    )
+    def test_reorders_a_vision_tower(self, names):
+        src = self._source(names)
+        meta = [m.name for m in src.metadata]
+        assert sorted(meta) == sorted(names)
+        assert [n for g in layerwise_groups(meta) for n in g] == meta
+        assert [batch for batch, _ in src.iter_groups()] == layerwise_groups(meta)
 
     def test_holds_everything(self):
         """Whole-model residency is the point for a pull backend: each producer
@@ -496,7 +523,12 @@ class TestMtpExperts:
 
         # In the bridge's own task order, which streams mtp.layers.<i> with decoder layer i.
         mg_names = sorted(self._mg_names(3, n_mtp, moe, hybrid), key=extract_sort_key)
-        tasks = [SimpleNamespace(param_name=n, global_param_name=n, param_weight=torch.zeros(4, 2)) for n in mg_names]
+        tasks = [
+            SimpleNamespace(
+                param_name=n, global_param_name=n, param_weight=torch.zeros(4, 2), mapping=reg.megatron_to_hf_lookup(n)
+            )
+            for n in mg_names
+        ]
         src = self._source_with_registry(reg)
         src._bridge.get_conversion_tasks = lambda module: tasks
         src._bridge._model_bridge.stream_weights_megatron_to_hf = lambda *args, conversion_tasks, **kwargs: (
@@ -513,6 +545,69 @@ class TestMtpExperts:
         meta = [m.name for m in src.metadata]
         assert [names for names, _ in src.iter_groups()] == layerwise_groups(meta)
         assert sorted(meta) == sorted(name for t in tasks for name in hf_names(t))
+
+    @pytest.mark.megatron
+    @pytest.mark.parametrize("n_mtp", [0, 1])
+    @pytest.mark.parametrize("pp_size", [1, 2])
+    def test_a_vision_tower_streams_whole_stacks(self, monkeypatch, n_mtp, pp_size):
+        """Qwen3.5 VL through the bridge's real sort and mapping registry: every stage's walk is its groups of the
+        partition, in order. The bridge streams vision block N between text layers N and N+1."""
+        pytest.importorskip("megatron.bridge", reason="needs the megatron extra")
+        from megatron.bridge.models.conversion.utils import extract_sort_key
+        from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge
+
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.rdt_send import (
+            MegatronStackedWeightSource,
+        )
+
+        n_layers = 12  # two digits, and enough interleaved blocks to exceed the PP-local walk's hold limit
+        reg = Qwen35VLBridge.__new__(Qwen35VLBridge).mapping_registry()
+        text = [f"language_model.{n}" for n in self._mg_names(n_layers, n_mtp, moe=False)]
+        vision = ["vision_model.patch_embed.proj.weight", "vision_model.merger.linear_fc1.weight"]
+        vision += [f"vision_model.decoder.layers.{i}.mlp.linear_fc1.weight" for i in range(n_layers)]
+        mg_names = sorted(text + vision, key=extract_sort_key)
+
+        def stage_of(name):
+            """The first stage holds the vision tower, the embedding and the first half of the text layers."""
+            if name.startswith("vision_model.") or "embedding" in name:
+                return 0
+            layer = name.partition("language_model.decoder.layers.")[2].partition(".")[0]
+            return int(layer) * pp_size // n_layers if layer else pp_size - 1
+
+        def source(stage):
+            tasks = [
+                SimpleNamespace(
+                    param_name=n,
+                    global_param_name=n,
+                    param_weight=torch.zeros(2) if stage_of(n) == stage else None,
+                    mapping=reg.megatron_to_hf_lookup(n),
+                )
+                for n in mg_names
+            ]
+            monkeypatch.setattr(MegatronStackedWeightSource, "_pp_geometry", lambda self: (pp_size, stage))
+            src = self._source_with_registry(reg)
+            src._pp_geometry = lambda: (pp_size, stage)
+            src._bridge.get_conversion_tasks = lambda module: list(tasks)
+
+            def stream(*args, conversion_tasks, **kwargs):
+                for t in conversion_tasks:
+                    hf = t.mapping.hf_param
+                    yield from ((n, torch.zeros(2)) for n in (hf.values() if isinstance(hf, dict) else [hf]))
+
+            src._bridge._model_bridge.stream_weights_megatron_to_hf = stream
+            return src
+
+        stages = [source(stage) for stage in range(pp_size)]
+        local = [
+            [(n, [2], "bfloat16") for names, _ in src._iter_groups_impl(collect_meta=True) for n in names]
+            for src in stages
+        ]
+        for src in stages:
+            src._exchange_pp_names = lambda mine: local
+            meta = [m.name for m in src.metadata]
+            assert [n for g in layerwise_groups(meta) for n in g] == meta
+            assert [names for names, _ in src.iter_groups()] == src.groups()
+        assert sorted(n for src in stages for g in src.groups() for n in g) == sorted(meta)
 
     def test_a_dense_model_with_an_mtp_head_gets_the_stacked_source(self, monkeypatch):
         """The plain source streams the bridge's order, where ``mtp.layers.0`` sits with decoder layer 0: not
@@ -624,6 +719,8 @@ class TestMtpExperts:
             self._task("mtp.layers.0.enorm.weight"),
             self._task("decoder.layers.1.input_layernorm.weight"),
         ]
+        for t in tasks:
+            t.mapping = SimpleNamespace(hf_param=t.global_param_name)
         src = MegatronStackedWeightSource.__new__(MegatronStackedWeightSource)
         src._bridge, src._module = SimpleNamespace(get_conversion_tasks=lambda module: tasks), object()
         monkeypatch.setattr(src, "_expert_geometry", lambda raw_layers: raw_layers, raising=False)

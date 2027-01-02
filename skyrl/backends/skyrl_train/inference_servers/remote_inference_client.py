@@ -15,7 +15,7 @@ This client is responsible for BOTH data plane and control plane operations:
    - Router handles load balancing and session-aware routing
 
 2. Control Plane (fan-out to all server_urls):
-   - pause, resume, sleep, wake_up, reset_prefix_cache
+   - pause, resume, sleep, wake_up, reset_prefix_cache, reset_encoder_cache
    - update_weights, fetch_weights, load/unload_lora_adapter, get_world_size
    - Fans out directly to all backend servers (bypassing router)
    - This allows using external routers that only handle data plane
@@ -1506,6 +1506,17 @@ class RemoteInferenceClient(InferenceEngineInterface):
         if failed_servers:
             raise RuntimeError(f"Prefix cache reset failed on {failed_servers}")
         return responses
+
+    async def reset_encoder_cache(self) -> Dict[str, Any]:
+        """Drop the cached encoder outputs (image embeddings) on all backends.
+
+        vLLM keys them by image, so without this an image seen before a weight sync
+        is answered with the old vision weights. ``reset_prefix_cache`` keeps them.
+
+        Returns:
+            Dict mapping server_url to response.
+        """
+        return await self._call_all_servers("/reset_encoder_cache", {})
 
     # ---------------------------
     # Weight Sync (control plane - fan-out)

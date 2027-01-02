@@ -150,6 +150,11 @@ class InferenceEngineInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def reset_encoder_cache(self):
+        """Drop the cached encoder outputs (image embeddings), which the old weights computed."""
+        raise NotImplementedError
+
+    @abstractmethod
     async def pause_generation(self) -> None:
         """Pause generation, freezing in-flight requests so they can be resumed later."""
         raise NotImplementedError
