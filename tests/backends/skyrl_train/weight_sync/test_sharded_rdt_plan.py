@@ -343,6 +343,19 @@ class TestBakeRecording:
         (recorded,) = rec.copies_by_layer[layer]
         assert (recorded.src, recorded.offset, recorded.shape, recorded.stride) == (("w", ()), 24, (4, 6), (6, 1))
 
+    def test_detach_returns_the_same_slice_as_a_new_object(self):
+        """vLLM's Qwen4 QKV loader does ``weight = weight.detach(); weight.shard_id = <int>`` on a tagged weight."""
+        rec, fake = self._recorder_and_fake()
+        layer = _FakeLayer("qkv_proj")
+        rec.current = (layer, "weight")
+        fake.shard_id = "k"
+        detached = fake.narrow(0, 2, 2).detach()
+        detached.shard_id = 1
+        assert fake.shard_id == "k" and not hasattr(fake.detach(), "shard_id")
+        torch.empty((2, 6), dtype=torch.bfloat16, device=META).copy_(detached)
+        (recorded,) = rec.copies_by_layer[layer]
+        assert recorded.src == ("w", (("narrow", (0, 2, 2), ()),))
+
     @pytest.mark.parametrize("index", [[0, 1, 2, 3], torch.arange(4), True], ids=["list", "tensor", "bool"])
     def test_an_assignment_through_a_gather_index_raises(self, index):
         rec, fake = self._recorder_and_fake()

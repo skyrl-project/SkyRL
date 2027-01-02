@@ -148,8 +148,9 @@ class FakeRDTTensor(torch.Tensor):
 
     ``_make_wrapper_subclass`` gives it shape/dtype/device without storage. Every
     op in ``SUPPORTED_OPS`` returns a child with the spec appended (``view_as``
-    as a ``view``); ``copy_`` and an indexed assignment delegate to the installed sink. Anything else reaches ``__torch_dispatch__``
-    and raises ``_UnsupportedFakeOp``, so failures are loud rather than silently
+    as a ``view``), and ``detach`` returns one with the same chain. ``copy_`` and an
+    indexed assignment delegate to the installed sink. Anything else reaches
+    ``__torch_dispatch__`` and raises ``_UnsupportedFakeOp``, so failures are loud rather than silently
     fetching the wrong bytes.
     """
 
@@ -249,6 +250,11 @@ class FakeRDTTensor(torch.Tensor):
         if func is torch.Tensor.view_as and isinstance(args[0], cls):
             other = args[1] if len(args) > 1 else kwargs["other"]
             return cls._intercept(args[0], torch.Tensor.view, "view", (tuple(other.shape),), {})
+
+        # The same slice as a new object, so nothing to record: vLLM's Qwen4 QKV loader detaches a weight to give the
+        # result its own ``shard_id``.
+        if func is torch.Tensor.detach and isinstance(args[0], cls):
+            return args[0]._make_child(args[0].shape, args[0].dtype)
 
         # Allowlisted slice/view/shape ops: append to chain and return child.
         op_name = SUPPORTED_OPS.get(func)
